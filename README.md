@@ -13,6 +13,7 @@ An unofficial community plugin (Manifest v2) for [Orca](https://orca.dev) that m
   - One-click **Switch** (via `orca account select`) and **Refresh** per account, or **Refresh All** with staggered requests.
 - **Isolated sandbox refreshes**: Non-active accounts are refreshed inside temporary `0700` HOME directories (`agy -p /usage --output-format json`) using file-backed tokens stored encrypted via Orca's `secrets:own` API, never clobbering your active Keychain login.
 - **Plan & expiry badges**: Click any account's badge or expiry text to set plan tier (`Ultra 20x`, `Ultra 20x (Family)`, `Ultra 5x`, `Pro`, `Free`) and renewal/expiry date, persisted in `storage:own`, or optionally pre-fill from a local CSV ledger via `subscriptionCsvPath` / `AGY_SUBSCRIPTION_CSV`.
+- **Remote Orca Server Sync (E2EE)**: When you connect a client machine (such as Windows or a laptop without local `agy`) to a paired Remote Orca Server that also runs **Antigravity Usage**, the plugin automatically discovers your paired server from Orca's `orca-environments.json` and mirrors live quota, plan/expiry badges, refresh actions, and one-click host account switching over Orca's existing end-to-end encrypted WebSocket channel — with zero extra ports and zero credentials or CSV files leaving the host machine.
 - **Multilingual UI**: Automatically follows Orca's UI locale (`English` / `简体中文`), overridable in plugin settings.
 - **Safe polling guard**: Automatically stops background polling if `agy` ever treats `/usage` as a prompt turn so it never burns quota.
 
@@ -43,6 +44,7 @@ Configure under **Settings → Plugins → Antigravity Usage**:
 | `pollIntervalMinutes` | `15` | Background refresh interval for the active account (`5`–`120` minutes). Non-active accounts refresh on demand only. |
 | `warnThresholdPercent` | `80` | Used-percentage threshold (`50`–`99`) for warning highlight and desktop notification. |
 | `subscriptionCsvPath` | `""` | Optional path (supports `~/`) to a local CSV file with `email`, `product`/`plan`, `expires_at`, and `status` columns. Only those 4 columns are read; notes/password columns are ignored. |
+| `remoteServer` | `""` | Leave empty for `Auto` (uses local `agy` when available, or automatically mirrors your paired Remote Orca Server when local `agy` is absent). Set a saved Remote Orca Server name/ID to mirror that host, or `local` to force local-only. |
 
 If Orca's plugin worker does not inherit shell proxy variables, the plugin optionally reads proxy exports from `~/.config/shell/proxy.env` or macOS system proxy settings (`scutil --proxy`) before calling `agy`.
 

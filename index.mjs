@@ -12,12 +12,16 @@ import {
   selectOrcaAntigravityAccount
 } from './credentials.mjs'
 import { isAmbiguousUltraPlan, loadSubscriptionLedger, sanitizeAccountMeta } from './subscriptions.mjs'
+import { invokeRemoteAntigravityAction, listPairedOrcaServers, resolveTargetServer } from './remote-bridge.mjs'
 
 export const STATUS_BAR_ITEM_ID = 'agy-quota'
 export const DEFAULT_POLL_INTERVAL_MINUTES = 15
 export const DEFAULT_WARN_THRESHOLD_PERCENT = 80
 export const STORAGE_CACHE_KEY = 'quotaCacheV1'
+export const STORAGE_REMOTE_PREF_KEY = 'remoteSourcePrefV1'
 export const SECRET_CREDENTIAL_PREFIX = 'cred:'
+const REMOTE_SYNC_POLL_MS = 60_000
+const REMOTE_BUSY_POLL_MS = 2_500
 const FETCH_TIMEOUT_MS = 25_000
 const MAX_OUTPUT_BYTES = 512 * 1024
 const AGY_STDIO = ['ignore', 'pipe', 'pipe']
@@ -1053,15 +1057,35 @@ export function createAgyQuotaController(orca, options = {}) {
   const batchStaggerMs = options.batchStaggerMs ?? DEFAULT_BATCH_STAGGER_MS
   const scheduleInterval = options.setInterval ?? setInterval
   const cancelInterval = options.clearInterval ?? clearInterval
+  const listPairedServers = options.listPairedServers ?? (() => listPairedOrcaServers(options))
+  const invokeRemoteAction =
+    options.invokeRemoteAction ?? ((server, payload) => invokeRemoteAntigravityAction(server, payload, options))
+  const checkLocalAgy =
+    options.hasLocalAgy ??
+    (options.fetchQuota ? async () => true : async () => Boolean(options.bin ?? (await findAgyBinary(options))))
+  const remoteSyncPollMs = options.remoteSyncPollMs ?? REMOTE_SYNC_POLL_MS
+  const remoteBusyPollMs = options.remoteBusyPollMs ?? REMOTE_BUSY_POLL_MS
 
   let config = {
     uiLanguage: 'auto',
     pollIntervalMinutes: DEFAULT_POLL_INTERVAL_MINUTES,
     warnThresholdPercent: DEFAULT_WARN_THRESHOLD_PERCENT,
-    subscriptionCsvPath: ''
+    subscriptionCsvPath: '',
+    remoteServer: ''
   }
   let cache = sanitizeStoredCache(null)
   let cacheLoaded = false
+  let remotePrefLoaded = false
+  let remoteSourcePref = null
+  let remoteModeState = {
+    mode: 'local',
+    activeServer: null,
+    availableServers: [],
+    preference: 'auto'
+  }
+  let remoteAuthorizedCount = 0
+  let remoteSyncTimer = null
+  let remoteBusyTimer = null
   let lastRoster = { accounts: [], activeAccountId: null, selectedAccountId: null, currentAccount: null }
   let state = { status: 'idle', windows: null, accounts: null, accountCount: 0, cachedCount: 0, updatedAt: null, lastError: null }
   let syncing = { running: false, kind: null, done: 0, total: 0, message: null, error: null }
@@ -1100,6 +1124,168 @@ export function createAgyQuotaController(orca, options = {}) {
 
   async function persistCache() {
     await hostCallSafe('storage.set', { key: STORAGE_CACHE_KEY, value: cache })
+  }
+
+  async function loadRemotePref() {
+    if (remotePrefLoaded) {
+      return remoteSourcePref
+    }
+    remotePrefLoaded = true
+    const response = await hostCallSafe('storage.get', { key: STORAGE_REMOTE_PREF_KEY })
+    const raw = typeof response?.value === 'string' ? response.value.trim() : ''
+    remoteSourcePref = raw || null
+    return remoteSourcePref
+  }
+
+  function stopRemoteTimers() {
+    if (remoteSyncTimer !== null) {
+      cancelInterval(remoteSyncTimer)
+      remoteSyncTimer = null
+    }
+    if (remoteBusyTimer !== null) {
+      clearTimeout(remoteBusyTimer)
+      remoteBusyTimer = null
+    }
+  }
+
+  function ensureRemoteSyncPolling() {
+    if (disposed || remoteModeState.mode !== 'remote') {
+      stopRemoteTimers()
+      return
+    }
+    startClock()
+    if (remoteSyncTimer !== null || remoteSyncPollMs <= 0) {
+      return
+    }
+    remoteSyncTimer = scheduleInterval(() => {
+      if (disposed || remoteModeState.mode !== 'remote') {
+        return
+      }
+      void refresh({ reason: 'remote-poll' })
+    }, remoteSyncPollMs)
+    if (remoteSyncTimer && typeof remoteSyncTimer.unref === 'function') {
+      remoteSyncTimer.unref()
+    }
+  }
+
+  function scheduleRemoteBusyFollowup() {
+    if (remoteBusyTimer !== null) {
+      clearTimeout(remoteBusyTimer)
+      remoteBusyTimer = null
+    }
+    if (disposed || remoteModeState.mode !== 'remote' || !syncing.running || remoteBusyPollMs <= 0) {
+      return
+    }
+    remoteBusyTimer = setTimeout(() => {
+      remoteBusyTimer = null
+      if (disposed || remoteModeState.mode !== 'remote') {
+        return
+      }
+      void proxyRemoteAction('quota.get').catch(() => {})
+    }, remoteBusyPollMs)
+    if (typeof remoteBusyTimer.unref === 'function') {
+      remoteBusyTimer.unref()
+    }
+  }
+
+  async function resolveDataSource() {
+    await loadRemotePref()
+    let servers = []
+    try {
+      const listed = listPairedServers()
+      if (Array.isArray(listed)) {
+        servers = listed
+      }
+    } catch {
+      servers = []
+    }
+    const rawPref = remoteSourcePref || config.remoteServer || 'auto'
+    const preference = rawPref === 'local' ? 'local' : rawPref === 'auto' || !rawPref ? 'auto' : rawPref
+
+    if (preference === 'local') {
+      remoteModeState = { mode: 'local', activeServer: null, availableServers: servers, preference: 'local' }
+      stopRemoteTimers()
+      return remoteModeState
+    }
+
+    if (preference === 'auto') {
+      const localAvailable = await checkLocalAgy().catch(() => false)
+      if (!localAvailable && servers.length > 0) {
+        remoteModeState = { mode: 'remote', activeServer: servers[0], availableServers: servers, preference: 'auto' }
+        stopPolling()
+        ensureRemoteSyncPolling()
+        return remoteModeState
+      }
+      remoteModeState = { mode: 'local', activeServer: null, availableServers: servers, preference: 'auto' }
+      stopRemoteTimers()
+      return remoteModeState
+    }
+
+    const matched = resolveTargetServer(servers, preference)
+    if (matched) {
+      remoteModeState = { mode: 'remote', activeServer: matched, availableServers: servers, preference: matched.id }
+      stopPolling()
+      ensureRemoteSyncPolling()
+      return remoteModeState
+    }
+
+    remoteModeState = { mode: 'local', activeServer: null, availableServers: servers, preference }
+    stopRemoteTimers()
+    return remoteModeState
+  }
+
+  function applyRemoteSnapshot(remotePayload) {
+    if (!remotePayload || typeof remotePayload !== 'object') {
+      throw makeSafeError('remote_invalid', '远端主机返回了无效的额度数据')
+    }
+    state.status = typeof remotePayload.status === 'string' ? remotePayload.status : 'ok'
+    state.windows = Array.isArray(remotePayload.windows)
+      ? remotePayload.windows.map((window) => ({ ...window }))
+      : null
+    state.accounts = Array.isArray(remotePayload.accounts) ? copyAccounts(remotePayload.accounts) : []
+    state.accountCount =
+      typeof remotePayload.accountCount === 'number' ? remotePayload.accountCount : state.accounts.length
+    state.cachedCount =
+      typeof remotePayload.cachedCount === 'number'
+        ? remotePayload.cachedCount
+        : state.accounts.filter((a) => Array.isArray(a.windows) && a.windows.length > 0).length
+    remoteAuthorizedCount =
+      typeof remotePayload.authorizedCount === 'number'
+        ? remotePayload.authorizedCount
+        : state.accounts.filter((a) => a.hasCredential).length
+    state.updatedAt = typeof remotePayload.updatedAt === 'string' ? remotePayload.updatedAt : null
+    state.lastError = remotePayload.lastError ? { ...remotePayload.lastError } : null
+    nextRefreshAt = typeof remotePayload.nextRefreshAt === 'string' ? remotePayload.nextRefreshAt : null
+    promptLatched = remotePayload.promptLatched === true
+    switchingAccountId = typeof remotePayload.switchingAccountId === 'string' ? remotePayload.switchingAccountId : null
+    syncing =
+      remotePayload.syncing && typeof remotePayload.syncing === 'object'
+        ? {
+            running: remotePayload.syncing.running === true,
+            kind: remotePayload.syncing.kind ?? null,
+            done: remotePayload.syncing.done ?? 0,
+            total: remotePayload.syncing.total ?? 0,
+            message: remotePayload.syncing.message ?? null,
+            error: remotePayload.syncing.error ?? null
+          }
+        : { running: false, kind: null, done: 0, total: 0, message: null, error: null }
+    scheduleRemoteBusyFollowup()
+  }
+
+  async function proxyRemoteAction(op, extra = {}) {
+    const source = await resolveDataSource()
+    if (source.mode !== 'remote' || !source.activeServer) {
+      throw makeSafeError('remote_unavailable', '未找到可用的远端 Orca 服务器')
+    }
+    const server = source.activeServer
+    const remoteState = await invokeRemoteAction(server, { op, ...extra })
+    if (disposed) {
+      return getPublicState()
+    }
+    applyRemoteSnapshot(remoteState)
+    await syncStatusBar()
+    postStateToPanels()
+    return getPublicState()
   }
 
   async function saveCredential(accountId, contents) {
@@ -1178,7 +1364,12 @@ export function createAgyQuotaController(orca, options = {}) {
 
   function getPublicState() {
     const accounts = copyAccounts(state.accounts)
-    const authorizedCount = accounts ? accounts.filter((account) => account.hasCredential).length : cache.credentialAccountIds.length
+    const authorizedCount =
+      remoteModeState.mode === 'remote'
+        ? remoteAuthorizedCount
+        : accounts
+          ? accounts.filter((account) => account.hasCredential).length
+          : cache.credentialAccountIds.length
     const cachedCount = accounts
       ? accounts.filter((account) => Array.isArray(account.windows) && account.windows.length > 0).length
       : state.cachedCount ?? 0
@@ -1199,7 +1390,14 @@ export function createAgyQuotaController(orca, options = {}) {
       promptLatched,
       switchingAccountId,
       syncing: { ...syncing },
-      authSession: authManager.getPublicSession()
+      authSession: remoteModeState.mode === 'remote' ? null : authManager.getPublicSession(),
+      remoteSource: {
+        mode: remoteModeState.mode,
+        activeServerId: remoteModeState.activeServer?.id ?? null,
+        activeServerName: remoteModeState.activeServer?.name ?? null,
+        preference: remoteModeState.preference,
+        availableServers: remoteModeState.availableServers.map((s) => ({ id: s.id, name: s.name }))
+      }
     }
   }
 
@@ -1253,11 +1451,13 @@ export function createAgyQuotaController(orca, options = {}) {
     }
     const uiLanguage = ['auto', 'en', 'zh-CN'].includes(settings.uiLanguage) ? settings.uiLanguage : 'auto'
     const subscriptionCsvPath = typeof settings.subscriptionCsvPath === 'string' ? settings.subscriptionCsvPath.trim() : ''
+    const remoteServer = typeof settings.remoteServer === 'string' ? settings.remoteServer.trim() : ''
     config = {
       uiLanguage,
       pollIntervalMinutes: clampInt(settings.pollIntervalMinutes, DEFAULT_POLL_INTERVAL_MINUTES, 5, 120),
       warnThresholdPercent: clampInt(settings.warnThresholdPercent, DEFAULT_WARN_THRESHOLD_PERCENT, 50, 99),
-      subscriptionCsvPath
+      subscriptionCsvPath,
+      remoteServer
     }
     return { ...config }
   }
@@ -1439,6 +1639,27 @@ export function createAgyQuotaController(orca, options = {}) {
     if (disposed) {
       return getPublicState()
     }
+    const source = await resolveDataSource()
+    if (source.mode === 'remote' && source.activeServer) {
+      const readOnlyReasons = new Set(['startup', 'poll', 'panel', 'remote-poll', 'source-switch'])
+      const remoteOp = readOnlyReasons.has(reason) ? 'quota.get' : 'quota.refresh'
+      try {
+        await proxyRemoteAction(remoteOp)
+        orca.log(`[agy-usage-status] synced remote (${source.activeServer.name}, ${remoteOp})`)
+      } catch (error) {
+        if (disposed) {
+          return getPublicState()
+        }
+        const kind = typeof error?.code === 'string' ? error.code : 'remote_error'
+        const message = error instanceof Error ? error.message : '远端 Orca 同步失败'
+        state.status = state.windows ? 'stale' : 'error'
+        state.lastError = { kind, message }
+        await syncStatusBar()
+        postStateToPanels()
+        orca.log(`[agy-usage-status] remote sync failed (${source.activeServer.name}, ${kind})`)
+      }
+      return getPublicState()
+    }
     if (promptLatched && reason === 'poll') {
       return getPublicState()
     }
@@ -1530,6 +1751,10 @@ export function createAgyQuotaController(orca, options = {}) {
 
   async function refreshAccount(accountId) {
     await loadCache()
+    const source = await resolveDataSource()
+    if (source.mode === 'remote') {
+      return proxyRemoteAction('quota.refreshAccount', { accountId })
+    }
     if (!accountId || typeof accountId !== 'string') {
       return refresh({ reason: 'account-refresh' })
     }
@@ -1593,6 +1818,10 @@ export function createAgyQuotaController(orca, options = {}) {
 
   async function captureCurrentAccount() {
     await loadCache()
+    const source = await resolveDataSource()
+    if (source.mode === 'remote') {
+      return proxyRemoteAction('account.captureCurrent')
+    }
     try {
       lastRoster = await fetchRoster()
       migrateExtraAccountsIntoRoster()
@@ -1662,6 +1891,9 @@ export function createAgyQuotaController(orca, options = {}) {
   }
 
   function refreshAllAuthorized(opts = {}) {
+    if (remoteModeState.mode === 'remote') {
+      return proxyRemoteAction('quota.refreshAll')
+    }
     if (inFlightBatch) {
       return opts.awaitCompletion ? inFlightBatch : Promise.resolve(getPublicState())
     }
@@ -1839,6 +2071,9 @@ export function createAgyQuotaController(orca, options = {}) {
   }
 
   function syncAllFromOrca(opts = {}) {
+    if (remoteModeState.mode === 'remote') {
+      return proxyRemoteAction('accounts.syncAllFromOrca', { forceRecapture: opts.forceRecapture === true })
+    }
     if (inFlightBatch) {
       return opts.awaitCompletion ? inFlightBatch : Promise.resolve(getPublicState())
     }
@@ -1919,6 +2154,10 @@ export function createAgyQuotaController(orca, options = {}) {
 
   async function selectAccount(accountId) {
     await loadCache()
+    const source = await resolveDataSource()
+    if (source.mode === 'remote') {
+      return proxyRemoteAction('account.select', { accountId })
+    }
     if (!accountId || typeof accountId !== 'string') {
       throw makeSafeError('invalid_account', '缺少要切换的账号 ID')
     }
@@ -1972,6 +2211,12 @@ export function createAgyQuotaController(orca, options = {}) {
 
   async function setAccountMeta({ accountId, plan, expiresAt, expiryNote, autoRenew, clear = false } = {}) {
     await loadCache()
+    const source = await resolveDataSource()
+    if (source.mode === 'remote') {
+      return proxyRemoteAction('account.setMeta', {
+        meta: { accountId, plan, expiresAt, expiryNote, autoRenew, clear }
+      })
+    }
     if (!accountId || typeof accountId !== 'string') {
       throw makeSafeError('invalid_account', '缺少账号 ID')
     }
@@ -1997,6 +2242,10 @@ export function createAgyQuotaController(orca, options = {}) {
 
   async function removeAccountCredential({ accountId, removeAccount = false } = {}) {
     await loadCache()
+    const source = await resolveDataSource()
+    if (source.mode === 'remote') {
+      return proxyRemoteAction('account.removeCredential', { accountId, removeAccount })
+    }
     if (!accountId || typeof accountId !== 'string') {
       throw makeSafeError('invalid_account', '缺少账号 ID')
     }
@@ -2013,13 +2262,83 @@ export function createAgyQuotaController(orca, options = {}) {
     return getPublicState()
   }
 
+  async function setRemoteSourcePreference(target) {
+    const normalized = typeof target === 'string' ? target.trim() : ''
+    remotePrefLoaded = true
+    remoteSourcePref = !normalized || normalized === 'auto' ? null : normalized
+    await hostCallSafe('storage.set', { key: STORAGE_REMOTE_PREF_KEY, value: remoteSourcePref ?? '' })
+    state = { status: 'idle', windows: null, accounts: null, accountCount: 0, cachedCount: 0, updatedAt: null, lastError: null }
+    syncing = { running: false, kind: null, done: 0, total: 0, message: null, error: null }
+    switchingAccountId = null
+    remoteAuthorizedCount = 0
+    await resolveDataSource()
+    if (remoteModeState.mode === 'local') {
+      await hydrateFromCache()
+    }
+    return refresh({ reason: 'source-switch' })
+  }
+
+  async function handleRemoteRpc(args = {}) {
+    await loadConfig()
+    await loadCache()
+    const source = await resolveDataSource()
+    if (source.mode === 'remote') {
+      throw makeSafeError('remote_loop_blocked', 'Target Orca host is itself in remote-mirror mode.')
+    }
+    const op = typeof args?.op === 'string' ? args.op : 'quota.get'
+    if (op === 'quota.get') {
+      const current = getPublicState()
+      if (current.status === 'idle') {
+        return refresh({ reason: 'remote-get' })
+      }
+      return current
+    }
+    if (op === 'quota.refresh') {
+      return refresh({ reason: 'remote-refresh' })
+    }
+    if (op === 'quota.refreshAccount') {
+      return refreshAccount(args.accountId)
+    }
+    if (op === 'quota.refreshAll') {
+      return refreshAllAuthorized()
+    }
+    if (op === 'account.captureCurrent') {
+      return captureCurrentAccount()
+    }
+    if (op === 'account.select') {
+      return selectAccount(args.accountId)
+    }
+    if (op === 'account.setMeta') {
+      return setAccountMeta(args.meta ?? {})
+    }
+    if (op === 'accounts.syncAllFromOrca') {
+      return syncAllFromOrca({ forceRecapture: args.forceRecapture === true })
+    }
+    if (op === 'account.removeCredential') {
+      return removeAccountCredential({
+        accountId: args.accountId,
+        removeAccount: args.removeAccount === true
+      })
+    }
+    throw makeSafeError('unknown_remote_op', `Unsupported remote op: ${op}`)
+  }
+
   async function handleSettingsChanged() {
     if (disposed) {
       return
     }
+    const prevMode = remoteModeState.mode
+    const prevServerId = remoteModeState.activeServer?.id ?? null
     await loadConfig()
-    rebuildAccounts()
-    startPolling()
+    await resolveDataSource()
+    if (remoteModeState.mode !== prevMode || (remoteModeState.activeServer?.id ?? null) !== prevServerId) {
+      await refresh({ reason: 'source-switch' })
+      return
+    }
+    if (remoteModeState.mode === 'local') {
+      rebuildAccounts()
+      startPolling()
+    }
     await syncStatusBar()
     postStateToPanels()
   }
@@ -2027,6 +2346,7 @@ export function createAgyQuotaController(orca, options = {}) {
   function dispose() {
     disposed = true
     stopPolling()
+    stopRemoteTimers()
     stopClock()
     authManager.dispose()
   }
@@ -2046,6 +2366,8 @@ export function createAgyQuotaController(orca, options = {}) {
     cancelAuth,
     setAccountMeta,
     removeAccountCredential,
+    setRemoteSourcePreference,
+    handleRemoteRpc,
     syncStatusBar,
     tickStatusBar,
     startPolling,
@@ -2061,7 +2383,12 @@ let activeDisposables = []
 export default async function activate(orca, options = {}) {
   activeController = createAgyQuotaController(orca, { fetchRoster: () => listAntigravityAccounts(), ...options })
   activeDisposables = [
-    orca.commands.register('refresh', () => activeController.refresh({ reason: 'command' })),
+    orca.commands.register('refresh', (args) => {
+      if (args && typeof args === 'object' && args.remoteRpc === true) {
+        return activeController.handleRemoteRpc(args)
+      }
+      return activeController.refresh({ reason: 'command' })
+    }),
     orca.panels.handle('quota.get', async () => {
       const current = activeController.getPublicState()
       if (current.status === 'idle') {
@@ -2069,6 +2396,7 @@ export default async function activate(orca, options = {}) {
       }
       return current
     }),
+    orca.panels.handle('source.select', (input) => activeController.setRemoteSourcePreference(input?.target)),
     orca.panels.handle('quota.refresh', () => activeController.refresh({ reason: 'panel-refresh' })),
     orca.panels.handle('quota.refreshAccount', (input) => activeController.refreshAccount(input?.accountId)),
     orca.panels.handle('quota.refreshAll', () => activeController.refreshAllAuthorized()),

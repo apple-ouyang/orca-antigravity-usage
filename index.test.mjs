@@ -957,7 +957,7 @@ test('public release manifest and subscription defaults contain no private paths
   const manifest = JSON.parse(readFileSync(join(PLUGIN_DIR, 'orca-plugin.json'), 'utf8'))
   assert.equal(manifest.manifestVersion, 2)
   assert.equal(manifest.id, 'antigravity-usage')
-  assert.equal(manifest.version, '1.0.0')
+  assert.equal(manifest.version, '1.1.0')
   assert.equal(manifest.publisher, undefined)
   assert.equal(manifest.license, 'MIT')
   assert.equal(manifest.icon, 'assets/icon.png')
@@ -965,4 +965,231 @@ test('public release manifest and subscription defaults contain no private paths
   assert.equal(DEFAULT_SUBSCRIPTION_CSV_PATH, null)
   assert.equal(expandCsvPath('~/subs.csv', '/home/demo'), '/home/demo/subs.csv')
   assert.equal(loadSubscriptionLedger({ env: {} }).size, 0)
+})
+
+test('listPairedOrcaServers parses orca-environments.json, applies sidecar preference, and sorts by lastUsedAt', async () => {
+  const { listPairedOrcaServers, normalizeWsEndpoint } = await import('./remote-bridge.mjs')
+  const { mkdtempSync, rmSync, writeFileSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const dir = mkdtempSync(join(tmpdir(), 'orca-envs-'))
+  try {
+    writeFileSync(
+      join(dir, 'orca-environments.json'),
+      JSON.stringify({
+        version: 1,
+        environments: [
+          {
+            id: 'env-old',
+            name: 'Older Box',
+            lastUsedAt: 1000,
+            preferredEndpointId: 'ep1',
+            endpoints: [{ id: 'ep1', label: 'LAN', endpoint: 'ws://192.168.1.5:6768', deviceToken: 'tok-old', publicKeyB64: 'A'.repeat(44) }]
+          },
+          {
+            id: 'env-mac',
+            name: 'Mac Studio',
+            lastUsedAt: 5000,
+            preferredEndpointId: 'ep-lan',
+            endpoints: [
+              { id: 'ep-lan', label: 'LAN', endpoint: 'ws://192.168.1.10:6768', deviceToken: 'tok-1', publicKeyB64: 'B'.repeat(44) },
+              { id: 'ep-pub', label: 'Public', endpoint: 'https://orca.example.com', deviceToken: 'tok-2', publicKeyB64: 'B'.repeat(44) }
+            ]
+          }
+        ]
+      })
+    )
+    writeFileSync(
+      join(dir, 'orca-environments.sidecar.json'),
+      JSON.stringify({ entries: { 'env-mac': { preferredEndpointId: 'ep-pub', lastUsedAt: 9000 } } })
+    )
+    const servers = listPairedOrcaServers({ userDataDir: dir })
+    assert.equal(servers.length, 2)
+    assert.equal(servers[0].id, 'env-mac')
+    assert.equal(servers[0].preferredEndpointId, 'ep-pub')
+    assert.equal(servers[0].endpoints[1].endpoint, 'wss://orca.example.com')
+    assert.equal(normalizeWsEndpoint('http://127.0.0.1:6768'), 'ws://127.0.0.1:6768')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('sendOrcaE2eeRpc completes NaCl E2EE handshake, handles keepalive, and returns encrypted RPC result', async () => {
+  const { createRequire } = await import('node:module')
+  const { decryptE2eeFrame, encryptE2eeFrame, invokeRemoteAntigravityAction } = await import('./remote-bridge.mjs')
+  const req = createRequire(import.meta.url)
+  const nacl = req('./vendor/nacl-fast.min.cjs')
+  const serverKp = nacl.box.keyPair()
+  const serverPubB64 = Buffer.from(serverKp.publicKey).toString('base64')
+  const expectedToken = 'pair-token-demo'
+  const seenInvocations = []
+
+  class MockE2eeWebSocket {
+    constructor(url) {
+      this.url = url
+      this.listeners = new Map()
+      this.sharedKey = null
+      this.stage = 'hello'
+      queueMicrotask(() => this.emit('open', {}))
+    }
+    addEventListener(type, fn) {
+      const list = this.listeners.get(type) ?? []
+      list.push(fn)
+      this.listeners.set(type, list)
+    }
+    emit(type, ev) {
+      for (const fn of this.listeners.get(type) ?? []) fn(ev)
+    }
+    send(frame) {
+      if (this.stage === 'hello') {
+        const hello = JSON.parse(frame)
+        assert.equal(hello.type, 'e2ee_hello')
+        const clientPub = Uint8Array.from(Buffer.from(hello.publicKeyB64, 'base64'))
+        this.sharedKey = nacl.box.before(clientPub, serverKp.secretKey)
+        this.stage = 'auth'
+        queueMicrotask(() => this.emit('message', { data: JSON.stringify({ type: 'e2ee_ready' }) }))
+        return
+      }
+      const plaintext = decryptE2eeFrame(frame, this.sharedKey)
+      const msg = JSON.parse(plaintext)
+      if (this.stage === 'auth') {
+        assert.equal(msg.type, 'e2ee_auth')
+        assert.equal(msg.deviceToken, expectedToken)
+        this.stage = 'rpc'
+        queueMicrotask(() =>
+          this.emit('message', { data: encryptE2eeFrame(JSON.stringify({ type: 'e2ee_authenticated' }), this.sharedKey) })
+        )
+        return
+      }
+      seenInvocations.push(msg)
+      queueMicrotask(() => {
+        this.emit('message', { data: encryptE2eeFrame(JSON.stringify({ type: 'keepalive' }), this.sharedKey) })
+        this.emit('message', {
+          data: encryptE2eeFrame(
+            JSON.stringify({ id: msg.id, ok: true, result: { status: 'ok', accountCount: 3 } }),
+            this.sharedKey
+          )
+        })
+      })
+    }
+    close() {}
+  }
+
+  const server = {
+    id: 'srv-1',
+    name: 'Host Mac',
+    preferredEndpointId: 'ep-1',
+    endpoints: [{ id: 'ep-1', label: 'Public', endpoint: 'wss://orca.example.com', deviceToken: expectedToken, publicKeyB64: serverPubB64 }]
+  }
+  const result = await invokeRemoteAntigravityAction(server, { op: 'quota.get' }, { WebSocketImpl: MockE2eeWebSocket })
+  assert.deepEqual(result, { status: 'ok', accountCount: 3 })
+  assert.equal(seenInvocations.length, 1)
+  assert.equal(seenInvocations[0].method, 'plugins.invokeCommand')
+  assert.equal(seenInvocations[0].params.pluginKey, 'apple-ouyang.antigravity-usage')
+  assert.equal(seenInvocations[0].params.commandId, 'refresh')
+  assert.deepEqual(seenInvocations[0].params.args, { remoteRpc: true, op: 'quota.get' })
+})
+
+test('client without local agy automatically mirrors paired Remote Orca Server and forwards account switch', async () => {
+  const { createAgyQuotaController } = await import('./index.mjs')
+  const switchedOnHost = []
+
+  // Simulated Host Mac controller
+  const hostUpdates = []
+  const hostOrca = {
+    log: () => {},
+    host: {
+      call: async (method) => {
+        if (method === 'settings.get') return { settings: {} }
+        if (method === 'storage.get') return { value: null }
+        if (method === 'storage.set') return { ok: true }
+        if (method === 'statusBar.update') {
+          hostUpdates.push(method)
+          return { ok: true }
+        }
+        return { ok: true }
+      }
+    },
+    panels: { post: () => {} }
+  }
+  let hostActiveId = 'acc-1'
+  const hostController = createAgyQuotaController(hostOrca, {
+    hasLocalAgy: async () => true,
+    listPairedServers: () => [],
+    fetchRoster: async () => ({
+      activeAccountId: hostActiveId,
+      selectedAccountId: hostActiveId,
+      accounts: [
+        { id: 'acc-1', label: 'a@example.com', email: 'a@example.com', active: hostActiveId === 'acc-1', origin: 'orca' },
+        { id: 'acc-2', label: 'b@example.com', email: 'b@example.com', active: hostActiveId === 'acc-2', origin: 'orca' }
+      ]
+    }),
+    selectOrcaAccount: async (id) => {
+      switchedOnHost.push(id)
+      hostActiveId = id
+    },
+    fetchQuota: async () => ({
+      windows: [
+        { id: 'gemini-5h', group: 'Gemini', groupShort: 'Gm', window: '5h', windowLabel: '5 小时', summary: true, label: 'Gemini 5 小时', usedPct: hostActiveId === 'acc-1' ? 25 : 5, resetsAt: '2026-12-03T10:00:00.000Z' }
+      ]
+    }),
+    loadSubscriptionLedger: () => new Map([['a@example.com', { plan: 'Ultra 20x', expiresAt: '2026-12-28' }]]),
+    setInterval: () => 1,
+    clearInterval: () => {}
+  })
+  await hostController.refresh({ reason: 'startup' })
+
+  // Simulated Windows Client controller (no local agy, paired to Host Mac)
+  const clientStatusBars = []
+  const clientStorage = new Map()
+  const clientOrca = {
+    log: () => {},
+    host: {
+      call: async (method, params) => {
+        if (method === 'settings.get') return { settings: {} }
+        if (method === 'storage.get') return { value: clientStorage.get(params.key) ?? null }
+        if (method === 'storage.set') {
+          clientStorage.set(params.key, params.value)
+          return { ok: true }
+        }
+        if (method === 'statusBar.update') {
+          clientStatusBars.push(params)
+          return { ok: true }
+        }
+        return { ok: true }
+      }
+    },
+    panels: { post: () => {} }
+  }
+  const clientController = createAgyQuotaController(clientOrca, {
+    hasLocalAgy: async () => false,
+    listPairedServers: () => [
+      { id: 'mac-host', name: 'My Mac', preferredEndpointId: 'ep1', lastUsedAt: 1000, endpoints: [{ id: 'ep1', label: 'Public', endpoint: 'wss://orca.example.com', deviceToken: 't', publicKeyB64: 'B'.repeat(44) }] }
+    ],
+    invokeRemoteAction: async (_server, payload) => hostController.handleRemoteRpc({ remoteRpc: true, ...payload }),
+    remoteSyncPollMs: 0,
+    remoteBusyPollMs: 0,
+    setInterval: () => 1,
+    clearInterval: () => {}
+  })
+
+  const initial = await clientController.refresh({ reason: 'startup' })
+  assert.equal(initial.remoteSource.mode, 'remote')
+  assert.equal(initial.remoteSource.activeServerName, 'My Mac')
+  assert.equal(initial.accounts.length, 2)
+  assert.equal(initial.accounts[0].plan, 'Ultra 20x')
+  assert.equal(initial.accounts[0].expiresAt, '2026-12-28')
+  assert.equal(initial.windows[0].usedPct, 25)
+  assert.ok(clientStatusBars.some((sb) => sb.text.includes('25%')))
+
+  // Switching account on Windows forwards to Mac host and reflects Mac's new active quota!
+  const afterSwitch = await clientController.selectAccount('acc-2')
+  assert.deepEqual(switchedOnHost, ['acc-2'])
+  assert.equal(afterSwitch.windows[0].usedPct, 5)
+  assert.equal(afterSwitch.accounts.find((a) => a.id === 'acc-2').active, true)
+
+  // Recursion protection: client in remote mode refuses incoming remoteRpc
+  await assert.rejects(() => clientController.handleRemoteRpc({ op: 'quota.get' }), /remote-mirror mode/)
+
+  clientController.dispose()
+  hostController.dispose()
 })

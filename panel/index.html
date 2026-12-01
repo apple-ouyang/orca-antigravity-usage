@@ -86,6 +86,47 @@
         gap: 6px;
         margin-bottom: 10px;
       }
+      .source-bar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        margin-bottom: 8px;
+        padding: 5px 8px;
+        border-radius: 8px;
+        border: 1px solid var(--mp-line);
+        background: var(--mp-card-2);
+        font-size: 11px;
+        color: var(--mp-muted);
+      }
+      .source-bar[hidden] { display: none; }
+      .source-badge {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        min-width: 0;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .source-dot {
+        width: 6px;
+        height: 6px;
+        border-radius: 999px;
+        background: var(--mp-faint);
+        flex-shrink: 0;
+      }
+      .source-dot.remote { background: var(--mp-green); }
+      .source-select {
+        border: 1px solid var(--mp-line);
+        background: var(--mp-pill);
+        color: var(--mp-fg);
+        border-radius: 6px;
+        padding: 2px 6px;
+        font-size: 11px;
+        font-family: inherit;
+        max-width: 150px;
+      }
       button {
         appearance: none;
         border: 1px solid var(--mp-line);
@@ -410,6 +451,14 @@
       <button id="refresh" type="button">Refresh</button>
     </div>
 
+    <div id="source-bar" class="source-bar" hidden>
+      <span class="source-badge">
+        <span id="source-dot" class="source-dot"></span>
+        <span id="source-label">Local</span>
+      </span>
+      <select id="source-select" class="source-select" aria-label="Data source"></select>
+    </div>
+
     <div id="toolbar" class="toolbar">
       <button id="btn-refresh-all" type="button" class="btn-xs">Refresh All</button>
       <button id="btn-sync-orca" type="button" class="btn-xs">Sync Orca</button>
@@ -483,6 +532,10 @@
         var elPanelTitle = document.getElementById('panel-title')
         var elRefresh = document.getElementById('refresh')
         var elUpdated = document.getElementById('updated')
+        var elSourceBar = document.getElementById('source-bar')
+        var elSourceDot = document.getElementById('source-dot')
+        var elSourceLabel = document.getElementById('source-label')
+        var elSourceSelect = document.getElementById('source-select')
         var elBtnRefreshAll = document.getElementById('btn-refresh-all')
         var elBtnSyncOrca = document.getElementById('btn-sync-orca')
         var elBtnAuthAdd = document.getElementById('btn-auth-add')
@@ -905,6 +958,47 @@
           var accounts = state && Array.isArray(state.accounts) ? state.accounts : []
           var authorizedCount = state && typeof state.authorizedCount === 'number' ? state.authorizedCount : 0
           var cachedCount = state && typeof state.cachedCount === 'number' ? state.cachedCount : 0
+          var remoteSource = state && state.remoteSource ? state.remoteSource : null
+          var isRemoteMode = Boolean(remoteSource && remoteSource.mode === 'remote')
+          var availableServers =
+            remoteSource && Array.isArray(remoteSource.availableServers) ? remoteSource.availableServers : []
+
+          if (availableServers.length > 0) {
+            elSourceBar.hidden = false
+            elSourceDot.className = 'source-dot' + (isRemoteMode ? ' remote' : '')
+            elSourceLabel.textContent = isRemoteMode
+              ? (zh ? '远端主机：' : 'Remote: ') + (remoteSource.activeServerName || 'Orca')
+              : zh
+                ? '本机模式'
+                : 'Local host'
+            var prefVal = remoteSource.preference || 'auto'
+            var optionSig = [prefVal, zh ? '1' : '0']
+              .concat(availableServers.map(function (s) { return s.id + ':' + s.name }))
+              .join('|')
+            if (elSourceSelect.dataset.sig !== optionSig) {
+              elSourceSelect.dataset.sig = optionSig
+              elSourceSelect.innerHTML = ''
+              var optAuto = document.createElement('option')
+              optAuto.value = 'auto'
+              optAuto.textContent = zh ? '自动' : 'Auto'
+              elSourceSelect.append(optAuto)
+              var optLocal = document.createElement('option')
+              optLocal.value = 'local'
+              optLocal.textContent = zh ? '仅本机' : 'Local only'
+              elSourceSelect.append(optLocal)
+              for (var sIdx = 0; sIdx < availableServers.length; sIdx += 1) {
+                var srv = availableServers[sIdx]
+                var optSrv = document.createElement('option')
+                optSrv.value = srv.id
+                optSrv.textContent = srv.name
+                elSourceSelect.append(optSrv)
+              }
+            }
+            elSourceSelect.value = prefVal
+          } else {
+            elSourceBar.hidden = true
+          }
+          elBtnAuthAdd.hidden = isRemoteMode
 
           if (state && state.updatedAt) {
             var updatedIso = state.updatedAt
@@ -1293,6 +1387,9 @@
 
         elRefresh.addEventListener('click', function () {
           void loadQuota('quota.refresh')
+        })
+        elSourceSelect.addEventListener('change', function () {
+          void runAction('source.select', { target: elSourceSelect.value }, 30000)
         })
         elBtnRefreshAll.addEventListener('click', function () {
           elSyncConfirm.hidden = true
