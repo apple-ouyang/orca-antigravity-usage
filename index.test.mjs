@@ -1,0 +1,968 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { PassThrough } from 'node:stream'
+import { fileURLToPath } from 'node:url'
+import { dirname, join } from 'node:path'
+import activate, {
+  STORAGE_CACHE_KEY,
+  agyCandidates,
+  attachQuotaToAccounts,
+  computeQuotaTone,
+  createAgyQuotaController,
+  deactivate,
+  envForAgy,
+  findAgyBinary,
+  formatLocalTime,
+  formatResetCaption,
+  formatResetPassedCaption,
+  formatResetRelative,
+  formatStatusBarState,
+  formatTimeAgo,
+  formatUpdatedSummary,
+  parseAgyUsageOutput,
+  parseAntigravityAccountList,
+  readAgyQuota,
+  resetInstant,
+  secretKeyForAccount
+} from './index.mjs'
+import {
+  createInteractiveAuthManager,
+  decodeKeychainCredentialValue,
+  extractAuthorizationCode,
+  isSafeGoogleAuthUrl,
+  parseNativeCredential,
+  sandboxTokenPath
+} from './credentials.mjs'
+import {
+  DEFAULT_SUBSCRIPTION_CSV_PATH,
+  expandCsvPath,
+  loadSubscriptionLedger,
+  normalizePlanLabel,
+  parseExpiryDate,
+  parseSubscriptionLedgerCsv
+} from './subscriptions.mjs'
+
+const PLUGIN_DIR = dirname(fileURLToPath(import.meta.url))
+
+const JSON_FIXTURE = JSON.stringify({
+  conversation_id: '',
+  status: 'SUCCESS',
+  response: 'ignored',
+  num_turns: 0,
+  command: {
+    name: 'usage',
+    data: {
+      groups: [
+        {
+          name: 'Gemini Models',
+          buckets: [
+            { id: 'gemini-weekly', window: 'weekly', remaining_fraction: 0.94, reset_time: '2026-12-05T07:14:10Z' },
+            { id: 'gemini-5h', window: '5h', remaining_fraction: 0.85, reset_time: '2026-11-28T12:14:10Z' },
+            { id: 'gemini-extra', window: 'weekly', remaining_fraction: 0, disabled: true }
+          ]
+        },
+        {
+          name: 'Claude and GPT models',
+          buckets: [
+            { id: '3p-weekly', window: 'weekly', remaining_fraction: 0.98, reset_time: '2026-12-05T07:48:41Z' },
+            { id: '3p-5h', window: '5h', remaining_fraction: 0.96, reset_time: '2026-11-28T12:48:41Z' }
+          ]
+        }
+      ]
+    }
+  }
+})
+
+function makeJwt(claims) {
+  const header = Buffer.from(JSON.stringify({ alg: 'RS256', typ: 'JWT' })).toString('base64url')
+  const body = Buffer.from(JSON.stringify(claims)).toString('base64url')
+  return `${header}.${body}.sig`
+}
+
+function makeCredJson({ email, subject, accessToken = 'ya29.test-token', refreshToken = '1//test-refresh' }) {
+  const payload = {
+    auth_method: 'oauth-personal',
+    id_token_email: email,
+    token: {
+      access_token: accessToken,
+      refresh_token: refreshToken,
+      token_type: 'Bearer',
+      ...(subject ? { id_token: makeJwt({ iss: 'https://accounts.google.com', sub: subject, email, email_verified: true }) } : {})
+    }
+  }
+  return JSON.stringify(payload)
+}
+
+function createFakeOrca(settings = {}, backing = {}) {
+  const statusUpdates = []
+  const notifications = []
+  const logs = []
+  const commands = new Map()
+  const panelHandlers = new Map()
+  const storage = backing.storage ?? new Map()
+  const secrets = backing.secrets ?? new Map()
+  const posted = []
+  const orca = {
+    statusUpdates,
+    notifications,
+    logs,
+    storage,
+    secrets,
+    posted,
+    commandHandlers: commands,
+    panelHandlers,
+    commandsApi: {
+      register(id, handler) {
+        commands.set(id, handler)
+        return { dispose: () => commands.delete(id) }
+      }
+    },
+    panels: {
+      handle(name, handler) {
+        panelHandlers.set(name, handler)
+        return { dispose: () => panelHandlers.delete(name) }
+      },
+      post(event, payload) {
+        posted.push({ event, payload })
+      }
+    },
+    settings: { onDidChange() { return { dispose() {} } } },
+    host: {
+      async call(method, params) {
+        if (method === 'settings.get') return { settings: { ...settings } }
+        if (method === 'statusBar.update') {
+          statusUpdates.push(params)
+          return { ok: true }
+        }
+        if (method === 'notifications.show') {
+          notifications.push(params)
+          return { delivered: true }
+        }
+        if (method === 'storage.get') {
+          return { value: storage.has(params.key) ? structuredClone(storage.get(params.key)) : null }
+        }
+        if (method === 'storage.set') {
+          storage.set(params.key, structuredClone(params.value))
+          return { ok: true }
+        }
+        if (method === 'storage.delete') {
+          storage.delete(params.key)
+          return { ok: true }
+        }
+        if (method === 'secrets.get') {
+          return { value: secrets.has(params.key) ? secrets.get(params.key) : null }
+        }
+        if (method === 'secrets.set') {
+          secrets.set(params.key, params.value)
+          return { ok: true }
+        }
+        if (method === 'secrets.delete') {
+          secrets.delete(params.key)
+          return { ok: true }
+        }
+        throw new Error(`unexpected host call: ${method}`)
+      }
+    },
+    log(message) {
+      logs.push(String(message))
+    }
+  }
+  orca.commands = orca.commandsApi
+  return orca
+}
+
+test('parses the json envelope into used percents and skips disabled buckets', () => {
+  const parsed = parseAgyUsageOutput(JSON_FIXTURE)
+  assert.equal(parsed.kind, 'ok')
+  assert.deepEqual(
+    parsed.windows.map((window) => [window.id, window.usedPct, window.summary]),
+    [
+      ['gemini-weekly', 6, false],
+      ['gemini-5h', 15, true],
+      ['3p-weekly', 2, false],
+      ['3p-5h', 4, true]
+    ]
+  )
+})
+
+test('falls back to tab-separated remaining percents', () => {
+  const stdout = [
+    'Gemini Models\tFive Hour Limit Remaining\t85%\t2026-11-28T12:14:10Z',
+    'Claude and GPT models\tWeekly Limit Remaining\t98%\t2026-12-05T07:48:41Z',
+    'noise'
+  ].join('\n')
+  const parsed = parseAgyUsageOutput(stdout)
+  assert.equal(parsed.kind, 'ok')
+  assert.equal(parsed.windows[0].groupShort, 'Gm')
+  assert.equal(parsed.windows[0].usedPct, 15)
+  assert.equal(parsed.windows[0].window, '5h')
+  assert.equal(parsed.windows[1].groupShort, '3p')
+  assert.equal(parsed.windows[1].usedPct, 2)
+  assert.equal(parsed.windows[1].window, 'weekly')
+})
+
+test('classifies signed-out text and a model turn', () => {
+  assert.equal(parseAgyUsageOutput('', 'Not authenticated. Run agy login.').kind, 'signed_out')
+  assert.equal(parseAgyUsageOutput('Authentication required. Please visit the URL to log in:').kind, 'signed_out')
+  assert.equal(
+    parseAgyUsageOutput(JSON.stringify({ status: 'SUCCESS', num_turns: 1, response: 'hello' })).kind,
+    'prompt'
+  )
+})
+
+test('status bar shows the five-hour used percents and local tooltip times', () => {
+  const parsed = parseAgyUsageOutput(JSON_FIXTURE)
+  const nowMs = Date.parse('2026-11-28T08:05:00.000Z')
+  const view = formatStatusBarState(
+    { status: 'ok', windows: parsed.windows, updatedAt: '2026-11-28T08:00:00.000Z' },
+    80,
+    nowMs,
+    { timeZone: 'Asia/Shanghai' }
+  )
+  assert.equal(view.text, 'Agy Gm 15% · 3p 4%')
+  assert.equal(view.tone, 'success')
+  assert.match(view.tooltip, /更新于 5 分钟前 · 16:00/)
+  assert.match(view.tooltip, /Gemini 5 小时: 15% 已用 · 4 小时 9 分钟后重置（20:14）/)
+  assert.match(view.tooltip, /Gemini 每周: 6% 已用 · 6 天 23 小时 9 分后重置（12\/05 15:14）/)
+  assert.doesNotMatch(view.tooltip, /T\d{2}:\d{2}:\d{2}/)
+  assert.equal(computeQuotaTone(parsed.windows.map((window) => ({ ...window, usedPct: 96 }))), 'danger')
+})
+
+test('reset label and Orca-style relative/local time formatters work across boundaries', () => {
+  const nowMs = Date.parse('2026-11-29T03:00:00Z') // 11:00 Asia/Shanghai
+  assert.equal(formatResetRelative('2026-11-28T12:14:10Z', Date.parse('2026-11-28T08:00:00Z')), '4h 14m')
+  assert.equal(formatTimeAgo('2026-11-29T02:59:30Z', nowMs), '刚刚')
+  assert.equal(formatTimeAgo('2026-11-29T02:47:00Z', nowMs), '13 分钟前')
+  assert.equal(formatTimeAgo('2026-11-29T00:10:00Z', nowMs), '2 小时前')
+  assert.equal(formatTimeAgo('2026-11-27T02:00:00Z', nowMs), '2 天前')
+  assert.equal(formatTimeAgo('2026-11-29T03:05:00Z', nowMs), '刚刚')
+
+  assert.equal(formatResetCaption('2026-11-29T03:00:00Z', nowMs), '现在重置')
+  assert.equal(formatResetCaption('2026-11-29T03:00:30Z', nowMs), '30 秒后重置')
+  assert.equal(formatResetCaption('2026-11-29T03:42:00Z', nowMs), '42 分钟后重置')
+  assert.equal(formatResetCaption('2026-11-29T03:42:15Z', nowMs), '42 分 15 秒后重置')
+  assert.equal(formatResetCaption('2026-11-29T07:14:00Z', nowMs), '4 小时 14 分钟后重置')
+  assert.equal(formatResetCaption('2026-12-05T07:14:00Z', nowMs), '6 天 4 小时 14 分后重置')
+  assert.equal(formatResetCaption('2026-12-05T07:00:00Z', nowMs), '6 天 4 小时后重置')
+  assert.equal(formatResetCaption('2026-12-05T03:15:00Z', nowMs), '6 天 15 分后重置')
+  assert.equal(formatResetPassedCaption('2026-11-29T02:59:40Z', nowMs), '预计刚刚重置')
+  assert.equal(formatResetPassedCaption('2026-11-29T02:55:00Z', nowMs), '预计已在 5 分钟前重置')
+  assert.equal(formatResetPassedCaption('2026-11-28T13:00:00Z', nowMs), '预计已在 14 小时前重置')
+  assert.equal(formatResetPassedCaption(null, nowMs), '预计已重置')
+
+  const tz = { timeZone: 'Asia/Shanghai' }
+  assert.equal(formatLocalTime('2026-11-29T06:21:00Z', nowMs, tz), '14:21')
+  assert.equal(formatLocalTime('2026-11-29T18:14:00Z', nowMs, tz), '明天 02:14')
+  assert.equal(formatLocalTime('2026-11-28T15:40:00Z', nowMs, tz), '昨天 23:40')
+  assert.equal(formatLocalTime('2026-12-05T07:14:10Z', nowMs, tz), '12/05 15:14')
+  assert.equal(formatLocalTime('2027-01-02T01:05:00Z', nowMs, tz), '2027/01/02 09:05')
+  assert.equal(formatUpdatedSummary('2026-11-29T02:53:00Z', nowMs, tz), '更新于 7 分钟前 · 10:53')
+  assert.equal(formatUpdatedSummary(null, nowMs, tz), '尚未更新')
+})
+
+test('finds the first executable candidate', async () => {
+  assert.deepEqual(agyCandidates({ AGY_BIN: '/tmp/agy' }, '/home/me')[0], '/tmp/agy')
+  const found = await findAgyBinary({
+    candidates: ['/missing', '/present'],
+    access: async (filePath) => {
+      if (filePath !== '/present') throw new Error('missing')
+    }
+  })
+  assert.equal(found, '/present')
+})
+
+test('fills the shell proxy when the plugin host has none', () => {
+  const text = [
+    'export NO_PROXY=localhost,127.0.0.1',
+    'export HTTP_PROXY="http://127.0.0.1:7890"',
+    'export HTTPS_PROXY="$HTTP_PROXY"',
+    'export ALL_PROXY="$HTTP_PROXY"'
+  ].join('\n')
+  const filled = envForAgy(
+    { PATH: '/usr/bin', HOME: '/home/me' },
+    {
+      home: '/home/me',
+      readFile: () => text,
+      runScutil: () => {
+        throw new Error('scutil should not run when the shell file has a proxy')
+      }
+    }
+  )
+  assert.equal(filled.proxySource, 'shell-file')
+  assert.equal(filled.env.HTTPS_PROXY, 'http://127.0.0.1:7890')
+  assert.equal(filled.env.ALL_PROXY, 'http://127.0.0.1:7890')
+  assert.equal(filled.env.NO_PROXY, 'localhost,127.0.0.1')
+  assert.match(filled.env.PATH, /^\/home\/me\/\.local\/bin:/)
+
+  const kept = envForAgy(
+    { HTTP_PROXY: 'http://127.0.0.1:1', PATH: '/usr/bin' },
+    {
+      home: '/home/me',
+      readFile: () => {
+        throw new Error('existing proxy must win')
+      }
+    }
+  )
+  assert.equal(kept.proxySource, 'env')
+  assert.equal(kept.env.HTTP_PROXY, 'http://127.0.0.1:1')
+
+  const scutil = [
+    'HTTPEnable : 1',
+    'HTTPPort : 7890',
+    'HTTPProxy : 127.0.0.1',
+    'HTTPSEnable : 1',
+    'HTTPSPort : 7890',
+    'HTTPSProxy : 127.0.0.1'
+  ].join('\n')
+  const fromSystem = envForAgy(
+    {},
+    {
+      home: '/home/me',
+      readFile: () => {
+        throw new Error('missing')
+      },
+      runScutil: () => scutil
+    }
+  )
+  assert.equal(fromSystem.proxySource, 'scutil')
+  assert.equal(fromSystem.env.https_proxy, 'http://127.0.0.1:7890')
+  assert.equal(fromSystem.env.HOME, '/home/me')
+})
+
+test('readAgyQuota passes the filled proxy to agy and ignores stdin', async () => {
+  let seen = null
+  const result = await readAgyQuota({
+    bin: '/tmp/agy',
+    env: { PATH: '/usr/bin', HOME: '/home/me' },
+    home: '/home/me',
+    readFile: () => 'export HTTP_PROXY="http://127.0.0.1:7890"\nexport HTTPS_PROXY="$HTTP_PROXY"\n',
+    run: async (bin, context) => {
+      seen = { bin, proxy: context.env.HTTPS_PROXY, proxySource: context.proxySource, stdio: context.stdio }
+      return { stdout: JSON_FIXTURE, stderr: '' }
+    }
+  })
+  assert.equal(seen.bin, '/tmp/agy')
+  assert.equal(seen.proxy, 'http://127.0.0.1:7890')
+  assert.equal(seen.proxySource, 'shell-file')
+  assert.deepEqual(seen.stdio, ['ignore', 'pipe', 'pipe'])
+  assert.equal(result.windows.length, 4)
+})
+
+test('readAgyQuota reports a missing binary without spawning', async () => {
+  await assert.rejects(
+    () => readAgyQuota({ bin: null, candidates: [], access: async () => { throw new Error('missing') } }),
+    (error) => error.kind === 'no_binary'
+  )
+})
+
+test('controller publishes a reading and keeps it when the next poll fails', async () => {
+  const orca = createFakeOrca({ pollIntervalMinutes: 15, warnThresholdPercent: 80 })
+  let calls = 0
+  const controller = createAgyQuotaController(orca, {
+    fetchQuota: async () => {
+      calls += 1
+      if (calls === 1) return { windows: parseAgyUsageOutput(JSON_FIXTURE).windows }
+      const error = new Error('network')
+      error.kind = 'fetch_error'
+      throw error
+    },
+    setInterval: () => ({ unref() {} }),
+    clearInterval: () => {}
+  })
+  const first = await controller.refresh({ reason: 'startup' })
+  assert.equal(first.status, 'ok')
+  assert.equal(first.accountCount, 1)
+  assert.equal(first.accounts[0].label, '当前登录')
+  assert.equal(orca.statusUpdates.at(-1).text, 'Agy Gm 15% · 3p 4%')
+  assert.doesNotMatch(orca.statusUpdates.at(-1).tooltip, /个账号/)
+  const second = await controller.refresh({ reason: 'poll' })
+  assert.equal(second.status, 'stale')
+  assert.equal(second.windows.length, 4)
+  assert.match(orca.statusUpdates.at(-1).text, /!$/)
+  controller.dispose()
+})
+
+test('a prompt answer stops later polls', async () => {
+  const orca = createFakeOrca()
+  let calls = 0
+  const controller = createAgyQuotaController(orca, {
+    fetchQuota: async () => {
+      calls += 1
+      const error = new Error('prompt')
+      error.kind = 'prompt'
+      throw error
+    },
+    setInterval: () => ({ unref() {} }),
+    clearInterval: () => {}
+  })
+  await controller.refresh({ reason: 'startup' })
+  await controller.refresh({ reason: 'poll' })
+  assert.equal(calls, 1)
+  assert.equal(orca.statusUpdates.at(-1).text, 'Agy 停读')
+  controller.dispose()
+})
+
+test('activate registers all panel handlers and does not throw', async () => {
+  const orca = createFakeOrca()
+  await activate(orca, {
+    fetchQuota: async () => ({ windows: parseAgyUsageOutput(JSON_FIXTURE).windows }),
+    fetchRoster: async () => ({ accounts: [], activeAccountId: null }),
+    setInterval: () => ({ unref() {} }),
+    clearInterval: () => {}
+  })
+  assert.equal(typeof orca.commandHandlers.get('refresh'), 'function')
+  for (const name of [
+    'quota.get',
+    'quota.refresh',
+    'quota.refreshAccount',
+    'quota.refreshAll',
+    'account.captureCurrent',
+    'account.select',
+    'account.setMeta',
+    'accounts.syncAllFromOrca',
+    'account.removeCredential',
+    'auth.start',
+    'auth.openUrl',
+    'auth.submit',
+    'auth.cancel'
+  ]) {
+    assert.equal(typeof orca.panelHandlers.get(name), 'function', `missing handler ${name}`)
+  }
+  await orca.panelHandlers.get('quota.get')()
+  deactivate()
+})
+
+test('controller tracks nextRefreshAt and ticks status bar tooltip without re-fetching', async () => {
+  const orca = createFakeOrca({ pollIntervalMinutes: 15, warnThresholdPercent: 80 })
+  let currentMs = Date.parse('2026-11-28T08:00:00.000Z')
+  let calls = 0
+  const controller = createAgyQuotaController(orca, {
+    now: () => currentMs,
+    fetchQuota: async () => {
+      calls += 1
+      return { windows: parseAgyUsageOutput(JSON_FIXTURE).windows }
+    },
+    setInterval: () => ({ unref() {} }),
+    clearInterval: () => {}
+  })
+  const first = await controller.refresh({ reason: 'startup' })
+  assert.equal(first.nextRefreshAt, '2026-11-28T08:15:00.000Z')
+  const countBeforeTick = orca.statusUpdates.length
+  await controller.tickStatusBar()
+  assert.equal(orca.statusUpdates.length, countBeforeTick)
+
+  currentMs += 5 * 60_000
+  await controller.tickStatusBar()
+  assert.equal(calls, 1)
+  assert.equal(orca.statusUpdates.length, countBeforeTick + 1)
+  assert.match(orca.statusUpdates.at(-1).tooltip, /更新于 5 分钟前/)
+  controller.dispose()
+})
+
+test('panel html inline script parses cleanly and obeys Orca panel shell constraints', () => {
+  const html = readFileSync(join(PLUGIN_DIR, 'panel', 'index.html'), 'utf8')
+  const match = /<script>([\s\S]*?)<\/script>/.exec(html)
+  assert.ok(match, 'panel/index.html should have an inline script')
+  assert.doesNotThrow(() => new Function(match[1]))
+  assert.match(html, /formatResetCaption/)
+  assert.match(html, /formatTimeAgo/)
+  assert.match(html, /formatLocalTime/)
+  assert.match(html, /EARLIEST_RESET_MS/)
+  assert.match(html, /未读取/)
+  assert.match(html, /一键同步/)
+  assert.match(html, /登录授权/)
+  assert.match(html, /formatResetPassedCaption/)
+  assert.match(html, /预计已在 /)
+  assert.match(html, /account\.select/)
+  assert.match(html, /account\.setMeta/)
+  assert.match(html, /formatExpiryInfo/)
+  assert.match(html, /refreshActiveBtn/)
+  assert.doesNotMatch(html, /'解绑'/)
+  assert.doesNotMatch(html, /data-plan="Ultra 家庭组"/)
+  // No redundant "已授权" pill next to account names
+  assert.doesNotMatch(html, /textContent\s*=\s*'已授权'/)
+  // Orca panel shell blocks <a href> and <form> submits; verify panel avoids both.
+  assert.doesNotMatch(html, /<a\s+[^>]*href=/i)
+  assert.doesNotMatch(html, /<form[\s>]/i)
+})
+
+test('epoch reset times are unknown, not a reset that already happened', () => {
+  const parsed = parseAgyUsageOutput(
+    JSON.stringify({
+      status: 'SUCCESS',
+      num_turns: 0,
+      command: {
+        name: 'usage',
+        data: {
+          groups: [
+            {
+              name: 'Claude and GPT models',
+              buckets: [{ id: '3p-5h', window: '5h', remaining_fraction: 1, reset_time: '1970-01-01T00:00:00.000Z' }]
+            }
+          ]
+        }
+      }
+    })
+  )
+  assert.equal(parsed.kind, 'ok')
+  assert.equal(parsed.windows[0].usedPct, 0)
+  assert.equal(parsed.windows[0].resetsAt, null)
+  assert.equal(resetInstant('1970-01-01T00:00:00Z'), null)
+  assert.equal(resetInstant(0), null)
+  assert.equal(formatResetCaption('1970-01-01T00:00:00.000Z'), null)
+  assert.equal(formatResetRelative('1970-01-01T00:00:00Z'), '--')
+  assert.equal(formatLocalTime(0), null)
+  assert.equal(formatLocalTime('1970-01-01T00:00:00.000Z'), null)
+})
+
+test('saved accounts keep the live reading on the signed-in row only when cache is empty', () => {
+  const roster = parseAntigravityAccountList({
+    result: {
+      activeAccountId: 'b',
+      accounts: [
+        { id: 'a', email: 'one@example.com' },
+        { id: 'b', email: 'two@example.com' }
+      ]
+    }
+  })
+  const windows = parseAgyUsageOutput(JSON_FIXTURE).windows
+  const accounts = attachQuotaToAccounts(roster, windows)
+  assert.equal(accounts[0].id, 'b')
+  assert.equal(accounts[0].active, true)
+  assert.equal(accounts[0].status, 'ok')
+  assert.equal(accounts[0].windows.length, 4)
+  assert.equal(accounts[1].id, 'a')
+  assert.equal(accounts[1].status, 'unread')
+  assert.equal(accounts[1].windows, null)
+  const selectedOnly = parseAntigravityAccountList({
+    selectedAccountId: 'a',
+    accounts: [{ id: 'a', email: 'one@example.com' }, { id: 'b' }]
+  })
+  assert.equal(selectedOnly.accounts[0].id, 'a')
+  assert.equal(selectedOnly.accounts[1].label, '账号 2')
+  const nowMs = Date.parse('2026-11-28T08:05:00.000Z')
+  const view = formatStatusBarState(
+    { status: 'ok', windows, updatedAt: '2026-11-28T08:00:00.000Z', accountCount: 4 },
+    80,
+    nowMs,
+    { timeZone: 'Asia/Shanghai' }
+  )
+  assert.equal(view.text, 'Agy Gm 15% · 3p 4%')
+  assert.match(view.tooltip, /4 个账号/)
+  assert.doesNotMatch(view.tooltip, /example\.com/)
+})
+
+test('credential codec decodes keychain wrappers, validates JSON, and parses auth codes safely', () => {
+  const credJson = makeCredJson({ email: 'alice@gmail.com', subject: 'sub-123' })
+  const b64 = `go-keyring-base64:${Buffer.from(credJson, 'utf8').toString('base64')}`
+  const hex = `go-keyring-encoded:${Buffer.from(credJson, 'utf8').toString('hex')}`
+  assert.equal(decodeKeychainCredentialValue(b64), credJson)
+  assert.equal(decodeKeychainCredentialValue(hex), credJson)
+
+  const parsed = parseNativeCredential(credJson)
+  assert.equal(parsed.email, 'alice@gmail.com')
+  assert.equal(parsed.subject, 'sub-123')
+  assert.throws(() => parseNativeCredential('{"auth_method":"oauth"}'), /缺少必填字段/)
+
+  assert.equal(
+    extractAuthorizationCode('https://antigravity.google/oauth-callback?state=xyz&code=4%2F0AbCdEf&scope=openid'),
+    '4/0AbCdEf'
+  )
+  assert.equal(extractAuthorizationCode('code=4/0Plain&scope=openid'), '4/0Plain')
+  assert.equal(extractAuthorizationCode('  4/0RawCode  '), '4/0RawCode')
+  assert.equal(extractAuthorizationCode('line1\nline2'), null)
+
+  assert.equal(isSafeGoogleAuthUrl('https://accounts.google.com/o/oauth2/auth?client_id=1'), true)
+  assert.equal(isSafeGoogleAuthUrl('https://evil.example/o/oauth2/auth'), false)
+  assert.equal(isSafeGoogleAuthUrl('javascript:alert(1)'), false)
+})
+
+test('persists quota across account switches and survives controller restart', async () => {
+  const sharedStorage = new Map()
+  const sharedSecrets = new Map()
+  const windowsA = parseAgyUsageOutput(JSON_FIXTURE).windows
+  const windowsB = windowsA.map((w) => ({ ...w, usedPct: Math.min(99, w.usedPct + 20) }))
+  let activeId = 'a'
+  let nowMs = Date.parse('2026-11-30T09:00:00.000Z')
+
+  const makeRoster = () =>
+    parseAntigravityAccountList({
+      result: {
+        activeAccountId: activeId,
+        accounts: [
+          { id: 'a', email: 'one@example.com', subject: 'sub-a' },
+          { id: 'b', email: 'two@example.com', subject: 'sub-b' }
+        ]
+      }
+    })
+
+  const orca1 = createFakeOrca({}, { storage: sharedStorage, secrets: sharedSecrets })
+  const c1 = createAgyQuotaController(orca1, {
+    now: () => nowMs,
+    fetchRoster: async () => makeRoster(),
+    fetchQuota: async () => ({ windows: activeId === 'a' ? windowsA : windowsB }),
+    setInterval: () => ({ unref() {} }),
+    clearInterval: () => {}
+  })
+
+  // 1. Read account A
+  await c1.refresh({ reason: 'startup' })
+  assert.ok(sharedStorage.has(STORAGE_CACHE_KEY))
+
+  // 2. Switch to account B and read B -> A stays cached instead of turning unread!
+  activeId = 'b'
+  nowMs += 5 * 60_000
+  const afterSwitch = await c1.refresh({ reason: 'manual' })
+  assert.equal(afterSwitch.accounts[0].id, 'b')
+  assert.equal(afterSwitch.accounts[0].status, 'ok')
+  assert.equal(afterSwitch.accounts[0].windows[1].usedPct, 35)
+  assert.equal(afterSwitch.accounts[1].id, 'a')
+  assert.equal(afterSwitch.accounts[1].status, 'cached')
+  assert.equal(afterSwitch.accounts[1].windows[1].usedPct, 15)
+  assert.equal(afterSwitch.accounts[1].updatedAt, '2026-11-30T09:00:00.000Z')
+  assert.equal(afterSwitch.cachedCount, 2)
+  assert.equal(orca1.logs.some((line) => line.includes('@')), false)
+  c1.dispose()
+
+  // 3. New controller hydrates cached readings for both accounts immediately before live fetch
+  const orca2 = createFakeOrca({}, { storage: sharedStorage, secrets: sharedSecrets })
+  const c2 = createAgyQuotaController(orca2, {
+    now: () => nowMs + 60_000,
+    fetchRoster: async () => makeRoster(),
+    fetchQuota: async () => ({ windows: windowsB }),
+    setInterval: () => ({ unref() {} }),
+    clearInterval: () => {}
+  })
+  const hydrated = await c2.hydrateFromCache()
+  assert.equal(hydrated.cachedCount, 2)
+  assert.equal(hydrated.accounts.find((acc) => acc.id === 'a').status, 'cached')
+  assert.equal(hydrated.accounts.find((acc) => acc.id === 'a').windows[1].usedPct, 15)
+  c2.dispose()
+})
+
+test('refreshes non-active account in sandbox, updates refreshed OAuth token, and never logs secrets', async () => {
+  const orca = createFakeOrca()
+  const windowsA = parseAgyUsageOutput(JSON_FIXTURE).windows
+  const windowsB = windowsA.map((w) => ({ ...w, usedPct: 42 }))
+  const credB = makeCredJson({ email: 'two@example.com', subject: 'sub-b', accessToken: 'old-access-secret' })
+  const credBRefreshed = makeCredJson({ email: 'two@example.com', subject: 'sub-b', accessToken: 'new-access-secret' })
+
+  orca.secrets.set(secretKeyForAccount('b'), credB)
+  orca.storage.set(STORAGE_CACHE_KEY, {
+    version: 1,
+    accounts: {},
+    extraAccounts: [],
+    credentialAccountIds: ['b']
+  })
+
+  const seenCredentials = []
+  const controller = createAgyQuotaController(orca, {
+    fetchRoster: async () =>
+      parseAntigravityAccountList({
+        result: {
+          activeAccountId: 'a',
+          accounts: [
+            { id: 'a', email: 'one@example.com', subject: 'sub-a' },
+            { id: 'b', email: 'two@example.com', subject: 'sub-b' }
+          ]
+        }
+      }),
+    fetchQuota: async () => ({ windows: windowsA }),
+    fetchQuotaWithCredential: async (contents) => {
+      seenCredentials.push(contents)
+      return { windows: windowsB, refreshedCredential: credBRefreshed }
+    },
+    setInterval: () => ({ unref() {} }),
+    clearInterval: () => {}
+  })
+
+  await controller.refresh({ reason: 'startup' })
+  const updated = await controller.refreshAccount('b')
+  assert.equal(seenCredentials.length, 1)
+  assert.equal(seenCredentials[0], credB)
+  assert.equal(orca.secrets.get(secretKeyForAccount('b')), credBRefreshed)
+
+  const rowB = updated.accounts.find((acc) => acc.id === 'b')
+  assert.equal(rowB.status, 'cached')
+  assert.equal(rowB.hasCredential, true)
+  assert.equal(rowB.windows[0].usedPct, 42)
+  assert.equal(orca.logs.some((line) => line.includes('@') || line.includes('access-secret')), false)
+  controller.dispose()
+})
+
+test('syncAllFromOrca captures all accounts, restores original account even on failure, then refreshes in sandboxes', async () => {
+  const orca = createFakeOrca()
+  const windows = parseAgyUsageOutput(JSON_FIXTURE).windows
+  let currentOrcaId = 'a'
+  const selectHistory = []
+  const credsByAccount = {
+    a: makeCredJson({ email: 'one@example.com', subject: 'sub-a', accessToken: 'tok-a' }),
+    b: makeCredJson({ email: 'two@example.com', subject: 'sub-b', accessToken: 'tok-b' }),
+    c: makeCredJson({ email: 'three@example.com', subject: 'sub-c', accessToken: 'tok-c' })
+  }
+
+  const sandboxCalls = []
+  const controller = createAgyQuotaController(orca, {
+    sleep: async () => {},
+    batchStaggerMs: 0,
+    fetchRoster: async () =>
+      parseAntigravityAccountList({
+        result: {
+          activeAccountId: currentOrcaId,
+          accounts: [
+            { id: 'a', email: 'one@example.com', subject: 'sub-a' },
+            { id: 'b', email: 'two@example.com', subject: 'sub-b' },
+            { id: 'c', email: 'three@example.com', subject: 'sub-c' }
+          ]
+        }
+      }),
+    selectOrcaAccount: async (id) => {
+      selectHistory.push(id)
+      if (id === 'c') {
+        throw new Error('simulated switch failure')
+      }
+      currentOrcaId = id
+      return { ok: true }
+    },
+    readNativeCredential: async () => parseNativeCredential(credsByAccount[currentOrcaId]),
+    fetchQuota: async () => ({ windows }),
+    fetchQuotaWithCredential: async (contents) => {
+      sandboxCalls.push(parseNativeCredential(contents).email)
+      return { windows: windows.map((w) => ({ ...w, usedPct: 33 })) }
+    },
+    setInterval: () => ({ unref() {} }),
+    clearInterval: () => {}
+  })
+
+  const finalState = await controller.syncAllFromOrca({ awaitCompletion: true })
+  // Selected b, tried c (failed), and MUST have restored original account 'a'
+  assert.deepEqual(selectHistory, ['b', 'c', 'a'])
+  assert.equal(currentOrcaId, 'a')
+  assert.equal(orca.secrets.get(secretKeyForAccount('a')), credsByAccount.a)
+  assert.equal(orca.secrets.get(secretKeyForAccount('b')), credsByAccount.b)
+  assert.equal(orca.secrets.has(secretKeyForAccount('c')), false)
+  assert.deepEqual(sandboxCalls, ['two@example.com'])
+  assert.equal(finalState.accounts.find((acc) => acc.id === 'b').windows[0].usedPct, 33)
+  assert.equal(finalState.accounts.find((acc) => acc.id === 'c').status, 'error')
+  assert.equal(orca.logs.some((line) => line.includes('@') || line.includes('tok-')), false)
+  controller.dispose()
+})
+
+test('interactive OAuth manager runs isolated agy, accepts pasted callback URL, and binds account without touching Keychain', async () => {
+  const orca = createFakeOrca()
+  const credNew = makeCredJson({ email: 'extra@example.com', subject: 'sub-extra', accessToken: 'tok-extra' })
+  const authUrl = 'https://accounts.google.com/o/oauth2/auth?client_id=test&state=xyz'
+  let capturedSpawnEnv = null
+  let receivedCode = ''
+
+  const fakeSpawn = (_bin, _args, spawnOpts) => {
+    capturedSpawnEnv = spawnOpts.env
+    const child = new EventEmitter()
+    child.stdout = new PassThrough()
+    child.stderr = new PassThrough()
+    child.stdin = new PassThrough()
+    child.kill = () => {
+      child.emit('exit', 0)
+    }
+    child.stdin.on('data', (chunk) => {
+      receivedCode += String(chunk)
+      const tokFile = sandboxTokenPath(spawnOpts.env.HOME)
+      mkdirSync(dirname(tokFile), { recursive: true })
+      writeFileSync(tokFile, credNew, 'utf8')
+      child.stdout.write(`${JSON_FIXTURE}\n`)
+      child.emit('exit', 0)
+    })
+    setImmediate(() => {
+      child.stdout.write(`Authentication required. Please visit the URL to log in:\n  ${authUrl}\n`)
+    })
+    return child
+  }
+
+  const manager = createInteractiveAuthManager({ spawn: fakeSpawn })
+  const controller = createAgyQuotaController(orca, {
+    bin: '/tmp/agy',
+    authManager: manager,
+    fetchRoster: async () =>
+      parseAntigravityAccountList({
+        result: {
+          activeAccountId: 'a',
+          accounts: [{ id: 'a', email: 'one@example.com', subject: 'sub-a' }]
+        }
+      }),
+    fetchQuota: async () => ({ windows: parseAgyUsageOutput(JSON_FIXTURE).windows }),
+    setInterval: () => ({ unref() {} }),
+    clearInterval: () => {}
+  })
+
+  const started = await controller.startAuth({})
+  assert.equal(started.authSession.authUrl, authUrl)
+  assert.ok(capturedSpawnEnv.SSH_CONNECTION)
+  assert.match(capturedSpawnEnv.HOME, /agy-auth-/)
+
+  const completed = await controller.submitAuth({
+    sessionId: started.authSession.sessionId,
+    code: 'https://antigravity.google/oauth-callback?code=4%2F0OAuthCode&state=xyz'
+  })
+  assert.equal(receivedCode.trim(), '4/0OAuthCode')
+  assert.equal(completed.authSession, null)
+  const extra = completed.accounts.find((acc) => acc.label === 'extra@example.com')
+  assert.ok(extra, 'newly authorized extra account should appear in panel list')
+  assert.equal(extra.origin, 'local')
+  assert.equal(extra.hasCredential, true)
+  assert.equal(extra.windows.length, 4)
+  assert.equal(orca.secrets.get(secretKeyForAccount(extra.id)), credNew)
+  assert.equal(orca.logs.some((line) => line.includes('@') || line.includes('tok-extra')), false)
+  controller.dispose()
+})
+
+test('selectAccount switches Orca active account, preserves previous cache, and refreshes the new active account', async () => {
+  const orca = createFakeOrca()
+  const windowsA = parseAgyUsageOutput(JSON_FIXTURE).windows
+  const windowsB = windowsA.map((w) => ({ ...w, usedPct: 55 }))
+  let activeId = 'a'
+  const selectedCalls = []
+
+  const controller = createAgyQuotaController(orca, {
+    fetchRoster: async () =>
+      parseAntigravityAccountList({
+        result: {
+          activeAccountId: activeId,
+          accounts: [
+            { id: 'a', email: 'one@example.com', subject: 'sub-a' },
+            { id: 'b', email: 'two@example.com', subject: 'sub-b' }
+          ]
+        }
+      }),
+    selectOrcaAccount: async (id) => {
+      selectedCalls.push(id)
+      activeId = id
+      return { ok: true }
+    },
+    fetchQuota: async () => ({ windows: activeId === 'a' ? windowsA : windowsB }),
+    setInterval: () => ({ unref() {} }),
+    clearInterval: () => {}
+  })
+
+  await controller.refresh({ reason: 'startup' })
+  const switched = await controller.selectAccount('b')
+  assert.deepEqual(selectedCalls, ['b'])
+  assert.equal(switched.switchingAccountId, null)
+  assert.equal(switched.accounts[0].id, 'b')
+  assert.equal(switched.accounts[0].active, true)
+  assert.equal(switched.accounts[0].status, 'ok')
+  assert.equal(switched.accounts[0].windows[0].usedPct, 55)
+  assert.equal(switched.accounts[1].id, 'a')
+  assert.equal(switched.accounts[1].active, false)
+  assert.equal(switched.accounts[1].status, 'cached')
+  assert.equal(switched.accounts[1].windows[1].usedPct, 15)
+  assert.equal(orca.logs.some((line) => line.includes('@')), false)
+  controller.dispose()
+})
+
+test('parses subscription ledger CSV for plan and expiry without reading password/notes columns, and supports manual overrides', async () => {
+  const csv = [
+    '邮箱,产品,开通日期,到期日期,状态,实付,ego profile,供应商,购买/记录日期,备注',
+    'a@example.com,Google AI Ultra 20x 独立订阅（成品号）,2026-11-12,2026-12-12,在用,¥550,p1,s1,2026-11-12,密码 super-secret-pw',
+    'b@example.com,Google AI Ultra (30 TB) 官方独立直订,2026-11-24,2026-12-24,在用（自动续订）,$199.99,p2,s2,2026-11-24,order-1',
+    'c@example.com,Google AI Ultra 家庭组（外购车位）,2026-11-28,2026-12-28（预计）,申诉中,未记,p3,s3,2026-11-28,note'
+  ].join('\n')
+
+  const ledger = parseSubscriptionLedgerCsv(csv)
+  assert.equal(normalizePlanLabel('Google AI Pro 订阅'), 'Pro')
+  assert.equal(normalizePlanLabel('Google AI Ultra 5x'), 'Ultra 5x')
+  assert.equal(normalizePlanLabel('Google AI Ultra 20x 家庭组（外购车位）'), 'Ultra 20x（家庭组）')
+  assert.equal(normalizePlanLabel('Google AI Ultra 5x 家庭组'), 'Ultra 5x（家庭组）')
+  assert.equal(normalizePlanLabel('Google AI Ultra 独立订阅（外购代开）'), null)
+  assert.equal(normalizePlanLabel('Google AI Ultra 家庭组（外购车位）'), null)
+  assert.deepEqual(parseExpiryDate('2026-12-28（预计）'), { expiresAt: '2026-12-28', expiryNote: '预计' })
+
+  assert.deepEqual(ledger.get('a@example.com'), {
+    plan: 'Ultra 20x',
+    expiresAt: '2026-12-12',
+    expiryNote: null,
+    autoRenew: false
+  })
+  assert.deepEqual(ledger.get('b@example.com'), {
+    plan: 'Ultra 20x',
+    expiresAt: '2026-12-24',
+    expiryNote: '自动续订',
+    autoRenew: true
+  })
+  assert.deepEqual(ledger.get('c@example.com'), {
+    plan: null,
+    expiresAt: '2026-12-28',
+    expiryNote: '预计',
+    autoRenew: false
+  })
+  assert.equal(JSON.stringify([...ledger.values()]).includes('super-secret-pw'), false)
+
+  const orca = createFakeOrca()
+  const controller = createAgyQuotaController(orca, {
+    loadSubscriptionLedger: () => ledger,
+    fetchRoster: async () =>
+      parseAntigravityAccountList({
+        result: {
+          activeAccountId: 'a',
+          accounts: [
+            { id: 'a', email: 'a@example.com', subject: 'sub-a' },
+            { id: 'c', email: 'c@example.com', subject: 'sub-c' }
+          ]
+        }
+      }),
+    fetchQuota: async () => ({ windows: parseAgyUsageOutput(JSON_FIXTURE).windows }),
+    setInterval: () => ({ unref() {} }),
+    clearInterval: () => {}
+  })
+
+  const initial = await controller.refresh({ reason: 'startup' })
+  assert.equal(initial.accounts[0].plan, 'Ultra 20x')
+  assert.equal(initial.accounts[0].expiresAt, '2026-12-12')
+  assert.equal(initial.accounts[0].metaSource, 'ledger')
+  assert.equal(initial.accounts[1].plan, null)
+  assert.equal(initial.accounts[1].expiryNote, '预计')
+
+  // Rejects ambiguous bare Ultra without 20x or 5x
+  await assert.rejects(
+    () => controller.setAccountMeta({ accountId: 'c', plan: 'Ultra' }),
+    (error) => error.kind === 'invalid_plan'
+  )
+  await assert.rejects(
+    () => controller.setAccountMeta({ accountId: 'c', plan: 'Ultra 家庭组' }),
+    (error) => error.kind === 'invalid_plan'
+  )
+
+  // Manual override wins over CSV ledger
+  const overridden = await controller.setAccountMeta({
+    accountId: 'c',
+    plan: 'Ultra 5x',
+    expiresAt: '2027-01-15'
+  })
+  const rowC = overridden.accounts.find((acc) => acc.id === 'c')
+  assert.equal(rowC.plan, 'Ultra 5x')
+  assert.equal(rowC.expiresAt, '2027-01-15')
+  assert.equal(rowC.metaSource, 'manual')
+
+  // Clearing override falls back to CSV ledger
+  const restored = await controller.setAccountMeta({ accountId: 'c', clear: true })
+  const rowCRestored = restored.accounts.find((acc) => acc.id === 'c')
+  assert.equal(rowCRestored.plan, null)
+  assert.equal(rowCRestored.expiresAt, '2026-12-28')
+  assert.equal(rowCRestored.metaSource, 'ledger')
+  controller.dispose()
+})
+
+test('public release manifest and subscription defaults contain no private paths', () => {
+  const manifest = JSON.parse(readFileSync(join(PLUGIN_DIR, 'orca-plugin.json'), 'utf8'))
+  assert.equal(manifest.manifestVersion, 2)
+  assert.equal(manifest.id, 'antigravity-usage')
+  assert.equal(manifest.version, '1.0.0')
+  assert.equal(manifest.publisher, undefined)
+  assert.equal(manifest.license, 'MIT')
+  assert.equal(manifest.icon, 'assets/icon.png')
+  assert.equal(manifest.cover.path, 'assets/cover.png')
+  assert.equal(DEFAULT_SUBSCRIPTION_CSV_PATH, null)
+  assert.equal(expandCsvPath('~/subs.csv', '/home/demo'), '/home/demo/subs.csv')
+  assert.equal(loadSubscriptionLedger({ env: {} }).size, 0)
+})

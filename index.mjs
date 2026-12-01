@@ -1,0 +1,2112 @@
+import { execFile, execFileSync } from 'node:child_process'
+import { readFileSync } from 'node:fs'
+import { access } from 'node:fs/promises'
+import { homedir, tmpdir } from 'node:os'
+import { join } from 'node:path'
+import {
+  createInteractiveAuthManager,
+  openAuthUrlInBrowser,
+  parseNativeCredential,
+  readNativeHostCredential,
+  runAgyQuotaInSandbox,
+  selectOrcaAntigravityAccount
+} from './credentials.mjs'
+import { isAmbiguousUltraPlan, loadSubscriptionLedger, sanitizeAccountMeta } from './subscriptions.mjs'
+
+export const STATUS_BAR_ITEM_ID = 'agy-quota'
+export const DEFAULT_POLL_INTERVAL_MINUTES = 15
+export const DEFAULT_WARN_THRESHOLD_PERCENT = 80
+export const STORAGE_CACHE_KEY = 'quotaCacheV1'
+export const SECRET_CREDENTIAL_PREFIX = 'cred:'
+const FETCH_TIMEOUT_MS = 25_000
+const MAX_OUTPUT_BYTES = 512 * 1024
+const AGY_STDIO = ['ignore', 'pipe', 'pipe']
+const DEFAULT_BATCH_STAGGER_MS = 1_200
+const PROXY_KEYS = ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy']
+const PROXY_PRESENT_KEYS = ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy']
+
+const SIGNED_OUT_PATTERN =
+  /not logged into antigravity|not logged in|not signed in|not authenticated|run agy login|sign in with `?agy`?|authentication required/i
+
+export function secretKeyForAccount(accountId) {
+  return `${SECRET_CREDENTIAL_PREFIX}${accountId}`
+}
+
+export function agyCandidates(env = process.env, home = homedir()) {
+  const values = [env.AGY_BIN, join(home, '.local', 'bin', 'agy'), '/opt/homebrew/bin/agy', '/usr/local/bin/agy']
+  return [...new Set(values.filter((value) => typeof value === 'string' && value.trim().length > 0))]
+}
+
+export async function findAgyBinary(options = {}) {
+  const check = options.access ?? ((filePath) => access(filePath))
+  for (const filePath of options.candidates ?? agyCandidates(options.env, options.home)) {
+    try {
+      await check(filePath)
+      return filePath
+    } catch {
+      // Try the next install location.
+    }
+  }
+  return null
+}
+
+function clampInt(value, fallback, min, max) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    return fallback
+  }
+  return Math.min(max, Math.max(min, Math.round(value)))
+}
+
+function usedPercentFromRemainingFraction(fraction) {
+  if (typeof fraction !== 'number' || !Number.isFinite(fraction)) {
+    return null
+  }
+  return Math.min(100, Math.max(0, Math.round((1 - fraction) * 100)))
+}
+
+function usedPercentFromRemainingText(text) {
+  const match = /(-?\d+(?:\.\d+)?)\s*%/.exec(text ?? '')
+  if (!match) {
+    return null
+  }
+  const remaining = Number(match[1])
+  if (!Number.isFinite(remaining)) {
+    return null
+  }
+  return Math.min(100, Math.max(0, Math.round(100 - remaining)))
+}
+
+const EARLIEST_RESET_MS = Date.UTC(2000, 0, 1)
+
+/** A missing or epoch reset is not a real window boundary. agy sends 1970 when it has no reset. */
+export function resetInstant(value) {
+  let timestamp = Number.NaN
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    timestamp = value
+  } else if (typeof value === 'string' && value.length > 0) {
+    timestamp = Date.parse(value)
+  }
+  if (!Number.isFinite(timestamp) || timestamp < EARLIEST_RESET_MS) {
+    return null
+  }
+  return timestamp
+}
+
+function isoOrNull(value) {
+  const timestamp = resetInstant(value)
+  return timestamp === null ? null : new Date(timestamp).toISOString()
+}
+
+function identityFor(bucketId, groupName, windowName) {
+  const id = typeof bucketId === 'string' ? bucketId : ''
+  const groupText = typeof groupName === 'string' ? groupName : ''
+  const windowText = `${id} ${windowName ?? ''}`
+  let group = 'Quota'
+  let groupShort = 'Q'
+  if (id.startsWith('gemini-') || /gemini/i.test(groupText)) {
+    group = 'Gemini'
+    groupShort = 'Gm'
+  } else if (id.startsWith('3p-') || (/claude/i.test(groupText) && /gpt/i.test(groupText))) {
+    group = 'Claude/GPT'
+    groupShort = '3p'
+  } else if (groupText.trim()) {
+    group = groupText.trim()
+    groupShort = group.slice(0, 2)
+  }
+  const isWeekly = id.endsWith('-weekly') || windowName === 'weekly' || /week/i.test(windowText)
+  const isFiveHour = id.endsWith('-5h') || windowName === '5h' || /five[ _-]?hour|5[ _-]?hour|\b5h\b/i.test(windowText)
+  const window = isFiveHour ? '5h' : isWeekly ? 'weekly' : 'other'
+  return {
+    id: id || `${group}:${window}`,
+    group,
+    groupShort,
+    window,
+    windowLabel: window === '5h' ? '5 小时' : window === 'weekly' ? '每周' : '额度',
+    summary: window === '5h'
+  }
+}
+
+function windowFromParts({ id, group, groupShort, window, windowLabel, summary, usedPct, resetsAt }) {
+  return {
+    id,
+    group,
+    groupShort,
+    window,
+    windowLabel,
+    summary,
+    label: `${group} ${windowLabel}`,
+    usedPct,
+    resetsAt
+  }
+}
+
+function parseEnvelope(value) {
+  if (!value || typeof value !== 'object') {
+    return null
+  }
+  if (value.status !== 'SUCCESS') {
+    return null
+  }
+  const command = value.command
+  if (!command || command.name !== 'usage' || !command.data || !Array.isArray(command.data.groups)) {
+    if (typeof value.num_turns === 'number' && value.num_turns > 0) {
+      return { kind: 'prompt' }
+    }
+    return null
+  }
+  const windows = []
+  for (const group of command.data.groups) {
+    const buckets = Array.isArray(group?.buckets) ? group.buckets : []
+    for (const bucket of buckets) {
+      if (!bucket || bucket.disabled === true) {
+        continue
+      }
+      const usedPct = usedPercentFromRemainingFraction(bucket.remaining_fraction)
+      if (usedPct === null) {
+        continue
+      }
+      const identity = identityFor(bucket.id, group?.name, bucket.window)
+      windows.push(windowFromParts({ ...identity, usedPct, resetsAt: isoOrNull(bucket.reset_time) }))
+    }
+  }
+  return windows.length > 0 ? { kind: 'ok', windows } : { kind: 'empty' }
+}
+
+function parseTabText(text) {
+  const windows = []
+  for (const raw of String(text ?? '').split(/\r?\n/)) {
+    const parts = raw.split('\t').map((part) => part.trim())
+    if (parts.length < 3) {
+      continue
+    }
+    const [group, label, percentText, resetText] = parts
+    const usedPct = usedPercentFromRemainingText(percentText)
+    if (!group || !label || usedPct === null) {
+      continue
+    }
+    const identity = identityFor('', group, label)
+    windows.push(windowFromParts({ ...identity, id: `${identity.group}:${identity.window}`, usedPct, resetsAt: isoOrNull(resetText) }))
+  }
+  return windows
+}
+
+function extractJson(text) {
+  const start = text.indexOf('{')
+  if (start < 0) {
+    return null
+  }
+  try {
+    return JSON.parse(text.slice(start))
+  } catch {
+    return null
+  }
+}
+
+/** Parse `agy -p /usage --output-format json`, falling back to the tab-separated text. */
+export function parseAgyUsageOutput(stdout, stderr = '') {
+  const out = typeof stdout === 'string' ? stdout : ''
+  const err = typeof stderr === 'string' ? stderr : ''
+  const envelope = extractJson(out)
+  if (envelope) {
+    const parsed = parseEnvelope(envelope)
+    if (parsed?.kind === 'ok' || parsed?.kind === 'prompt') {
+      return parsed
+    }
+  }
+  const tabs = parseTabText(out)
+  if (tabs.length > 0) {
+    return { kind: 'ok', windows: tabs }
+  }
+  if (SIGNED_OUT_PATTERN.test(`${out}\n${err}`)) {
+    return { kind: 'signed_out' }
+  }
+  if (envelope && typeof envelope.num_turns === 'number' && envelope.num_turns > 0) {
+    return { kind: 'prompt' }
+  }
+  return { kind: 'empty' }
+}
+
+function normalizeEmail(value) {
+  const email = typeof value === 'string' ? value.trim() : ''
+  return email.includes('@') && email.length <= 120 ? email : null
+}
+
+function normalizeSubject(value) {
+  const subject = typeof value === 'string' ? value.trim() : ''
+  return subject.length > 0 && subject.length <= 160 ? subject : null
+}
+
+function accountLabel(row, index) {
+  const email = normalizeEmail(row?.email)
+  if (email) {
+    return email
+  }
+  return `账号 ${index + 1}`
+}
+
+/** Orca account list JSON. Labels stay in the panel; callers must not log this object. */
+export function parseAntigravityAccountList(payload) {
+  const root = payload && typeof payload === 'object' && payload.result && typeof payload.result === 'object' ? payload.result : payload
+  const rows = root && Array.isArray(root.accounts) ? root.accounts : []
+  const activeAccountId =
+    root && typeof root.activeAccountId === 'string'
+      ? root.activeAccountId
+      : root && typeof root.selectedAccountId === 'string'
+        ? root.selectedAccountId
+        : null
+  const selectedAccountId = root && typeof root.selectedAccountId === 'string' ? root.selectedAccountId : activeAccountId
+  const currentAccount =
+    root && root.currentAccount && typeof root.currentAccount === 'object'
+      ? {
+          email: normalizeEmail(root.currentAccount.email),
+          subject: normalizeSubject(root.currentAccount.subject)
+        }
+      : null
+  const accounts = []
+  for (const row of rows) {
+    if (!row || typeof row.id !== 'string' || row.id.length === 0) {
+      continue
+    }
+    accounts.push({
+      id: row.id,
+      label: accountLabel(row, accounts.length),
+      email: normalizeEmail(row.email),
+      subject: normalizeSubject(row.subject),
+      origin: 'orca',
+      active: activeAccountId !== null && row.id === activeAccountId
+    })
+  }
+  accounts.sort((left, right) => Number(right.active) - Number(left.active))
+  return { accounts, activeAccountId, selectedAccountId, currentAccount }
+}
+
+export function matchCredentialToAccount(credential, accounts = []) {
+  const credSubject = normalizeSubject(credential?.subject)
+  const credEmail = normalizeEmail(credential?.email)?.toLowerCase() ?? null
+  if (credSubject) {
+    const bySub = accounts.find((account) => normalizeSubject(account.subject) === credSubject)
+    if (bySub) {
+      return bySub
+    }
+  }
+  if (credEmail) {
+    const byEmail = accounts.find((account) => {
+      const candidate = normalizeEmail(account.email ?? account.label)?.toLowerCase()
+      return candidate === credEmail
+    })
+    if (byEmail) {
+      return byEmail
+    }
+  }
+  return null
+}
+
+function sanitizeWindow(raw) {
+  if (!raw || typeof raw !== 'object') {
+    return null
+  }
+  const usedPct = typeof raw.usedPct === 'number' && Number.isFinite(raw.usedPct) ? Math.min(100, Math.max(0, Math.round(raw.usedPct))) : null
+  if (usedPct === null) {
+    return null
+  }
+  const group = typeof raw.group === 'string' && raw.group.trim() ? raw.group.trim() : 'Quota'
+  const groupShort = typeof raw.groupShort === 'string' && raw.groupShort.trim() ? raw.groupShort.trim() : group.slice(0, 2)
+  const window = raw.window === '5h' || raw.window === 'weekly' ? raw.window : 'other'
+  const windowLabel = typeof raw.windowLabel === 'string' && raw.windowLabel.trim() ? raw.windowLabel.trim() : window === '5h' ? '5 小时' : window === 'weekly' ? '每周' : '额度'
+  return {
+    id: typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : `${group}:${window}`,
+    group,
+    groupShort,
+    window,
+    windowLabel,
+    summary: raw.summary === true || window === '5h',
+    label: typeof raw.label === 'string' && raw.label.trim() ? raw.label.trim() : `${group} ${windowLabel}`,
+    usedPct,
+    resetsAt: isoOrNull(raw.resetsAt)
+  }
+}
+
+export function sanitizeStoredCache(raw) {
+  const empty = { version: 1, accounts: {}, extraAccounts: [], credentialAccountIds: [], accountMeta: {} }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return empty
+  }
+  const accounts = {}
+  if (raw.accounts && typeof raw.accounts === 'object' && !Array.isArray(raw.accounts)) {
+    for (const [id, entry] of Object.entries(raw.accounts)) {
+      if (!id || !entry || typeof entry !== 'object') {
+        continue
+      }
+      const windows = Array.isArray(entry.windows) ? entry.windows.map(sanitizeWindow).filter(Boolean) : null
+      const updatedAt = typeof entry.updatedAt === 'string' && Number.isFinite(Date.parse(entry.updatedAt)) ? entry.updatedAt : null
+      const lastError =
+        entry.lastError && typeof entry.lastError === 'object' && typeof entry.lastError.message === 'string'
+          ? { kind: typeof entry.lastError.kind === 'string' ? entry.lastError.kind : 'fetch_error', message: entry.lastError.message.slice(0, 240) }
+          : null
+      accounts[id] = {
+        id,
+        label: typeof entry.label === 'string' && entry.label.trim() ? entry.label.trim() : id,
+        email: normalizeEmail(entry.email),
+        subject: normalizeSubject(entry.subject),
+        windows: windows && windows.length > 0 ? windows : null,
+        updatedAt,
+        lastError
+      }
+    }
+  }
+  const extraAccounts = []
+  const seenExtra = new Set()
+  if (Array.isArray(raw.extraAccounts)) {
+    for (const item of raw.extraAccounts) {
+      if (!item || typeof item !== 'object' || typeof item.id !== 'string' || !item.id.trim() || seenExtra.has(item.id)) {
+        continue
+      }
+      seenExtra.add(item.id)
+      const email = normalizeEmail(item.email)
+      extraAccounts.push({
+        id: item.id.trim(),
+        label: typeof item.label === 'string' && item.label.trim() ? item.label.trim() : email ?? item.id.trim(),
+        email,
+        subject: normalizeSubject(item.subject),
+        origin: 'local'
+      })
+    }
+  }
+  const credentialAccountIds = Array.isArray(raw.credentialAccountIds)
+    ? [...new Set(raw.credentialAccountIds.filter((id) => typeof id === 'string' && id.trim().length > 0))]
+    : []
+  const accountMeta = {}
+  if (raw.accountMeta && typeof raw.accountMeta === 'object' && !Array.isArray(raw.accountMeta)) {
+    for (const [id, entry] of Object.entries(raw.accountMeta)) {
+      if (!id) continue
+      const clean = sanitizeAccountMeta(entry)
+      if (clean) {
+        accountMeta[id] = clean
+      }
+    }
+  }
+  return { version: 1, accounts, extraAccounts, credentialAccountIds, accountMeta }
+}
+
+function resolveAccountMetaFields(account, cache, ledger) {
+  const emailKey = normalizeEmail(account.email ?? account.label)?.toLowerCase() ?? null
+  const fromCsv = emailKey && ledger instanceof Map ? ledger.get(emailKey) ?? null : null
+  const manual = cache?.accountMeta?.[account.id] ?? null
+  const plan = manual?.plan ?? fromCsv?.plan ?? null
+  const expiresAt = manual?.expiresAt ?? fromCsv?.expiresAt ?? null
+  const expiryNote = manual ? manual.expiryNote ?? null : fromCsv?.expiryNote ?? null
+  const autoRenew = manual ? manual.autoRenew === true : fromCsv?.autoRenew === true
+  const metaSource = manual ? 'manual' : fromCsv ? 'ledger' : null
+  return { plan, expiresAt, expiryNote, autoRenew, metaSource }
+}
+
+/** Merge saved Orca roster, extra plugin-authorized accounts, cached quotas, and credential flags. */
+export function mergeAccountsWithCache(roster, activeWindows, options = {}) {
+  const saved = Array.isArray(roster?.accounts) ? roster.accounts : []
+  const reading = Array.isArray(activeWindows) ? activeWindows : []
+  const cache = options.cache ?? { accounts: {}, extraAccounts: [], credentialAccountIds: [], accountMeta: {} }
+  const ledger = options.ledger ?? null
+  const credentialIds = new Set(options.credentialIds ?? cache.credentialAccountIds ?? [])
+  const refreshingIds = new Set(options.refreshingIds ?? [])
+  const activeUpdatedAt = options.activeUpdatedAt ?? null
+  const activeStatus = options.activeStatus ?? 'ok'
+  const activeError = options.activeError ?? null
+
+  const combined = []
+  const usedIds = new Set()
+  for (const row of saved) {
+    usedIds.add(row.id)
+    combined.push({ ...row, origin: row.origin ?? 'orca' })
+  }
+  for (const extra of cache.extraAccounts ?? []) {
+    if (usedIds.has(extra.id)) {
+      continue
+    }
+    const collided = matchCredentialToAccount(extra, combined)
+    if (collided) {
+      continue
+    }
+    usedIds.add(extra.id)
+    combined.push({ ...extra, origin: 'local', active: false })
+  }
+
+  if (combined.length === 0) {
+    const fallbackCached = cache.accounts?.current ?? null
+    const windows = reading.length > 0 ? reading : fallbackCached?.windows ?? []
+    const meta = resolveAccountMetaFields({ id: 'current', label: '当前登录', email: null }, cache, ledger)
+    return [
+      {
+        id: 'current',
+        label: '当前登录',
+        email: null,
+        subject: null,
+        origin: 'orca',
+        active: true,
+        status: refreshingIds.has('current')
+          ? 'refreshing'
+          : windows.length > 0
+            ? activeStatus === 'stale'
+              ? 'stale'
+              : 'ok'
+            : activeError
+              ? 'error'
+              : 'empty',
+        windows: windows.length > 0 ? windows : null,
+        updatedAt: activeUpdatedAt ?? fallbackCached?.updatedAt ?? null,
+        lastError: activeStatus === 'ok' ? null : activeError ?? fallbackCached?.lastError ?? null,
+        hasCredential: credentialIds.has('current'),
+        refreshing: refreshingIds.has('current'),
+        ...meta
+      }
+    ]
+  }
+
+  const active = combined.find((account) => account.active) ?? combined[0]
+  const rows = combined.map((account) => {
+    const isActive = account.id === active.id
+    const cached = cache.accounts?.[account.id] ?? null
+    const isRefreshing = refreshingIds.has(account.id)
+    const hasCredential = credentialIds.has(account.id)
+    const meta = resolveAccountMetaFields(
+      { ...account, email: account.email ?? cached?.email ?? null },
+      cache,
+      ledger
+    )
+
+    if (isActive) {
+      const windows = reading.length > 0 ? reading : cached?.windows ?? null
+      const updatedAt = reading.length > 0 ? activeUpdatedAt ?? cached?.updatedAt ?? null : cached?.updatedAt ?? null
+      let status = 'unread'
+      if (isRefreshing) {
+        status = 'refreshing'
+      } else if (windows && windows.length > 0) {
+        status = activeStatus === 'stale' ? 'stale' : 'ok'
+      } else if (activeError) {
+        status = 'error'
+      }
+      return {
+        id: account.id,
+        label: account.label,
+        email: account.email ?? cached?.email ?? null,
+        subject: account.subject ?? cached?.subject ?? null,
+        origin: account.origin ?? 'orca',
+        active: true,
+        status,
+        windows,
+        updatedAt,
+        lastError: activeStatus === 'ok' ? null : activeError ?? cached?.lastError ?? null,
+        hasCredential,
+        refreshing: isRefreshing,
+        ...meta
+      }
+    }
+
+    const windows = cached?.windows && cached.windows.length > 0 ? cached.windows : null
+    let status = 'unread'
+    if (isRefreshing) {
+      status = 'refreshing'
+    } else if (windows) {
+      status = 'cached'
+    } else if (cached?.lastError) {
+      status = 'error'
+    }
+    return {
+      id: account.id,
+      label: account.label,
+      email: account.email ?? cached?.email ?? null,
+      subject: account.subject ?? cached?.subject ?? null,
+      origin: account.origin ?? 'orca',
+      active: false,
+      status,
+      windows,
+      updatedAt: cached?.updatedAt ?? null,
+      lastError: cached?.lastError ?? null,
+      hasCredential,
+      refreshing: isRefreshing,
+      ...meta
+    }
+  })
+
+  rows.sort((left, right) => {
+    if (left.active !== right.active) return Number(right.active) - Number(left.active)
+    const leftHasData = Number(Boolean(left.windows && left.windows.length > 0))
+    const rightHasData = Number(Boolean(right.windows && right.windows.length > 0))
+    if (leftHasData !== rightHasData) return rightHasData - leftHasData
+    if (left.hasCredential !== right.hasCredential) return Number(right.hasCredential) - Number(left.hasCredential)
+    const leftTs = left.updatedAt ? Date.parse(left.updatedAt) : 0
+    const rightTs = right.updatedAt ? Date.parse(right.updatedAt) : 0
+    if (leftTs !== rightTs) return rightTs - leftTs
+    return 0
+  })
+  return rows
+}
+
+/** Back-compat helper: attaches the live active reading onto the roster while honoring any optional cache. */
+export function attachQuotaToAccounts(roster, windows, options = {}) {
+  return mergeAccountsWithCache(roster, windows, options)
+}
+
+function defaultRunOrca() {
+  const prepared = envForAgy(process.env)
+  return new Promise((resolve, reject) => {
+    execFile(
+      'orca',
+      ['account', 'list', '--agent', 'antigravity', '--json'],
+      {
+        timeout: 8_000,
+        maxBuffer: 256 * 1024,
+        cwd: tmpdir(),
+        env: prepared.env,
+        windowsHide: true
+      },
+      (error, stdout) => {
+        if (error) {
+          reject(error)
+          return
+        }
+        resolve(stdout ?? '')
+      }
+    )
+  })
+}
+
+export async function listAntigravityAccounts(options = {}) {
+  const run = options.runOrca ?? defaultRunOrca
+  try {
+    const payload = JSON.parse(await run())
+    return parseAntigravityAccountList(payload)
+  } catch {
+    return { accounts: [], activeAccountId: null, selectedAccountId: null, currentAccount: null }
+  }
+}
+
+function unquoteAssignment(value) {
+  const trimmed = value.trim()
+  if (
+    (trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2) ||
+    (trimmed.startsWith("'") && trimmed.endsWith("'") && trimmed.length >= 2)
+  ) {
+    return trimmed.slice(1, -1)
+  }
+  return trimmed
+}
+
+/** Read `export KEY=value` lines. Whole-value `$OTHER` references resolve to earlier keys. */
+export function proxyAssignmentsFromText(text) {
+  const assigned = {}
+  for (const raw of String(text ?? '').split(/\r?\n/)) {
+    const line = raw.trim()
+    if (!line || line.startsWith('#')) {
+      continue
+    }
+    const match = /^export\s+([A-Za-z_][A-Za-z0-9_]*)=(.*)$/.exec(line)
+    if (!match || !PROXY_KEYS.includes(match[1])) {
+      continue
+    }
+    let value = unquoteAssignment(match[2])
+    const reference = /^\$([A-Za-z_][A-Za-z0-9_]*)$/.exec(value)
+    if (reference) {
+      value = assigned[reference[1]] ?? ''
+    }
+    if (value) {
+      assigned[match[1]] = value
+    }
+  }
+  return assigned
+}
+
+export function proxyAssignmentsFromScutil(text) {
+  const fields = {}
+  for (const raw of String(text ?? '').split(/\r?\n/)) {
+    const match = /^\s*([A-Za-z0-9]+)\s*:\s*(\S+)\s*$/.exec(raw)
+    if (match) {
+      fields[match[1]] = match[2]
+    }
+  }
+  const assigned = {}
+  if (fields.HTTPEnable === '1' && fields.HTTPProxy && fields.HTTPPort) {
+    const url = `http://${fields.HTTPProxy}:${fields.HTTPPort}`
+    assigned.HTTP_PROXY = url
+    assigned.http_proxy = url
+  }
+  if (fields.HTTPSEnable === '1' && fields.HTTPSProxy && fields.HTTPSPort) {
+    const url = `http://${fields.HTTPSProxy}:${fields.HTTPSPort}`
+    assigned.HTTPS_PROXY = url
+    assigned.https_proxy = url
+    assigned.ALL_PROXY = assigned.ALL_PROXY ?? url
+    assigned.all_proxy = assigned.all_proxy ?? url
+  }
+  return assigned
+}
+
+function proxyFileHasEndpoint(assigned) {
+  return PROXY_PRESENT_KEYS.some((key) => typeof assigned[key] === 'string' && assigned[key].length > 0)
+}
+
+export function loadProxyAssignments(options = {}) {
+  const readFile = options.readFile ?? ((filePath) => readFileSync(filePath, 'utf8'))
+  const home = options.home ?? homedir()
+  const filePath = options.proxyFilePath ?? join(home, '.config', 'shell', 'proxy.env')
+  try {
+    const fromFile = proxyAssignmentsFromText(readFile(filePath))
+    if (proxyFileHasEndpoint(fromFile)) {
+      return { source: 'shell-file', assignments: fromFile }
+    }
+  } catch {
+    // The shell proxy file is optional. The system proxy is the fallback.
+  }
+  const runScutil = options.runScutil ?? (() => execFileSync('scutil', ['--proxy'], { encoding: 'utf8', timeout: 2000 }))
+  try {
+    const fromScutil = proxyAssignmentsFromScutil(runScutil())
+    if (proxyFileHasEndpoint(fromScutil)) {
+      return { source: 'scutil', assignments: fromScutil }
+    }
+  } catch {
+    // scutil is macOS-only. A missing proxy is reported by the caller.
+  }
+  return { source: 'none', assignments: {} }
+}
+
+/** Orca's plugin host does not source the login shell, so agy would otherwise dial Google directly and hang. */
+export function envForAgy(baseEnv = process.env, options = {}) {
+  const env = { ...baseEnv }
+  const home = options.home ?? (typeof env.HOME === 'string' && env.HOME.length > 0 ? env.HOME : homedir())
+  if (!env.HOME) {
+    env.HOME = home
+  }
+  const current = typeof env.PATH === 'string' ? env.PATH.split(':').filter(Boolean) : []
+  const extras = [join(home, '.local', 'bin'), '/opt/homebrew/bin', '/usr/local/bin']
+  env.PATH = [...extras.filter((entry) => !current.includes(entry)), ...current].join(':')
+  if (proxyFileHasEndpoint(env)) {
+    return { env, proxySource: 'env' }
+  }
+  const loaded = loadProxyAssignments({ ...options, home })
+  Object.assign(env, loaded.assignments)
+  return { env, proxySource: loaded.source }
+}
+
+function defaultRun(bin, context = {}) {
+  const prepared = context.env ? { env: context.env, proxySource: context.proxySource ?? 'env' } : envForAgy(process.env)
+  return new Promise((resolve, reject) => {
+    execFile(
+      bin,
+      ['-p', '/usage', '--output-format', 'json', '--print-timeout', '20s'],
+      {
+        timeout: FETCH_TIMEOUT_MS,
+        maxBuffer: MAX_OUTPUT_BYTES,
+        cwd: tmpdir(),
+        env: prepared.env,
+        stdio: AGY_STDIO,
+        windowsHide: true
+      },
+      (error, stdout, stderr) => {
+        const out = stdout ?? ''
+        const errText = stderr ?? ''
+        if (error && out.trim().length === 0) {
+          const wrapped = new Error(error.killed ? 'agy timed out' : error.message)
+          wrapped.kind = error.killed ? 'timeout' : 'spawn'
+          wrapped.proxySource = prepared.proxySource
+          reject(wrapped)
+          return
+        }
+        resolve({ stdout: out, stderr: errText })
+      }
+    )
+  })
+}
+
+function interpretParsedQuota(parsed) {
+  if (parsed.kind === 'ok') {
+    return { windows: parsed.windows }
+  }
+  if (parsed.kind === 'prompt') {
+    const error = new Error('agy treated /usage as a prompt. Orca stopped polling so it does not spend quota.')
+    error.kind = 'prompt'
+    throw error
+  }
+  if (parsed.kind === 'signed_out') {
+    const error = new Error('agy is not signed in. Run agy in a terminal and sign in.')
+    error.kind = 'signed_out'
+    throw error
+  }
+  const error = new Error('agy did not report quota.')
+  error.kind = 'no_quota'
+  throw error
+}
+
+export async function readAgyQuota(options = {}) {
+  const bin = options.bin ?? (await findAgyBinary(options))
+  if (!bin) {
+    const error = new Error('agy was not found. Install the Antigravity CLI or set AGY_BIN.')
+    error.kind = 'no_binary'
+    throw error
+  }
+  const run = options.run ?? defaultRun
+  const prepared = envForAgy(options.env ?? process.env, options)
+  const result = await run(bin, { env: prepared.env, proxySource: prepared.proxySource, stdio: AGY_STDIO })
+  const parsed = parseAgyUsageOutput(result.stdout, result.stderr)
+  return interpretParsedQuota(parsed)
+}
+
+export async function readAgyQuotaWithCredential(credentialContents, options = {}) {
+  const bin = options.bin ?? (await findAgyBinary(options))
+  if (!bin) {
+    const error = new Error('agy was not found. Install the Antigravity CLI or set AGY_BIN.')
+    error.kind = 'no_binary'
+    throw error
+  }
+  const prepared = envForAgy(options.env ?? process.env, options)
+  const runSandbox = options.runSandbox ?? runAgyQuotaInSandbox
+  const result = await runSandbox({
+    bin,
+    credentialContents,
+    env: prepared.env,
+    proxySource: prepared.proxySource
+  })
+  const parsed = parseAgyUsageOutput(result.stdout, result.stderr)
+  const quota = interpretParsedQuota(parsed)
+  return { windows: quota.windows, refreshedCredential: result.refreshedCredential ?? null }
+}
+
+export function formatResetRelative(isoString, nowMs = Date.now()) {
+  const targetMs = resetInstant(isoString)
+  if (targetMs === null) {
+    return '--'
+  }
+  const diffMs = targetMs - nowMs
+  if (diffMs <= 0) {
+    return 'now'
+  }
+  const totalMinutes = Math.floor(diffMs / 60_000)
+  if (totalMinutes < 1) {
+    return '<1m'
+  }
+  const days = Math.floor(totalMinutes / 1440)
+  const hours = Math.floor((totalMinutes % 1440) / 60)
+  const minutes = totalMinutes % 60
+  if (days > 0) {
+    return hours > 0 ? `${days}d ${hours}h` : `${days}d`
+  }
+  if (hours > 0) {
+    return minutes > 0 ? `${hours}h ${minutes}m` : `${hours}h`
+  }
+  return `${minutes}m`
+}
+
+export function formatTimeAgo(isoOrMs, nowMs = Date.now()) {
+  const ts = typeof isoOrMs === 'number' ? isoOrMs : typeof isoOrMs === 'string' ? Date.parse(isoOrMs) : Number.NaN
+  if (!Number.isFinite(ts)) {
+    return null
+  }
+  const diffMs = Math.max(0, nowMs - ts)
+  if (diffMs < 60_000) {
+    return '刚刚'
+  }
+  const mins = Math.floor(diffMs / 60_000)
+  if (mins < 60) {
+    return `${mins} 分钟前`
+  }
+  const hours = Math.floor(mins / 60)
+  if (hours < 24) {
+    return `${hours} 小时前`
+  }
+  const days = Math.floor(hours / 24)
+  return `${days} 天前`
+}
+
+export function formatResetPassedCaption(isoOrMs, nowMs = Date.now()) {
+  const ago = formatTimeAgo(isoOrMs, nowMs)
+  if (!ago) {
+    return '预计已重置'
+  }
+  return ago === '刚刚' ? '预计刚刚重置' : `预计已在 ${ago}重置`
+}
+
+export function formatResetCaption(isoOrMs, nowMs = Date.now()) {
+  const targetMs = resetInstant(isoOrMs)
+  if (targetMs === null) {
+    return null
+  }
+  const diffMs = targetMs - nowMs
+  if (diffMs <= 0) {
+    return '现在重置'
+  }
+  const totalSeconds = Math.floor(diffMs / 1000)
+  if (totalSeconds < 60) {
+    return `${Math.max(1, totalSeconds)} 秒后重置`
+  }
+  const totalMinutes = Math.floor(totalSeconds / 60)
+  const seconds = totalSeconds % 60
+  if (totalMinutes < 60) {
+    return seconds > 0 ? `${totalMinutes} 分 ${seconds} 秒后重置` : `${totalMinutes} 分钟后重置`
+  }
+  const days = Math.floor(totalMinutes / 1440)
+  const hours = Math.floor((totalMinutes % 1440) / 60)
+  const minutes = totalMinutes % 60
+  if (days > 0) {
+    const parts = [`${days} 天`]
+    if (hours > 0) parts.push(`${hours} 小时`)
+    if (minutes > 0) parts.push(`${minutes} 分`)
+    return `${parts.join(' ')}后重置`
+  }
+  return minutes > 0 ? `${hours} 小时 ${minutes} 分钟后重置` : `${hours} 小时后重置`
+}
+
+function localDateParts(ms, timeZone) {
+  const options = {
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hourCycle: 'h23'
+  }
+  if (timeZone) {
+    options.timeZone = timeZone
+  }
+  const parts = new Intl.DateTimeFormat('en-CA', options).formatToParts(new Date(ms))
+  const map = {}
+  for (const part of parts) {
+    if (part.type !== 'literal') {
+      map[part.type] = part.value
+    }
+  }
+  const year = Number(map.year)
+  const month = Number(map.month)
+  const day = Number(map.day)
+  return {
+    year,
+    month,
+    day,
+    monthStr: map.month,
+    dayStr: map.day,
+    hhmm: `${map.hour}:${map.minute}`,
+    dayIndex: Math.floor(Date.UTC(year, month - 1, day) / 86_400_000)
+  }
+}
+
+export function formatLocalTime(isoOrMs, nowMs = Date.now(), options = {}) {
+  const ts = resetInstant(isoOrMs)
+  if (ts === null) {
+    return null
+  }
+  const target = localDateParts(ts, options.timeZone)
+  const current = localDateParts(nowMs, options.timeZone)
+  const dayDelta = target.dayIndex - current.dayIndex
+  if (dayDelta === 0) {
+    return target.hhmm
+  }
+  if (dayDelta === 1) {
+    return `明天 ${target.hhmm}`
+  }
+  if (dayDelta === -1) {
+    return `昨天 ${target.hhmm}`
+  }
+  if (target.year === current.year) {
+    return `${target.monthStr}/${target.dayStr} ${target.hhmm}`
+  }
+  return `${target.year}/${target.monthStr}/${target.dayStr} ${target.hhmm}`
+}
+
+export function formatUpdatedSummary(isoOrMs, nowMs = Date.now(), options = {}) {
+  const ago = formatTimeAgo(isoOrMs, nowMs)
+  if (!ago) {
+    return '尚未更新'
+  }
+  const local = formatLocalTime(isoOrMs, nowMs, options)
+  return local ? `更新于 ${ago} · ${local}` : `更新于 ${ago}`
+}
+
+function headlineWindows(windows) {
+  const summary = windows.filter((window) => window.summary)
+  return summary.length > 0 ? summary : windows
+}
+
+export function computeQuotaTone(windows, warnThresholdPercent = DEFAULT_WARN_THRESHOLD_PERCENT) {
+  const values = (windows ?? [])
+    .map((window) => window.usedPct)
+    .filter((value) => typeof value === 'number' && Number.isFinite(value))
+  if (values.length === 0) {
+    return 'neutral'
+  }
+  const warn = clampInt(warnThresholdPercent, DEFAULT_WARN_THRESHOLD_PERCENT, 50, 99)
+  const highest = Math.max(...values)
+  if (highest >= 95) {
+    return 'danger'
+  }
+  if (highest >= warn) {
+    return 'warning'
+  }
+  return 'success'
+}
+
+export function formatStatusBarState(
+  state,
+  warnThresholdPercent = DEFAULT_WARN_THRESHOLD_PERCENT,
+  nowMs = Date.now(),
+  formatOptions = {}
+) {
+  const windows = state?.windows ?? null
+  const status = state?.status ?? 'idle'
+  const lastError = state?.lastError ?? null
+  if (!windows || windows.length === 0) {
+    if (status === 'error') {
+      const kind = lastError?.kind
+      const text = kind === 'signed_out' ? 'Agy 未登录' : kind === 'no_binary' ? 'Agy 未安装' : kind === 'prompt' ? 'Agy 停读' : 'Agy 失败'
+      const tone = kind === 'signed_out' || kind === 'no_binary' ? 'neutral' : kind === 'prompt' ? 'danger' : 'warning'
+      return {
+        id: STATUS_BAR_ITEM_ID,
+        icon: 'gauge',
+        text,
+        tone,
+        tooltip: ['Antigravity 额度不可用', lastError?.message, '点击重试'].filter(Boolean).join('\n')
+      }
+    }
+    return {
+      id: STATUS_BAR_ITEM_ID,
+      icon: 'gauge',
+      text: 'Agy --',
+      tone: 'neutral',
+      tooltip: 'Antigravity 额度（点击刷新）'
+    }
+  }
+
+  const headline = headlineWindows(windows)
+    .map((window) => `${window.groupShort} ${window.usedPct}%`)
+    .join(' · ')
+  const stale = status === 'stale'
+  const text = stale ? `Agy ${headline} !` : `Agy ${headline}`
+  let tone = computeQuotaTone(windows, warnThresholdPercent)
+  if (stale && tone === 'success') {
+    tone = 'warning'
+  }
+  const header = state.updatedAt
+    ? `Antigravity 额度（${formatUpdatedSummary(state.updatedAt, nowMs, formatOptions)}）`
+    : 'Antigravity 额度'
+  const lines = [header]
+  for (const window of windows) {
+    const resetTs = resetInstant(window.resetsAt)
+    const passed = stale && resetTs !== null && resetTs <= nowMs
+    const caption = passed
+      ? formatResetPassedCaption(window.resetsAt, nowMs)
+      : formatResetCaption(window.resetsAt, nowMs)
+    const localReset = formatLocalTime(window.resetsAt, nowMs, formatOptions)
+    if (caption && localReset) {
+      lines.push(`${window.label}: ${window.usedPct}% 已用 · ${caption}（${localReset}）`)
+    } else if (caption) {
+      lines.push(`${window.label}: ${window.usedPct}% 已用 · ${caption}`)
+    } else {
+      lines.push(`${window.label}: ${window.usedPct}% 已用`)
+    }
+  }
+  if (typeof state.accountCount === 'number' && state.accountCount > 1) {
+    const cachedCount = typeof state.cachedCount === 'number' ? state.cachedCount : 0
+    if (cachedCount > 1) {
+      lines.push(`已保存 ${state.accountCount} 个账号（已读取 ${cachedCount} 个），显示当前登录`)
+    } else {
+      lines.push(`已保存 ${state.accountCount} 个账号，显示当前登录`)
+    }
+  }
+  if (stale && lastError?.message) {
+    lines.push(`上次刷新失败，仍显示缓存: ${lastError.message}`)
+  }
+  lines.push('点击刷新')
+  return { id: STATUS_BAR_ITEM_ID, icon: 'gauge', text, tone, tooltip: lines.join('\n') }
+}
+
+function makeSafeError(kind, message) {
+  const error = new Error(message)
+  error.kind = kind
+  return error
+}
+
+function delayMs(ms) {
+  if (!ms || ms <= 0) {
+    return Promise.resolve()
+  }
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms)
+    if (typeof timer.unref === 'function') {
+      timer.unref()
+    }
+  })
+}
+
+const CLOCK_TICK_INTERVAL_MS = 60_000
+
+export function createAgyQuotaController(orca, options = {}) {
+  const now = options.now ?? (() => Date.now())
+  const fetchQuota = options.fetchQuota ?? (() => readAgyQuota(options))
+  const fetchQuotaWithCredential =
+    options.fetchQuotaWithCredential ?? ((credentialContents) => readAgyQuotaWithCredential(credentialContents, options))
+  const fetchRoster = options.fetchRoster ?? (async () => ({ accounts: [], activeAccountId: null, selectedAccountId: null, currentAccount: null }))
+  const readHostCredential = options.readNativeCredential ?? (() => readNativeHostCredential(options))
+  const selectOrcaAccount =
+    options.selectOrcaAccount ??
+    ((accountId) => selectOrcaAntigravityAccount(accountId, { env: envForAgy(options.env ?? process.env, options).env }))
+  const authManager = options.authManager ?? createInteractiveAuthManager({ now, ...(options.authOptions ?? {}) })
+  const openBrowserUrl = options.openAuthUrl ?? ((url) => openAuthUrlInBrowser(url, options))
+  const loadLedger =
+    options.loadSubscriptionLedger ??
+    ((csvPath) => loadSubscriptionLedger(csvPath ? { ...options, csvPath } : options))
+  const sleep = options.sleep ?? delayMs
+  const batchStaggerMs = options.batchStaggerMs ?? DEFAULT_BATCH_STAGGER_MS
+  const scheduleInterval = options.setInterval ?? setInterval
+  const cancelInterval = options.clearInterval ?? clearInterval
+
+  let config = {
+    uiLanguage: 'auto',
+    pollIntervalMinutes: DEFAULT_POLL_INTERVAL_MINUTES,
+    warnThresholdPercent: DEFAULT_WARN_THRESHOLD_PERCENT,
+    subscriptionCsvPath: ''
+  }
+  let cache = sanitizeStoredCache(null)
+  let cacheLoaded = false
+  let lastRoster = { accounts: [], activeAccountId: null, selectedAccountId: null, currentAccount: null }
+  let state = { status: 'idle', windows: null, accounts: null, accountCount: 0, cachedCount: 0, updatedAt: null, lastError: null }
+  let syncing = { running: false, kind: null, done: 0, total: 0, message: null, error: null }
+  let switchingAccountId = null
+  const refreshingIds = new Set()
+  let pollTimer = null
+  let clockTimer = null
+  let currentPollIntervalMs = null
+  let nextRefreshAt = null
+  let lastStatusBarSignature = null
+  let inFlightRefresh = null
+  let inFlightBatch = null
+  let lowQuotaNotified = false
+  let promptLatched = false
+  let disposed = false
+
+  async function hostCallSafe(method, params) {
+    try {
+      return await orca.host.call(method, params)
+    } catch {
+      return null
+    }
+  }
+
+  async function loadCache() {
+    if (cacheLoaded) {
+      return cache
+    }
+    cacheLoaded = true
+    const response = await hostCallSafe('storage.get', { key: STORAGE_CACHE_KEY })
+    if (response && response.value) {
+      cache = sanitizeStoredCache(response.value)
+    }
+    return cache
+  }
+
+  async function persistCache() {
+    await hostCallSafe('storage.set', { key: STORAGE_CACHE_KEY, value: cache })
+  }
+
+  async function saveCredential(accountId, contents) {
+    const parsed = parseNativeCredential(contents)
+    const response = await orca.host.call('secrets.set', { key: secretKeyForAccount(accountId), value: parsed.contents })
+    if (!response || response.ok !== true) {
+      throw makeSafeError('secret_store_error', '无法将凭证写入插件加密库')
+    }
+    if (!cache.credentialAccountIds.includes(accountId)) {
+      cache.credentialAccountIds.push(accountId)
+    }
+    await persistCache()
+    return parsed
+  }
+
+  async function loadCredential(accountId) {
+    const response = await hostCallSafe('secrets.get', { key: secretKeyForAccount(accountId) })
+    const value = response && typeof response.value === 'string' && response.value.length > 0 ? response.value : null
+    if (!value && cache.credentialAccountIds.includes(accountId)) {
+      cache.credentialAccountIds = cache.credentialAccountIds.filter((id) => id !== accountId)
+      await persistCache()
+    }
+    return value
+  }
+
+  async function deleteCredential(accountId) {
+    await hostCallSafe('secrets.delete', { key: secretKeyForAccount(accountId) })
+    cache.credentialAccountIds = cache.credentialAccountIds.filter((id) => id !== accountId)
+    await persistCache()
+  }
+
+  function rebuildAccounts() {
+    let ledger = null
+    try {
+      ledger = loadLedger(config.subscriptionCsvPath || undefined)
+    } catch {
+      ledger = null
+    }
+    const accounts = mergeAccountsWithCache(lastRoster, state.windows, {
+      cache,
+      ledger,
+      credentialIds: cache.credentialAccountIds,
+      refreshingIds,
+      activeUpdatedAt: state.updatedAt,
+      activeStatus: state.status,
+      activeError: state.lastError
+    })
+    state.accounts = accounts
+    state.accountCount = accounts.length
+    state.cachedCount = accounts.filter((account) => Array.isArray(account.windows) && account.windows.length > 0).length
+    return accounts
+  }
+
+  function copyAccounts(accounts) {
+    if (!Array.isArray(accounts)) {
+      return null
+    }
+    return accounts.map((account) => ({
+      id: account.id,
+      label: account.label,
+      origin: account.origin ?? 'orca',
+      active: account.active === true,
+      status: account.status,
+      updatedAt: account.updatedAt ?? null,
+      lastError: account.lastError ? { ...account.lastError } : null,
+      hasCredential: account.hasCredential === true,
+      refreshing: account.refreshing === true,
+      plan: account.plan ?? null,
+      expiresAt: account.expiresAt ?? null,
+      expiryNote: account.expiryNote ?? null,
+      autoRenew: account.autoRenew === true,
+      metaSource: account.metaSource ?? null,
+      windows: Array.isArray(account.windows) ? account.windows.map((window) => ({ ...window })) : null
+    }))
+  }
+
+  function getPublicState() {
+    const accounts = copyAccounts(state.accounts)
+    const authorizedCount = accounts ? accounts.filter((account) => account.hasCredential).length : cache.credentialAccountIds.length
+    const cachedCount = accounts
+      ? accounts.filter((account) => Array.isArray(account.windows) && account.windows.length > 0).length
+      : state.cachedCount ?? 0
+    return {
+      status: state.status,
+      windows: state.windows ? state.windows.map((window) => ({ ...window })) : null,
+      accounts,
+      accountCount: state.accountCount ?? 0,
+      authorizedCount,
+      cachedCount,
+      updatedAt: state.updatedAt,
+      nextRefreshAt: promptLatched ? null : nextRefreshAt,
+      lastError: state.lastError ? { ...state.lastError } : null,
+      tone: formatStatusBarState(state, config.warnThresholdPercent, now()).tone,
+      uiLanguage: config.uiLanguage,
+      warnThresholdPercent: config.warnThresholdPercent,
+      pollIntervalMinutes: config.pollIntervalMinutes,
+      promptLatched,
+      switchingAccountId,
+      syncing: { ...syncing },
+      authSession: authManager.getPublicSession()
+    }
+  }
+
+  function postStateToPanels() {
+    try {
+      orca.panels?.post?.('quota.updated', getPublicState())
+    } catch {
+      // Panels are optional in tests.
+    }
+  }
+
+  function statusBarSignature(patch) {
+    return `${patch.text}\0${patch.tone}\0${patch.tooltip}`
+  }
+
+  async function syncStatusBar(opts = {}) {
+    const patch = formatStatusBarState(state, config.warnThresholdPercent, now())
+    const signature = statusBarSignature(patch)
+    if (opts.onlyIfChanged && signature === lastStatusBarSignature) {
+      return patch
+    }
+    lastStatusBarSignature = signature
+    try {
+      const result = await orca.host.call('statusBar.update', patch)
+      if (!result || result.ok !== true) {
+        orca.log(`[agy-usage-status] status bar update was not accepted for ${patch.text}`)
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'status bar update failed'
+      orca.log(`[agy-usage-status] status bar update failed: ${message.slice(0, 160)}`)
+    }
+    return patch
+  }
+
+  function tickStatusBar() {
+    if (disposed || !state.windows || state.windows.length === 0) {
+      return Promise.resolve(null)
+    }
+    return syncStatusBar({ onlyIfChanged: true })
+  }
+
+  async function loadConfig() {
+    let settings = {}
+    try {
+      const response = await orca.host.call('settings.get')
+      if (response && typeof response.settings === 'object' && response.settings !== null) {
+        settings = response.settings
+      }
+    } catch {
+      // Keep the defaults when settings are unavailable.
+    }
+    const uiLanguage = ['auto', 'en', 'zh-CN'].includes(settings.uiLanguage) ? settings.uiLanguage : 'auto'
+    const subscriptionCsvPath = typeof settings.subscriptionCsvPath === 'string' ? settings.subscriptionCsvPath.trim() : ''
+    config = {
+      uiLanguage,
+      pollIntervalMinutes: clampInt(settings.pollIntervalMinutes, DEFAULT_POLL_INTERVAL_MINUTES, 5, 120),
+      warnThresholdPercent: clampInt(settings.warnThresholdPercent, DEFAULT_WARN_THRESHOLD_PERCENT, 50, 99),
+      subscriptionCsvPath
+    }
+    return { ...config }
+  }
+
+  function stopPolling() {
+    if (pollTimer !== null) {
+      cancelInterval(pollTimer)
+      pollTimer = null
+      currentPollIntervalMs = null
+    }
+    nextRefreshAt = null
+  }
+
+  function stopClock() {
+    if (clockTimer !== null) {
+      cancelInterval(clockTimer)
+      clockTimer = null
+    }
+  }
+
+  function startClock() {
+    if (disposed || clockTimer !== null) {
+      return
+    }
+    clockTimer = scheduleInterval(() => {
+      void tickStatusBar()
+    }, CLOCK_TICK_INTERVAL_MS)
+    if (clockTimer && typeof clockTimer.unref === 'function') {
+      clockTimer.unref()
+    }
+  }
+
+  function startPolling(opts = {}) {
+    if (disposed || promptLatched) {
+      stopPolling()
+      return
+    }
+    startClock()
+    const intervalMs = config.pollIntervalMinutes * 60_000
+    if (pollTimer !== null && currentPollIntervalMs === intervalMs && !opts.resetSchedule) {
+      if (!nextRefreshAt) {
+        nextRefreshAt = new Date(now() + intervalMs).toISOString()
+      }
+      return
+    }
+    stopPolling()
+    currentPollIntervalMs = intervalMs
+    nextRefreshAt = new Date(now() + intervalMs).toISOString()
+    pollTimer = scheduleInterval(() => {
+      nextRefreshAt = new Date(now() + intervalMs).toISOString()
+      void refresh({ reason: 'poll' })
+    }, intervalMs)
+    if (pollTimer && typeof pollTimer.unref === 'function') {
+      pollTimer.unref()
+    }
+  }
+
+  function resolveAccountForCredential(parsedCredential, targetAccountId = null) {
+    const allKnown = [
+      ...(lastRoster.accounts ?? []),
+      ...(cache.extraAccounts ?? [])
+    ]
+    const matched = matchCredentialToAccount(parsedCredential, allKnown)
+    if (matched) {
+      return matched
+    }
+    if (targetAccountId) {
+      const target = allKnown.find((account) => account.id === targetAccountId)
+      if (target) {
+        const targetEmail = normalizeEmail(target.email ?? target.label)?.toLowerCase() ?? null
+        const credEmail = normalizeEmail(parsedCredential.email)?.toLowerCase() ?? null
+        if (!targetEmail || !credEmail || targetEmail === credEmail) {
+          return target
+        }
+      }
+    }
+    const keyPart = parsedCredential.subject ?? parsedCredential.email?.toLowerCase() ?? `acct-${now()}`
+    const localId = `local:${keyPart}`
+    const existing = cache.extraAccounts.find((item) => item.id === localId)
+    if (existing) {
+      return existing
+    }
+    const created = {
+      id: localId,
+      label: parsedCredential.email ?? '独立授权账号',
+      email: parsedCredential.email,
+      subject: parsedCredential.subject,
+      origin: 'local'
+    }
+    cache.extraAccounts.push(created)
+    return created
+  }
+
+  function updateCachedAccountQuota(account, windows, updatedAtIso) {
+    cache.accounts[account.id] = {
+      id: account.id,
+      label: account.label,
+      email: account.email ?? cache.accounts[account.id]?.email ?? null,
+      subject: account.subject ?? cache.accounts[account.id]?.subject ?? null,
+      windows: windows.map((window) => ({ ...window })),
+      updatedAt: updatedAtIso,
+      lastError: null
+    }
+  }
+
+  function updateCachedAccountError(account, kind, message) {
+    const prev = cache.accounts[account.id] ?? null
+    cache.accounts[account.id] = {
+      id: account.id,
+      label: account.label,
+      email: account.email ?? prev?.email ?? null,
+      subject: account.subject ?? prev?.subject ?? null,
+      windows: prev?.windows ?? null,
+      updatedAt: prev?.updatedAt ?? null,
+      lastError: { kind, message }
+    }
+  }
+
+  function migrateExtraAccountsIntoRoster() {
+    if (!lastRoster.accounts || lastRoster.accounts.length === 0 || cache.extraAccounts.length === 0) {
+      return false
+    }
+    let changed = false
+    const remaining = []
+    for (const extra of cache.extraAccounts) {
+      const matched = matchCredentialToAccount(extra, lastRoster.accounts)
+      if (!matched) {
+        remaining.push(extra)
+        continue
+      }
+      changed = true
+      if (cache.accounts[extra.id] && !cache.accounts[matched.id]) {
+        cache.accounts[matched.id] = { ...cache.accounts[extra.id], id: matched.id, label: matched.label }
+      }
+      delete cache.accounts[extra.id]
+      if (cache.credentialAccountIds.includes(extra.id)) {
+        // Re-keying secret asynchronously is handled when reading/capturing; keep local id until re-bound or copy below.
+        void (async () => {
+          const val = await loadCredential(extra.id)
+          if (val) {
+            await saveCredential(matched.id, val).catch(() => {})
+            await deleteCredential(extra.id).catch(() => {})
+          }
+        })()
+      }
+    }
+    if (changed) {
+      cache.extraAccounts = remaining
+    }
+    return changed
+  }
+
+  async function hydrateFromCache() {
+    await loadCache()
+    try {
+      lastRoster = await fetchRoster()
+      if (migrateExtraAccountsIntoRoster()) {
+        await persistCache()
+      }
+    } catch {
+      // Roster is optional at hydrate time.
+    }
+    const active = lastRoster.accounts.find((account) => account.active) ?? lastRoster.accounts[0] ?? null
+    const activeCached = active ? cache.accounts[active.id] : cache.accounts.current
+    if (activeCached?.windows?.length > 0 && !state.windows) {
+      state.windows = activeCached.windows.map((window) => ({ ...window }))
+      state.updatedAt = activeCached.updatedAt
+      state.status = 'stale'
+    }
+    rebuildAccounts()
+    await syncStatusBar()
+    postStateToPanels()
+    return getPublicState()
+  }
+
+  async function runRefresh(reason) {
+    await loadConfig()
+    await loadCache()
+    if (disposed) {
+      return getPublicState()
+    }
+    if (promptLatched && reason === 'poll') {
+      return getPublicState()
+    }
+    startPolling()
+    const attemptIso = new Date(now()).toISOString()
+    const rosterPromise = Promise.resolve()
+      .then(() => fetchRoster())
+      .catch(() => lastRoster)
+    try {
+      const quota = await fetchQuota()
+      const roster = await rosterPromise
+      if (disposed) {
+        return getPublicState()
+      }
+      lastRoster = roster
+      migrateExtraAccountsIntoRoster()
+      const windows = Array.isArray(quota?.windows) ? quota.windows : []
+      if (windows.length === 0) {
+        throw makeSafeError('no_quota', 'agy did not report quota.')
+      }
+      const active = lastRoster.accounts.find((account) => account.active) ?? lastRoster.accounts[0] ?? {
+        id: 'current',
+        label: '当前登录',
+        email: lastRoster.currentAccount?.email ?? null,
+        subject: lastRoster.currentAccount?.subject ?? null
+      }
+      updateCachedAccountQuota(active, windows, attemptIso)
+      await persistCache()
+
+      promptLatched = false
+      startPolling({ resetSchedule: true })
+      state.status = 'ok'
+      state.windows = windows
+      state.updatedAt = attemptIso
+      state.lastError = null
+      const accounts = rebuildAccounts()
+
+      const tone = computeQuotaTone(windows, config.warnThresholdPercent)
+      await syncStatusBar()
+      postStateToPanels()
+      if (tone === 'warning' || tone === 'danger') {
+        if (!lowQuotaNotified) {
+          lowQuotaNotified = true
+          const tightest = [...windows].sort((left, right) => right.usedPct - left.usedPct)[0]
+          await orca.host
+            .call('notifications.show', {
+              title: tone === 'danger' ? 'Antigravity 额度将尽' : 'Antigravity 额度偏高',
+              body: tightest ? `${tightest.label} 已用 ${tightest.usedPct}%` : '额度已用偏高'
+            })
+            .catch(() => {})
+        }
+      } else {
+        lowQuotaNotified = false
+      }
+      const unread = accounts.filter((account) => account.status === 'unread').length
+      orca.log(
+        `[agy-usage-status] refreshed (${reason}): ${headlineWindows(windows).map((window) => `${window.groupShort} ${window.usedPct}%`).join(' ')} accounts=${accounts.length} unread=${unread}`
+      )
+    } catch (error) {
+      if (disposed) {
+        return getPublicState()
+      }
+      const kind = typeof error === 'object' && error !== null && typeof error.kind === 'string' ? error.kind : 'fetch_error'
+      if (kind === 'prompt') {
+        promptLatched = true
+        stopPolling()
+      }
+      state.status = state.windows ? 'stale' : 'error'
+      state.lastError = { kind, message: error instanceof Error ? error.message : 'agy quota read failed' }
+      rebuildAccounts()
+      await syncStatusBar()
+      postStateToPanels()
+      const proxySource = typeof error === 'object' && error !== null && typeof error.proxySource === 'string' ? error.proxySource : ''
+      orca.log(`[agy-usage-status] refresh failed (${reason}, ${kind}${proxySource ? `, proxy=${proxySource}` : ''})`)
+    }
+    return getPublicState()
+  }
+
+  function refresh(opts = {}) {
+    if (inFlightRefresh) {
+      return inFlightRefresh
+    }
+    const reason = opts.reason ?? 'manual'
+    inFlightRefresh = runRefresh(reason).finally(() => {
+      inFlightRefresh = null
+    })
+    return inFlightRefresh
+  }
+
+  async function refreshAccount(accountId) {
+    await loadCache()
+    if (!accountId || typeof accountId !== 'string') {
+      return refresh({ reason: 'account-refresh' })
+    }
+    const currentAccounts = rebuildAccounts()
+    const target = currentAccounts.find((account) => account.id === accountId)
+    if (!target) {
+      throw makeSafeError('not_found', '找不到该账号')
+    }
+    if (target.active) {
+      return refresh({ reason: 'account-refresh' })
+    }
+    if (refreshingIds.has(accountId)) {
+      return getPublicState()
+    }
+    const credential = await loadCredential(accountId)
+    if (!credential) {
+      updateCachedAccountError(target, 'no_credential', '未保存令牌，请点「授权」或「一键同步」')
+      await persistCache()
+      rebuildAccounts()
+      postStateToPanels()
+      return getPublicState()
+    }
+    refreshingIds.add(accountId)
+    rebuildAccounts()
+    postStateToPanels()
+    const attemptIso = new Date(now()).toISOString()
+    try {
+      const result = await fetchQuotaWithCredential(credential)
+      if (disposed) {
+        return getPublicState()
+      }
+      if (result.refreshedCredential) {
+        await saveCredential(accountId, result.refreshedCredential).catch(() => {})
+      }
+      const windows = Array.isArray(result.windows) ? result.windows : []
+      if (windows.length === 0) {
+        throw makeSafeError('no_quota', 'agy 未返回额度数据')
+      }
+      updateCachedAccountQuota(target, windows, attemptIso)
+      await persistCache()
+      orca.log(`[agy-usage-status] sandbox refreshed account (${accountId.slice(0, 8)}): windows=${windows.length}`)
+    } catch (error) {
+      const kind = typeof error === 'object' && error !== null && typeof error.kind === 'string' ? error.kind : 'fetch_error'
+      const message =
+        kind === 'signed_out'
+          ? '保存的令牌已失效，请重新授权或捕获'
+          : error instanceof Error
+            ? error.message
+            : '刷新该账号失败'
+      updateCachedAccountError(target, kind, message)
+      await persistCache()
+      orca.log(`[agy-usage-status] sandbox refresh failed (${accountId.slice(0, 8)}, ${kind})`)
+    } finally {
+      refreshingIds.delete(accountId)
+      rebuildAccounts()
+      await syncStatusBar()
+      postStateToPanels()
+    }
+    return getPublicState()
+  }
+
+  async function captureCurrentAccount() {
+    await loadCache()
+    try {
+      lastRoster = await fetchRoster()
+      migrateExtraAccountsIntoRoster()
+    } catch {
+      // Keep last known roster.
+    }
+    const credential = await readHostCredential()
+    if (!credential) {
+      throw makeSafeError('signed_out', '当前本机未检测到已登录的 agy 凭证')
+    }
+    const active = lastRoster.accounts.find((account) => account.active) ?? null
+    const account = resolveAccountForCredential(credential, active?.id ?? null)
+    await saveCredential(account.id, credential.contents)
+    rebuildAccounts()
+    postStateToPanels()
+    orca.log(`[agy-usage-status] captured current credential (${account.id.slice(0, 8)})`)
+    if (!cache.accounts[account.id]?.windows?.length) {
+      await refresh({ reason: 'capture' })
+    }
+    return getPublicState()
+  }
+
+  async function runBatchRefreshAll() {
+    await loadCache()
+    const accounts = rebuildAccounts()
+    const targets = accounts.filter((account) => !account.active && account.hasCredential)
+    const total = 1 + targets.length
+    syncing = { running: true, kind: 'refresh-all', done: 0, total, message: `正在刷新当前账号 (1/${total})…`, error: null }
+    postStateToPanels()
+    try {
+      await refresh({ reason: 'refresh-all' })
+      let done = 1
+      for (const account of targets) {
+        if (disposed) break
+        syncing = {
+          running: true,
+          kind: 'refresh-all',
+          done,
+          total,
+          message: `正在沙箱刷新第 ${done + 1}/${total} 个账号…`,
+          error: null
+        }
+        postStateToPanels()
+        await sleep(batchStaggerMs)
+        await refreshAccount(account.id)
+        done += 1
+      }
+      syncing = { running: false, kind: null, done: 0, total: 0, message: null, error: null }
+    } catch (error) {
+      syncing = {
+        running: false,
+        kind: null,
+        done: 0,
+        total: 0,
+        message: null,
+        error: error instanceof Error ? error.message : '批量刷新失败'
+      }
+    } finally {
+      syncing.running = false
+      syncing.kind = null
+      syncing.message = null
+      rebuildAccounts()
+      await syncStatusBar()
+      postStateToPanels()
+    }
+    return getPublicState()
+  }
+
+  function refreshAllAuthorized(opts = {}) {
+    if (inFlightBatch) {
+      return opts.awaitCompletion ? inFlightBatch : Promise.resolve(getPublicState())
+    }
+    syncing = { running: true, kind: 'refresh-all', done: 0, total: 1, message: '准备刷新全部已授权账号…', error: null }
+    postStateToPanels()
+    inFlightBatch = runBatchRefreshAll().finally(() => {
+      inFlightBatch = null
+    })
+    if (opts.awaitCompletion) {
+      return inFlightBatch
+    }
+    inFlightBatch.catch(() => {})
+    return Promise.resolve(getPublicState())
+  }
+
+  async function runSyncAllFromOrca(opts = {}) {
+    await loadCache()
+    const forceRecapture = opts.forceRecapture === true
+    lastRoster = await fetchRoster()
+    migrateExtraAccountsIntoRoster()
+    const rosterAccounts = lastRoster.accounts ?? []
+    if (rosterAccounts.length === 0) {
+      syncing = { running: false, kind: null, done: 0, total: 0, message: null, error: 'Orca 账号列表里暂无已保存的 Antigravity 账号' }
+      postStateToPanels()
+      throw makeSafeError('no_accounts', 'Orca 账号列表里暂无已保存的 Antigravity 账号')
+    }
+    const originalAccountId = lastRoster.activeAccountId ?? lastRoster.selectedAccountId ?? rosterAccounts[0]?.id ?? null
+    const active = rosterAccounts.find((account) => account.id === originalAccountId) ?? rosterAccounts[0]
+    const needCapture = rosterAccounts.filter((account) => forceRecapture || !cache.credentialAccountIds.includes(account.id))
+
+    const totalCapture = needCapture.length
+    syncing = {
+      running: true,
+      kind: 'sync-orca',
+      done: 0,
+      total: totalCapture || rosterAccounts.length,
+      message: totalCapture > 0 ? `正在捕获已保存账号令牌 (0/${totalCapture})…` : '已全部持有令牌，开始刷新额度…',
+      error: null
+    }
+    postStateToPanels()
+
+    let switchedAway = false
+    let capturedCount = 0
+    try {
+      // 1. Capture active account first without switching.
+      if (active && (forceRecapture || !cache.credentialAccountIds.includes(active.id))) {
+        try {
+          const cred = await readHostCredential()
+          if (cred) {
+            await saveCredential(active.id, cred.contents)
+            capturedCount += 1
+          }
+        } catch {
+          // Keep going for other accounts.
+        }
+        syncing = {
+          running: true,
+          kind: 'sync-orca',
+          done: capturedCount,
+          total: totalCapture,
+          message: `正在捕获已保存账号令牌 (${capturedCount}/${totalCapture})…`,
+          error: null
+        }
+        rebuildAccounts()
+        postStateToPanels()
+      }
+
+      // 2. Briefly select each remaining account to snapshot its native token, then restore.
+      const othersToCapture = needCapture.filter((account) => account.id !== active?.id)
+      for (const account of othersToCapture) {
+        if (disposed) break
+        syncing = {
+          running: true,
+          kind: 'sync-orca',
+          done: capturedCount,
+          total: totalCapture,
+          message: `正在短暂切换并捕获令牌 (${capturedCount + 1}/${totalCapture})…`,
+          error: null
+        }
+        postStateToPanels()
+        try {
+          await selectOrcaAccount(account.id)
+          switchedAway = true
+          const cred = await readHostCredential()
+          if (!cred) {
+            updateCachedAccountError(account, 'keychain_empty', '切换后未读到该账号凭证')
+          } else {
+            const matched = matchCredentialToAccount(cred, [account])
+            if (matched || (!account.subject && !account.email)) {
+              await saveCredential(account.id, cred.contents)
+              capturedCount += 1
+            } else {
+              updateCachedAccountError(account, 'identity_mismatch', '读取到的凭证身份与目标账号不一致，已跳过')
+            }
+          }
+        } catch (error) {
+          const message = error instanceof Error ? error.message : '捕获该账号令牌失败'
+          updateCachedAccountError(account, 'capture_failed', message)
+        }
+        await persistCache()
+        rebuildAccounts()
+        postStateToPanels()
+      }
+    } finally {
+      if (switchedAway && originalAccountId) {
+        syncing = {
+          running: true,
+          kind: 'sync-orca',
+          done: capturedCount,
+          total: totalCapture || rosterAccounts.length,
+          message: '正在恢复原当前登录账号…',
+          error: null
+        }
+        postStateToPanels()
+        try {
+          await selectOrcaAccount(originalAccountId)
+          lastRoster = await fetchRoster()
+        } catch {
+          orca.log('[agy-usage-status] failed to restore original account after sync')
+        }
+      }
+    }
+
+    // 3. Now refresh all authorized accounts safely in isolated sandboxes (without touching active login).
+    try {
+      const accounts = rebuildAccounts()
+      const nonActiveAuthorized = accounts.filter((account) => !account.active && account.hasCredential)
+      const refreshTotal = 1 + nonActiveAuthorized.length
+      syncing = {
+        running: true,
+        kind: 'sync-orca',
+        done: 0,
+        total: refreshTotal,
+        message: `原账号已恢复，正在刷新额度 (1/${refreshTotal})…`,
+        error: null
+      }
+      postStateToPanels()
+      await refresh({ reason: 'sync-orca' })
+      let refreshed = 1
+      for (const account of nonActiveAuthorized) {
+        if (disposed) break
+        syncing = {
+          running: true,
+          kind: 'sync-orca',
+          done: refreshed,
+          total: refreshTotal,
+          message: `正在沙箱刷新第 ${refreshed + 1}/${refreshTotal} 个账号…`,
+          error: null
+        }
+        postStateToPanels()
+        await sleep(batchStaggerMs)
+        await refreshAccount(account.id)
+        refreshed += 1
+      }
+      syncing = { running: false, kind: null, done: 0, total: 0, message: null, error: null }
+    } catch (error) {
+      syncing = {
+        running: false,
+        kind: null,
+        done: 0,
+        total: 0,
+        message: null,
+        error: error instanceof Error ? error.message : '同步刷新失败'
+      }
+    } finally {
+      syncing.running = false
+      syncing.kind = null
+      syncing.message = null
+      rebuildAccounts()
+      await syncStatusBar()
+      postStateToPanels()
+    }
+    orca.log(`[agy-usage-status] sync-orca finished: captured=${capturedCount} total=${rosterAccounts.length}`)
+    return getPublicState()
+  }
+
+  function syncAllFromOrca(opts = {}) {
+    if (inFlightBatch) {
+      return opts.awaitCompletion ? inFlightBatch : Promise.resolve(getPublicState())
+    }
+    syncing = { running: true, kind: 'sync-orca', done: 0, total: 1, message: '准备同步 Orca 已保存账号…', error: null }
+    postStateToPanels()
+    inFlightBatch = runSyncAllFromOrca(opts).finally(() => {
+      inFlightBatch = null
+    })
+    if (opts.awaitCompletion) {
+      return inFlightBatch
+    }
+    inFlightBatch.catch(() => {})
+    return Promise.resolve(getPublicState())
+  }
+
+  async function startAuth(opts = {}) {
+    await loadCache()
+    const bin = options.bin ?? (await findAgyBinary(options))
+    if (!bin) {
+      throw makeSafeError('no_binary', '未找到 agy，请先安装 Antigravity CLI')
+    }
+    const accounts = rebuildAccounts()
+    const target = opts.accountId ? accounts.find((account) => account.id === opts.accountId) : null
+    const prepared = envForAgy(options.env ?? process.env, options)
+    await authManager.start({
+      bin,
+      env: prepared.env,
+      targetAccountId: target?.id ?? null,
+      targetLabel: target?.label ?? null
+    })
+    postStateToPanels()
+    orca.log('[agy-usage-status] started isolated OAuth login session')
+    return getPublicState()
+  }
+
+  async function openAuthUrl() {
+    const session = authManager.getPublicSession()
+    if (!session || !session.authUrl) {
+      throw makeSafeError('auth_no_session', '当前没有进行中的登录会话')
+    }
+    await openBrowserUrl(session.authUrl)
+    return { ok: true }
+  }
+
+  async function submitAuth({ sessionId, code } = {}) {
+    await loadCache()
+    const result = await authManager.submit(sessionId, code)
+    try {
+      lastRoster = await fetchRoster()
+      migrateExtraAccountsIntoRoster()
+    } catch {
+      // Keep last known roster.
+    }
+    const account = resolveAccountForCredential(result.credential, result.targetAccountId)
+    await saveCredential(account.id, result.credential.contents)
+    const parsedUsage = parseAgyUsageOutput(result.stdout, result.stderr)
+    const attemptIso = new Date(now()).toISOString()
+    if (parsedUsage.kind === 'ok' && parsedUsage.windows.length > 0) {
+      updateCachedAccountQuota(account, parsedUsage.windows, attemptIso)
+      await persistCache()
+      rebuildAccounts()
+      await syncStatusBar()
+      postStateToPanels()
+    } else {
+      rebuildAccounts()
+      postStateToPanels()
+      await refreshAccount(account.id)
+    }
+    orca.log(`[agy-usage-status] isolated OAuth bound account (${account.id.slice(0, 8)})`)
+    return getPublicState()
+  }
+
+  async function cancelAuth({ sessionId } = {}) {
+    await authManager.cancel(sessionId)
+    postStateToPanels()
+    return getPublicState()
+  }
+
+  async function selectAccount(accountId) {
+    await loadCache()
+    if (!accountId || typeof accountId !== 'string') {
+      throw makeSafeError('invalid_account', '缺少要切换的账号 ID')
+    }
+    if (inFlightBatch) {
+      throw makeSafeError('busy', '批量同步或刷新进行中，请稍后再切换账号')
+    }
+    if (switchingAccountId) {
+      throw makeSafeError('busy', '正在切换账号，请稍候')
+    }
+    const accounts = rebuildAccounts()
+    const target = accounts.find((account) => account.id === accountId)
+    if (!target) {
+      throw makeSafeError('not_found', '找不到该账号')
+    }
+    if (target.origin !== 'orca') {
+      throw makeSafeError('not_orca_account', '独立授权的本地账号未登记在 Orca 账号库中，无法直接设为全局当前号')
+    }
+    if (target.active) {
+      return getPublicState()
+    }
+    switchingAccountId = accountId
+    postStateToPanels()
+    try {
+      await selectOrcaAccount(accountId)
+      try {
+        lastRoster = await fetchRoster()
+        migrateExtraAccountsIntoRoster()
+      } catch {
+        lastRoster = {
+          ...lastRoster,
+          activeAccountId: accountId,
+          selectedAccountId: accountId,
+          accounts: (lastRoster.accounts ?? []).map((row) => ({ ...row, active: row.id === accountId }))
+        }
+      }
+      const cached = cache.accounts[accountId] ?? null
+      state.windows = cached?.windows ? cached.windows.map((window) => ({ ...window })) : null
+      state.updatedAt = cached?.updatedAt ?? null
+      state.status = state.windows ? 'stale' : 'idle'
+      state.lastError = null
+      rebuildAccounts()
+      await syncStatusBar()
+      postStateToPanels()
+      orca.log(`[agy-usage-status] switched active account (${accountId.slice(0, 8)})`)
+    } finally {
+      switchingAccountId = null
+      postStateToPanels()
+    }
+    return refresh({ reason: 'account-switch' })
+  }
+
+  async function setAccountMeta({ accountId, plan, expiresAt, expiryNote, autoRenew, clear = false } = {}) {
+    await loadCache()
+    if (!accountId || typeof accountId !== 'string') {
+      throw makeSafeError('invalid_account', '缺少账号 ID')
+    }
+    if (clear) {
+      delete cache.accountMeta[accountId]
+    } else {
+      if (isAmbiguousUltraPlan(plan)) {
+        throw makeSafeError('invalid_plan', 'Ultra 套餐必须标明档位：请填写 Ultra 20x 或 Ultra 5x')
+      }
+      const clean = sanitizeAccountMeta({ plan, expiresAt, expiryNote, autoRenew })
+      if (clean) {
+        cache.accountMeta[accountId] = clean
+      } else {
+        delete cache.accountMeta[accountId]
+      }
+    }
+    await persistCache()
+    rebuildAccounts()
+    postStateToPanels()
+    orca.log(`[agy-usage-status] updated account meta (${accountId.slice(0, 8)})`)
+    return getPublicState()
+  }
+
+  async function removeAccountCredential({ accountId, removeAccount = false } = {}) {
+    await loadCache()
+    if (!accountId || typeof accountId !== 'string') {
+      throw makeSafeError('invalid_account', '缺少账号 ID')
+    }
+    await deleteCredential(accountId)
+    if (removeAccount) {
+      cache.extraAccounts = cache.extraAccounts.filter((item) => item.id !== accountId)
+      delete cache.accounts[accountId]
+      await persistCache()
+    }
+    rebuildAccounts()
+    await syncStatusBar()
+    postStateToPanels()
+    orca.log(`[agy-usage-status] removed stored credential (${accountId.slice(0, 8)})`)
+    return getPublicState()
+  }
+
+  async function handleSettingsChanged() {
+    if (disposed) {
+      return
+    }
+    await loadConfig()
+    rebuildAccounts()
+    startPolling()
+    await syncStatusBar()
+    postStateToPanels()
+  }
+
+  function dispose() {
+    disposed = true
+    stopPolling()
+    stopClock()
+    authManager.dispose()
+  }
+
+  return {
+    loadConfig,
+    hydrateFromCache,
+    refresh,
+    refreshAccount,
+    refreshAllAuthorized,
+    captureCurrentAccount,
+    selectAccount,
+    syncAllFromOrca,
+    startAuth,
+    openAuthUrl,
+    submitAuth,
+    cancelAuth,
+    setAccountMeta,
+    removeAccountCredential,
+    syncStatusBar,
+    tickStatusBar,
+    startPolling,
+    handleSettingsChanged,
+    getPublicState,
+    dispose
+  }
+}
+
+let activeController = null
+let activeDisposables = []
+
+export default async function activate(orca, options = {}) {
+  activeController = createAgyQuotaController(orca, { fetchRoster: () => listAntigravityAccounts(), ...options })
+  activeDisposables = [
+    orca.commands.register('refresh', () => activeController.refresh({ reason: 'command' })),
+    orca.panels.handle('quota.get', async () => {
+      const current = activeController.getPublicState()
+      if (current.status === 'idle') {
+        return activeController.refresh({ reason: 'panel' })
+      }
+      return current
+    }),
+    orca.panels.handle('quota.refresh', () => activeController.refresh({ reason: 'panel-refresh' })),
+    orca.panels.handle('quota.refreshAccount', (input) => activeController.refreshAccount(input?.accountId)),
+    orca.panels.handle('quota.refreshAll', () => activeController.refreshAllAuthorized()),
+    orca.panels.handle('account.captureCurrent', () => activeController.captureCurrentAccount()),
+    orca.panels.handle('account.select', (input) => activeController.selectAccount(input?.accountId)),
+    orca.panels.handle('account.setMeta', (input) => activeController.setAccountMeta(input ?? {})),
+    orca.panels.handle('accounts.syncAllFromOrca', (input) =>
+      activeController.syncAllFromOrca({ forceRecapture: input?.forceRecapture === true })
+    ),
+    orca.panels.handle('account.removeCredential', (input) => activeController.removeAccountCredential(input ?? {})),
+    orca.panels.handle('auth.start', (input) => activeController.startAuth(input ?? {})),
+    orca.panels.handle('auth.openUrl', () => activeController.openAuthUrl()),
+    orca.panels.handle('auth.submit', (input) => activeController.submitAuth(input ?? {})),
+    orca.panels.handle('auth.cancel', (input) => activeController.cancelAuth(input ?? {}))
+  ]
+  if (typeof orca.settings?.onDidChange === 'function') {
+    activeDisposables.push(
+      orca.settings.onDidChange(() => {
+        void activeController?.handleSettingsChanged()
+      })
+    )
+  }
+  await activeController.loadConfig()
+  await activeController.hydrateFromCache()
+  activeController.startPolling()
+  void activeController.refresh({ reason: 'startup' })
+  orca.log('[agy-usage-status] ready')
+}
+
+export function deactivate() {
+  for (const disposable of activeDisposables) {
+    try {
+      disposable?.dispose?.()
+    } catch {
+      // Ignore cleanup errors during shutdown.
+    }
+  }
+  activeDisposables = []
+  activeController?.dispose()
+  activeController = null
+}
