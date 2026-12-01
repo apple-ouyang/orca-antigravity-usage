@@ -4,7 +4,7 @@
   "execution": "trusted-worker",
   "id": "antigravity-usage",
   "name": "Antigravity Usage",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Track Antigravity (agy CLI) 5-hour and weekly quota across multiple accounts in Orca's status bar and a Magpie-inspired sidebar panel with live local reset countdowns and isolated sandbox refreshes.",
   "author": {
     "name": "apple-ouyang",
@@ -92,6 +92,14 @@
         "type": "string",
         "default": "",
         "placeholder": "~/path/to/subscriptions.csv"
+      },
+      {
+        "key": "remoteServer",
+        "title": "Remote Orca host (optional)",
+        "description": "Leave empty for Auto (uses local agy when installed, or automatically mirrors your paired Remote Orca Server over E2EE when local agy is absent). Set a paired Remote Orca Server name/ID to mirror that host, or 'local' to force local-only.",
+        "type": "string",
+        "default": "",
+        "placeholder": "Auto (leave empty)"
       }
     ]
   },
