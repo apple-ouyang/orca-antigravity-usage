@@ -1,0 +1,1410 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Antigravity 额度</title>
+    <style>
+      /* Magpie-inspired quiet surface & harmonious low-glare palette */
+      :root {
+        --mp-bg: var(--orca-background, #f4f4f6);
+        --mp-card: #ffffff;
+        --mp-card-2: #f9f9fb;
+        --mp-pill: #f1f1f4;
+        --mp-pill-hover: #e7e7ec;
+        --mp-line: #e3e3e8;
+        --mp-line-2: #ececf0;
+        --mp-fg: var(--orca-foreground, #1c1c21);
+        --mp-fg-2: #4b4b53;
+        --mp-muted: #63636b;
+        --mp-faint: #9a9aa3;
+        --mp-accent: #4f46e5;
+        --mp-accent-soft: #eeedfd;
+        --mp-green: #189a58;
+        --mp-green-soft: #e4f6ec;
+        --mp-amber: #b45309;
+        --mp-amber-soft: #fbf0df;
+        --mp-red: #d64545;
+        --mp-red-soft: #fbe9e9;
+      }
+      html.dark {
+        --mp-bg: var(--orca-background, #1a1a1e);
+        --mp-card: #232327;
+        --mp-card-2: #1f1f23;
+        --mp-pill: #2d2d33;
+        --mp-pill-hover: #36363d;
+        --mp-line: #333339;
+        --mp-line-2: #2c2c32;
+        --mp-fg: var(--orca-foreground, #ededf1);
+        --mp-fg-2: #b9b9c1;
+        --mp-muted: #8b8b94;
+        --mp-faint: #56565f;
+        --mp-accent: #a5b4fc;
+        --mp-accent-soft: #2b2c47;
+        --mp-green: #6fd99b;
+        --mp-green-soft: #1e3a2b;
+        --mp-amber: #f2b544;
+        --mp-amber-soft: #3f3220;
+        --mp-red: #f28b82;
+        --mp-red-soft: #45272a;
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        padding: 12px;
+        background: var(--mp-bg);
+        color: var(--mp-fg);
+        font-family: var(--orca-font-sans, -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif);
+        font-size: 13px;
+        line-height: 1.4;
+        -webkit-font-smoothing: antialiased;
+      }
+      .header {
+        display: flex;
+        align-items: flex-start;
+        justify-content: space-between;
+        gap: 8px;
+        margin-bottom: 10px;
+      }
+      .title-block { min-width: 0; }
+      h1 {
+        margin: 0;
+        font-size: 13.5px;
+        font-weight: 600;
+        letter-spacing: -0.01em;
+        color: var(--mp-fg);
+      }
+      .subtitle {
+        margin-top: 2px;
+        font-size: 11px;
+        color: var(--mp-muted);
+        font-variant-numeric: tabular-nums;
+      }
+      .toolbar {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+        margin-bottom: 10px;
+      }
+      button {
+        appearance: none;
+        border: 1px solid var(--mp-line);
+        background: var(--mp-pill);
+        color: var(--mp-fg-2);
+        border-radius: 7px;
+        padding: 4px 10px;
+        font-size: 12px;
+        font-weight: 500;
+        font-family: inherit;
+        cursor: pointer;
+        flex-shrink: 0;
+        transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+      }
+      button:hover:not(:disabled) {
+        background: var(--mp-pill-hover);
+        color: var(--mp-fg);
+      }
+      button:focus-visible, input:focus-visible {
+        outline: 2px solid var(--mp-accent);
+        outline-offset: 1px;
+      }
+      button:disabled { opacity: 0.5; cursor: default; }
+      button.btn-xs {
+        padding: 2px 8px;
+        font-size: 11px;
+        line-height: 1.5;
+        border-radius: 6px;
+      }
+      button.btn-ghost {
+        border-color: transparent;
+        background: transparent;
+        color: var(--mp-muted);
+      }
+      button.btn-ghost:hover:not(:disabled) {
+        color: var(--mp-fg);
+        background: var(--mp-pill);
+      }
+      button.btn-primary {
+        border-color: transparent;
+        background: var(--mp-accent-soft);
+        color: var(--mp-accent);
+      }
+      button.btn-primary:hover:not(:disabled) {
+        background: color-mix(in srgb, var(--mp-accent) 22%, var(--mp-card));
+        color: var(--mp-accent);
+      }
+      button.btn-link {
+        border: 0;
+        background: transparent;
+        padding: 0;
+        font-size: 11px;
+        font-weight: 400;
+        color: var(--mp-muted);
+      }
+      button.btn-link:hover:not(:disabled) {
+        background: transparent;
+        color: var(--mp-fg);
+        text-decoration: underline;
+      }
+      .banner {
+        margin-bottom: 10px;
+        padding: 8px 10px;
+        border-radius: 8px;
+        border: 1px solid color-mix(in srgb, var(--mp-amber) 32%, var(--mp-line));
+        background: var(--mp-amber-soft);
+        color: var(--mp-fg);
+        font-size: 11.5px;
+        word-break: break-word;
+      }
+      .banner.danger {
+        border-color: color-mix(in srgb, var(--mp-red) 35%, var(--mp-line));
+        background: var(--mp-red-soft);
+      }
+      .banner.info {
+        border-color: color-mix(in srgb, var(--mp-accent) 32%, var(--mp-line));
+        background: var(--mp-accent-soft);
+      }
+      .banner[hidden], .drawer[hidden], .confirm-box[hidden] { display: none; }
+      .confirm-box, .drawer {
+        margin-bottom: 10px;
+        padding: 10px 12px;
+        border-radius: 10px;
+        border: 1px solid var(--mp-line);
+        background: var(--mp-card);
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+      }
+      .confirm-text, .drawer-note {
+        font-size: 11.5px;
+        color: var(--mp-muted);
+      }
+      .drawer-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+      }
+      .drawer-title {
+        font-size: 12px;
+        font-weight: 600;
+        color: var(--mp-fg);
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .drawer-actions, .confirm-actions, .preset-row {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+        align-items: center;
+      }
+      .input-row {
+        display: flex;
+        gap: 6px;
+        align-items: center;
+      }
+      input[type='text'], input[type='date'] {
+        flex: 1;
+        min-width: 0;
+        border: 1px solid var(--mp-line);
+        background: var(--mp-card-2);
+        color: var(--mp-fg);
+        border-radius: 6px;
+        padding: 5px 8px;
+        font-size: 12px;
+        font-family: inherit;
+      }
+      .drawer-url {
+        font-size: 11px;
+        color: var(--mp-muted);
+      }
+      .drawer-error {
+        font-size: 11px;
+        color: var(--mp-red);
+      }
+      .rows {
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+      }
+      .account-windows {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr);
+        gap: 10px;
+        padding-top: 9px;
+        border-top: 1px solid var(--mp-line-2);
+      }
+      @media (min-width: 460px) {
+        .account-windows {
+          grid-template-columns: repeat(2, minmax(0, 1fr));
+          gap: 10px 14px;
+        }
+      }
+      .row {
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+        min-width: 0;
+      }
+      .row-head {
+        display: flex;
+        align-items: baseline;
+        justify-content: space-between;
+        gap: 8px;
+      }
+      .row-label {
+        font-size: 11.5px;
+        font-weight: 500;
+        color: var(--mp-fg-2);
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .row-value {
+        font-size: 11.5px;
+        font-weight: 600;
+        color: var(--mp-fg);
+        font-variant-numeric: tabular-nums;
+        flex-shrink: 0;
+      }
+      .row-value.warning { color: var(--mp-amber); }
+      .row-value.danger { color: var(--mp-red); }
+      .track {
+        height: 4px;
+        border-radius: 999px;
+        background: var(--mp-pill);
+        overflow: hidden;
+      }
+      .fill {
+        height: 100%;
+        width: 0;
+        border-radius: inherit;
+        background: var(--mp-accent);
+        transition: width 200ms ease, background-color 180ms ease;
+      }
+      .fill.warning { background: var(--mp-amber); }
+      .fill.danger { background: var(--mp-red); }
+      .row-meta {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        margin-top: 1px;
+        font-size: 10.5px;
+        color: var(--mp-muted);
+        font-variant-numeric: tabular-nums;
+      }
+      .row-meta-reset {
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .row-meta-reset.passed { color: var(--mp-green); }
+      .row-meta-clock {
+        flex-shrink: 0;
+        color: var(--mp-muted);
+      }
+      .account {
+        display: flex;
+        flex-direction: column;
+        gap: 7px;
+        padding: 10px 12px 11px;
+        border-radius: 10px;
+        border: 1px solid var(--mp-line);
+        background: var(--mp-card);
+      }
+      .account.is-active {
+        border-color: color-mix(in srgb, var(--mp-accent) 42%, var(--mp-line));
+      }
+      .account-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        min-width: 0;
+      }
+      .account-id {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        min-width: 0;
+        flex: 1;
+      }
+      .account-label {
+        font-size: 12.5px;
+        font-weight: 600;
+        color: var(--mp-fg);
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .account-actions {
+        display: flex;
+        align-items: center;
+        gap: 4px;
+        flex-shrink: 0;
+      }
+      .account-sub {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 5px;
+        font-size: 11px;
+        color: var(--mp-muted);
+        font-variant-numeric: tabular-nums;
+      }
+      .expiry-text.warning { color: var(--mp-amber); }
+      .expiry-text.danger { color: var(--mp-red); }
+      .account-error {
+        font-size: 11px;
+        color: var(--mp-amber);
+        word-break: break-word;
+      }
+      .pill {
+        flex-shrink: 0;
+        font-size: 10px;
+        line-height: 16px;
+        font-weight: 500;
+        padding: 0 6px;
+        border-radius: 5px;
+        color: var(--mp-accent);
+        background: var(--mp-accent-soft);
+      }
+      .pill.plan {
+        color: var(--mp-fg-2);
+        background: var(--mp-pill);
+        border: 1px solid var(--mp-line);
+        cursor: pointer;
+      }
+      .pill.plan:hover {
+        background: var(--mp-pill-hover);
+        color: var(--mp-fg);
+      }
+      .unread {
+        padding-top: 6px;
+        border-top: 1px solid var(--mp-line-2);
+        font-size: 11.5px;
+        color: var(--mp-muted);
+      }
+      .meta {
+        margin-top: 12px;
+        padding-top: 10px;
+        border-top: 1px solid var(--mp-line);
+        color: var(--mp-muted);
+        font-size: 11px;
+        font-variant-numeric: tabular-nums;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="header">
+      <div class="title-block">
+        <h1 id="panel-title">Antigravity Usage</h1>
+        <div id="updated" class="subtitle">Not yet updated</div>
+      </div>
+      <button id="refresh" type="button">Refresh</button>
+    </div>
+
+    <div id="toolbar" class="toolbar">
+      <button id="btn-refresh-all" type="button" class="btn-xs">Refresh All</button>
+      <button id="btn-sync-orca" type="button" class="btn-xs">Sync Orca</button>
+      <button id="btn-auth-add" type="button" class="btn-xs">Sign In</button>
+    </div>
+
+    <div id="sync-confirm" class="confirm-box" hidden>
+      <div id="sync-confirm-text" class="confirm-text">
+        Temporarily switches saved Orca Antigravity accounts to capture tokens, restores your active account, then refreshes all accounts in isolated sandboxes. Avoid starting new agy sessions during sync.
+      </div>
+      <div class="confirm-actions">
+        <button id="btn-sync-go" type="button" class="btn-xs btn-primary">Start Sync</button>
+        <button id="btn-sync-cancel" type="button" class="btn-xs btn-ghost">Cancel</button>
+      </div>
+    </div>
+
+    <div id="sync-banner" class="banner info" hidden>
+      <div id="sync-banner-text"></div>
+    </div>
+
+    <div id="auth-drawer" class="drawer" hidden>
+      <div class="drawer-head">
+        <span id="auth-title" class="drawer-title">Sign In Account</span>
+        <button id="btn-auth-cancel" type="button" class="btn-xs btn-ghost">Cancel</button>
+      </div>
+      <div id="auth-note" class="drawer-note">Complete Google sign-in in your browser, then paste the callback URL or authorization code below. Your current active account will not be changed.</div>
+      <div class="drawer-actions">
+        <button id="btn-auth-open" type="button" class="btn-xs btn-primary">Open Browser</button>
+        <button id="btn-auth-copy" type="button" class="btn-xs">Copy Link</button>
+      </div>
+      <input id="auth-url-box" class="drawer-url" type="text" readonly aria-label="Google sign-in link" />
+      <div class="input-row">
+        <input id="auth-code" type="text" placeholder="Paste callback URL or code…" autocomplete="off" />
+        <button id="btn-auth-submit" type="button" class="btn-xs btn-primary">Submit</button>
+      </div>
+      <div id="auth-error" class="drawer-error" hidden></div>
+    </div>
+
+    <div id="meta-drawer" class="drawer" hidden>
+      <div class="drawer-head">
+        <span id="meta-title" class="drawer-title">Plan & Expiry</span>
+        <button id="btn-meta-cancel" type="button" class="btn-xs btn-ghost">Cancel</button>
+      </div>
+      <div class="preset-row" id="meta-presets">
+        <button type="button" class="btn-xs" data-plan="Ultra 20x">Ultra 20x</button>
+        <button id="preset-ultra-family" type="button" class="btn-xs" data-plan="Ultra 20x（家庭组）">Ultra 20x (Family)</button>
+        <button type="button" class="btn-xs" data-plan="Ultra 5x">Ultra 5x</button>
+        <button type="button" class="btn-xs" data-plan="Pro">Pro</button>
+        <button type="button" class="btn-xs" data-plan="Free">Free</button>
+      </div>
+      <div class="input-row">
+        <input id="meta-plan" type="text" placeholder="Plan (e.g. Ultra 20x / Ultra 5x / Pro)" autocomplete="off" />
+        <input id="meta-expiry" type="date" aria-label="Expiry date" />
+      </div>
+      <div class="drawer-actions">
+        <button id="btn-meta-save" type="button" class="btn-xs btn-primary">Save</button>
+        <button id="btn-meta-reset" type="button" class="btn-xs btn-ghost" hidden>Reset to CSV</button>
+      </div>
+      <div id="meta-error" class="drawer-error" hidden></div>
+    </div>
+
+    <div id="banner" class="banner" hidden>
+      <div id="banner-text"></div>
+    </div>
+
+    <div id="rows" class="rows"></div>
+    <div id="meta" class="meta"></div>
+
+    <script>
+      ;(function () {
+        var elPanelTitle = document.getElementById('panel-title')
+        var elRefresh = document.getElementById('refresh')
+        var elUpdated = document.getElementById('updated')
+        var elBtnRefreshAll = document.getElementById('btn-refresh-all')
+        var elBtnSyncOrca = document.getElementById('btn-sync-orca')
+        var elBtnAuthAdd = document.getElementById('btn-auth-add')
+        var elSyncConfirm = document.getElementById('sync-confirm')
+        var elSyncConfirmText = document.getElementById('sync-confirm-text')
+        var elBtnSyncGo = document.getElementById('btn-sync-go')
+        var elBtnSyncCancel = document.getElementById('btn-sync-cancel')
+        var elSyncBanner = document.getElementById('sync-banner')
+        var elSyncBannerText = document.getElementById('sync-banner-text')
+        var elAuthDrawer = document.getElementById('auth-drawer')
+        var elAuthTitle = document.getElementById('auth-title')
+        var elAuthNote = document.getElementById('auth-note')
+        var elBtnAuthCancel = document.getElementById('btn-auth-cancel')
+        var elBtnAuthOpen = document.getElementById('btn-auth-open')
+        var elBtnAuthCopy = document.getElementById('btn-auth-copy')
+        var elAuthUrlBox = document.getElementById('auth-url-box')
+        var elAuthCode = document.getElementById('auth-code')
+        var elBtnAuthSubmit = document.getElementById('btn-auth-submit')
+        var elAuthError = document.getElementById('auth-error')
+        var elMetaDrawer = document.getElementById('meta-drawer')
+        var elMetaTitle = document.getElementById('meta-title')
+        var elMetaPresets = document.getElementById('meta-presets')
+        var elPresetUltraFamily = document.getElementById('preset-ultra-family')
+        var elMetaPlan = document.getElementById('meta-plan')
+        var elMetaExpiry = document.getElementById('meta-expiry')
+        var elBtnMetaSave = document.getElementById('btn-meta-save')
+        var elBtnMetaReset = document.getElementById('btn-meta-reset')
+        var elBtnMetaCancel = document.getElementById('btn-meta-cancel')
+        var elMetaError = document.getElementById('meta-error')
+        var elBanner = document.getElementById('banner')
+        var elBannerText = document.getElementById('banner-text')
+        var elRows = document.getElementById('rows')
+        var elMeta = document.getElementById('meta')
+
+        var busy = false
+        var authBusy = false
+        var latest = null
+        var liveUpdaters = []
+        var renderedAuthSessionId = null
+        var editingMetaAccountId = null
+        var actionNotice = null
+        var uiLang = 'en'
+
+        function detectUiLang(pref) {
+          if (pref === 'zh-CN' || pref === 'en') return pref
+          var raw = String((window.orca && window.orca.locale) || navigator.language || 'en').toLowerCase()
+          return raw.indexOf('zh') === 0 ? 'zh-CN' : 'en'
+        }
+
+        function isZh() {
+          return uiLang === 'zh-CN'
+        }
+
+        function applyStaticLocale() {
+          var zh = isZh()
+          document.documentElement.lang = zh ? 'zh-CN' : 'en'
+          elPanelTitle.textContent = zh ? 'Antigravity 额度' : 'Antigravity Usage'
+          elBtnRefreshAll.textContent = zh ? '刷新全部' : 'Refresh All'
+          elBtnSyncOrca.textContent = zh ? '一键同步' : 'Sync Orca'
+          elBtnAuthAdd.textContent = zh ? '登录授权' : 'Sign In'
+          elSyncConfirmText.textContent = zh
+            ? '将依次短暂切换 Orca 已保存的 Antigravity 账号捕获令牌，完成后自动切回原当前号，再通过隔离沙箱读取全部额度。同步期间请勿新开 agy 会话。'
+            : 'Temporarily switches saved Orca Antigravity accounts to capture tokens, restores your active account, then refreshes all accounts in isolated sandboxes. Avoid starting new agy sessions during sync.'
+          elBtnSyncGo.textContent = zh ? '开始同步' : 'Start Sync'
+          elBtnSyncCancel.textContent = zh ? '取消' : 'Cancel'
+          elBtnAuthCancel.textContent = zh ? '取消' : 'Cancel'
+          elAuthNote.textContent = zh
+            ? '在浏览器完成 Google 登录，把跳转后的完整回调链接或授权码粘贴到下方，不会改动当前登录账号。'
+            : 'Complete Google sign-in in your browser, then paste the callback URL or authorization code below. Your current active account will not be changed.'
+          elBtnAuthOpen.textContent = zh ? '打开浏览器登录' : 'Open Browser'
+          if (elBtnAuthCopy.textContent !== '已复制' && elBtnAuthCopy.textContent !== 'Copied') {
+            elBtnAuthCopy.textContent = zh ? '复制链接' : 'Copy Link'
+          }
+          elAuthCode.placeholder = zh ? '粘贴回调链接或授权码…' : 'Paste callback URL or code…'
+          elBtnMetaCancel.textContent = zh ? '取消' : 'Cancel'
+          elPresetUltraFamily.textContent = zh ? 'Ultra 20x（家庭组）' : 'Ultra 20x (Family)'
+          elPresetUltraFamily.dataset.plan = zh ? 'Ultra 20x（家庭组）' : 'Ultra 20x (Family)'
+          elMetaPlan.placeholder = zh ? '套餐名称（如 Ultra 20x / Ultra 5x / Pro）' : 'Plan (e.g. Ultra 20x / Ultra 5x / Pro)'
+          elBtnMetaSave.textContent = zh ? '保存' : 'Save'
+          elBtnMetaReset.textContent = zh ? '恢复台账默认' : 'Reset to CSV'
+        }
+
+        function localizeWindowLabel(windowRow) {
+          if (isZh()) return windowRow.label
+          var group = windowRow.group || 'Quota'
+          if (windowRow.window === '5h') return group + ' 5h'
+          if (windowRow.window === 'weekly') return group + ' Weekly'
+          return windowRow.label
+        }
+
+        function localizePlanLabel(plan) {
+          if (!plan) return null
+          if (isZh()) return plan
+          return String(plan).replace(/（家庭组）|\(家庭组\)/g, ' (Family)')
+        }
+
+        function setTextIfChanged(el, nextText) {
+          if (el.textContent !== nextText) el.textContent = nextText
+        }
+
+        function setClassIfChanged(el, nextClass) {
+          if (el.className !== nextClass) el.className = nextClass
+        }
+
+        function pad2(n) {
+          return n < 10 ? '0' + n : String(n)
+        }
+
+        function localDayIndex(date) {
+          return Math.floor(Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()) / 86400000)
+        }
+
+        var EARLIEST_RESET_MS = Date.UTC(2000, 0, 1)
+
+        function resetInstant(value) {
+          var ts = typeof value === 'number' ? value : Date.parse(value)
+          if (!Number.isFinite(ts) || ts < EARLIEST_RESET_MS) return null
+          return ts
+        }
+
+        function formatLocalTime(iso, nowMs) {
+          var ts = resetInstant(iso)
+          if (ts === null) return null
+          var target = new Date(ts)
+          var now = new Date(nowMs)
+          var hhmm = pad2(target.getHours()) + ':' + pad2(target.getMinutes())
+          var dayDelta = localDayIndex(target) - localDayIndex(now)
+          if (dayDelta === 0) return hhmm
+          if (dayDelta === 1) return (isZh() ? '明天 ' : 'Tomorrow ') + hhmm
+          if (dayDelta === -1) return (isZh() ? '昨天 ' : 'Yesterday ') + hhmm
+          if (target.getFullYear() === now.getFullYear()) {
+            return pad2(target.getMonth() + 1) + '/' + pad2(target.getDate()) + ' ' + hhmm
+          }
+          return target.getFullYear() + '/' + pad2(target.getMonth() + 1) + '/' + pad2(target.getDate()) + ' ' + hhmm
+        }
+
+        function formatLocalFull(iso) {
+          var ts = resetInstant(iso)
+          if (ts === null) return ''
+          var d = new Date(ts)
+          return (
+            d.getFullYear() +
+            '/' +
+            pad2(d.getMonth() + 1) +
+            '/' +
+            pad2(d.getDate()) +
+            ' ' +
+            pad2(d.getHours()) +
+            ':' +
+            pad2(d.getMinutes()) +
+            ':' +
+            pad2(d.getSeconds())
+          )
+        }
+
+        function formatTimeAgo(iso, nowMs) {
+          if (!iso) return null
+          var ts = Date.parse(iso)
+          if (!Number.isFinite(ts)) return null
+          var diffMs = Math.max(0, nowMs - ts)
+          if (isZh()) {
+            if (diffMs < 60000) return '刚刚'
+            var mins = Math.floor(diffMs / 60000)
+            if (mins < 60) return mins + ' 分钟前'
+            var hours = Math.floor(mins / 60)
+            if (hours < 24) return hours + ' 小时前'
+            return Math.floor(hours / 24) + ' 天前'
+          }
+          if (diffMs < 60000) return 'just now'
+          var minsEn = Math.floor(diffMs / 60000)
+          if (minsEn < 60) return minsEn + 'm ago'
+          var hoursEn = Math.floor(minsEn / 60)
+          if (hoursEn < 24) return hoursEn + 'h ago'
+          return Math.floor(hoursEn / 24) + 'd ago'
+        }
+
+        function formatResetPassedCaption(iso, nowMs) {
+          var ago = formatTimeAgo(iso, nowMs)
+          if (isZh()) {
+            if (!ago) return '预计已重置'
+            return ago === '刚刚' ? '预计刚刚重置' : '预计已在 ' + ago + '重置'
+          }
+          if (!ago) return 'Est. reset'
+          return ago === 'just now' ? 'Est. reset just now' : 'Est. reset ' + ago
+        }
+
+        function formatResetCaption(iso, nowMs) {
+          var ts = resetInstant(iso)
+          if (ts === null) return null
+          var diffMs = ts - nowMs
+          if (diffMs <= 0) return isZh() ? '现在重置' : 'Resets now'
+          var totalSeconds = Math.floor(diffMs / 1000)
+          if (totalSeconds < 60) {
+            var sec = Math.max(1, totalSeconds)
+            return isZh() ? sec + ' 秒后重置' : 'Resets in ' + sec + 's'
+          }
+          var totalMinutes = Math.floor(totalSeconds / 60)
+          var seconds = totalSeconds % 60
+          if (totalMinutes < 60) {
+            if (isZh()) {
+              return seconds > 0 ? totalMinutes + ' 分 ' + seconds + ' 秒后重置' : totalMinutes + ' 分钟后重置'
+            }
+            return seconds > 0 ? 'Resets in ' + totalMinutes + 'm ' + seconds + 's' : 'Resets in ' + totalMinutes + 'm'
+          }
+          var days = Math.floor(totalMinutes / 1440)
+          var hours = Math.floor((totalMinutes % 1440) / 60)
+          var minutes = totalMinutes % 60
+          if (days > 0) {
+            if (isZh()) {
+              var parts = [days + ' 天']
+              if (hours > 0) parts.push(hours + ' 小时')
+              if (minutes > 0) parts.push(minutes + ' 分')
+              return parts.join(' ') + '后重置'
+            }
+            var partsEn = [days + 'd']
+            if (hours > 0) partsEn.push(hours + 'h')
+            if (minutes > 0) partsEn.push(minutes + 'm')
+            return 'Resets in ' + partsEn.join(' ')
+          }
+          if (isZh()) {
+            return hours > 0
+              ? minutes > 0
+                ? hours + ' 小时 ' + minutes + ' 分钟后重置'
+                : hours + ' 小时后重置'
+              : minutes + ' 分钟后重置'
+          }
+          return hours > 0
+            ? minutes > 0
+              ? 'Resets in ' + hours + 'h ' + minutes + 'm'
+              : 'Resets in ' + hours + 'h'
+            : 'Resets in ' + minutes + 'm'
+        }
+
+        function formatExpiryInfo(expiresAt, expiryNote, nowMs) {
+          if (!expiresAt) return null
+          var m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(expiresAt)
+          if (!m) return null
+          var targetDay = Math.floor(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])) / 86400000)
+          var now = new Date(nowMs)
+          var todayDay = localDayIndex(now)
+          var delta = targetDay - todayDay
+          var shortDate = Number(m[1]) === now.getFullYear() ? m[2] + '/' + m[3] : expiresAt
+          var zh = isZh()
+          var noteText = expiryNote
+          if (!zh && noteText) {
+            if (noteText === '自动续订') noteText = 'auto-renew'
+            else if (noteText === '预计') noteText = 'est.'
+          }
+          var suffix = zh
+            ? noteText
+              ? shortDate + ' ' + noteText
+              : shortDate + ' 到期'
+            : noteText
+              ? shortDate + ' ' + noteText
+              : 'exp ' + shortDate
+          var label
+          var tone = ''
+          if (delta < 0) {
+            label = zh ? '已过期 ' + Math.abs(delta) + ' 天（' + suffix + '）' : 'Expired ' + Math.abs(delta) + 'd ago (' + suffix + ')'
+            tone = 'danger'
+          } else if (delta === 0) {
+            label = zh ? '今天到期（' + suffix + '）' : 'Expires today (' + suffix + ')'
+            tone = 'danger'
+          } else {
+            label = zh ? '剩 ' + delta + ' 天（' + suffix + '）' : delta + 'd left (' + suffix + ')'
+            if (delta <= 3) tone = 'danger'
+            else if (delta <= 7) tone = 'warning'
+          }
+          return { text: label, tone: tone, full: expiresAt + (noteText ? ' · ' + noteText : '') }
+        }
+
+        function toneClass(used, warn) {
+          if (used >= 95) return 'danger'
+          if (used >= warn) return 'warning'
+          return ''
+        }
+
+        function appendWindow(parent, windowRow, warn, nowMs, isCached) {
+          var resetTs = resetInstant(windowRow.resetsAt)
+          var row = document.createElement('div')
+          row.className = 'row'
+
+          var head = document.createElement('div')
+          head.className = 'row-head'
+          var name = document.createElement('span')
+          name.className = 'row-label'
+          name.textContent = localizeWindowLabel(windowRow)
+          var value = document.createElement('span')
+          value.textContent = isZh() ? windowRow.usedPct + '% 已用' : windowRow.usedPct + '% used'
+          head.append(name, value)
+
+          var track = document.createElement('div')
+          track.className = 'track'
+          var fill = document.createElement('div')
+          fill.style.width = Math.max(0, Math.min(100, windowRow.usedPct)) + '%'
+          track.append(fill)
+
+          var sub = document.createElement('div')
+          sub.className = 'row-meta'
+          var resetLeft = document.createElement('span')
+          var resetRight = document.createElement('span')
+          resetRight.className = 'row-meta-clock'
+          if (resetTs !== null) {
+            var fullReset = formatLocalFull(windowRow.resetsAt)
+            resetLeft.title = fullReset
+            resetRight.title = fullReset
+          }
+
+          function syncWindowTime(currentMs) {
+            var resetPassed = isCached && resetTs !== null && resetTs <= currentMs
+            var tone = resetPassed ? '' : toneClass(windowRow.usedPct, warn)
+            setClassIfChanged(value, 'row-value' + (tone ? ' ' + tone : ''))
+            setClassIfChanged(fill, 'fill' + (tone ? ' ' + tone : ''))
+            var caption = formatResetCaption(windowRow.resetsAt, currentMs)
+            var clock = formatLocalTime(windowRow.resetsAt, currentMs)
+            setClassIfChanged(resetLeft, 'row-meta-reset' + (resetPassed ? ' passed' : ''))
+            setTextIfChanged(
+              resetLeft,
+              resetPassed
+                ? formatResetPassedCaption(windowRow.resetsAt, currentMs)
+                : caption || (isZh() ? '重置时间未知' : 'Reset time unknown')
+            )
+            setTextIfChanged(resetRight, clock ? (isZh() ? clock + ' 重置' : clock) : '--')
+          }
+
+          syncWindowTime(nowMs)
+          if (resetTs !== null) {
+            liveUpdaters.push(syncWindowTime)
+          }
+          sub.append(resetLeft, resetRight)
+          row.append(head, track, sub)
+          parent.append(row)
+        }
+
+        async function requestWorker(name, input, timeoutMs) {
+          if (window.orca && window.orca.plugin && typeof window.orca.plugin.request === 'function') {
+            return await window.orca.plugin.request(name, input, timeoutMs ? { timeoutMs: timeoutMs } : undefined)
+          }
+          var params = input === undefined ? { name: name } : { name: name, input: input }
+          var response = await window.orca.host.call('plugin.request', params)
+          return response ? response.output : null
+        }
+
+        function setAuthError(msg) {
+          if (msg) {
+            elAuthError.hidden = false
+            elAuthError.textContent = msg
+          } else {
+            elAuthError.hidden = true
+            elAuthError.textContent = ''
+          }
+        }
+
+        function setMetaError(msg) {
+          if (msg) {
+            elMetaError.hidden = false
+            elMetaError.textContent = msg
+          } else {
+            elMetaError.hidden = true
+            elMetaError.textContent = ''
+          }
+        }
+
+        function openMetaEditor(account) {
+          editingMetaAccountId = account.id
+          elMetaTitle.textContent = (isZh() ? '标记 · ' : 'Plan & Expiry · ') + (account.label || (isZh() ? '账号' : 'Account'))
+          elMetaPlan.value = localizePlanLabel(account.plan) || ''
+          elMetaExpiry.value = account.expiresAt || ''
+          elBtnMetaReset.hidden = account.metaSource !== 'manual'
+          setMetaError(null)
+          elMetaDrawer.hidden = false
+          elSyncConfirm.hidden = true
+          elMetaPlan.focus()
+        }
+
+        function closeMetaEditor() {
+          editingMetaAccountId = null
+          setMetaError(null)
+          elMetaDrawer.hidden = true
+        }
+
+        function syncAuthDrawer(authSession) {
+          if (!authSession || !authSession.authUrl) {
+            elAuthDrawer.hidden = true
+            renderedAuthSessionId = null
+            setAuthError(null)
+            return
+          }
+          elAuthDrawer.hidden = false
+          if (renderedAuthSessionId !== authSession.sessionId) {
+            renderedAuthSessionId = authSession.sessionId
+            elAuthTitle.textContent = authSession.targetLabel
+              ? isZh()
+                ? '为 ' + authSession.targetLabel + ' 授权'
+                : 'Sign in for ' + authSession.targetLabel
+              : isZh()
+                ? '独立登录授权'
+                : 'Sign In Account'
+            elAuthUrlBox.value = authSession.authUrl
+            elAuthCode.value = ''
+            setAuthError(null)
+          }
+          elBtnAuthSubmit.disabled = authBusy
+          elBtnAuthSubmit.textContent = authBusy ? (isZh() ? '验证中…' : 'Verifying…') : isZh() ? '提交' : 'Submit'
+          elBtnAuthOpen.disabled = authBusy
+          elBtnAuthCancel.disabled = authBusy
+        }
+
+        function render(state) {
+          latest = state
+          uiLang = detectUiLang(state && state.uiLanguage ? state.uiLanguage : 'auto')
+          applyStaticLocale()
+          liveUpdaters = []
+          var zh = isZh()
+          var nowMs = Date.now()
+          var warn = state && state.warnThresholdPercent ? state.warnThresholdPercent : 80
+          var poll = state && state.pollIntervalMinutes ? state.pollIntervalMinutes : 15
+          var syncing = state && state.syncing ? state.syncing : { running: false }
+          var switchingAccountId = state && typeof state.switchingAccountId === 'string' ? state.switchingAccountId : null
+          var accounts = state && Array.isArray(state.accounts) ? state.accounts : []
+          var authorizedCount = state && typeof state.authorizedCount === 'number' ? state.authorizedCount : 0
+          var cachedCount = state && typeof state.cachedCount === 'number' ? state.cachedCount : 0
+
+          if (state && state.updatedAt) {
+            var updatedIso = state.updatedAt
+            var isStaleState = state.status === 'stale'
+            var syncHeaderUpdated = function (currentMs) {
+              var ago = formatTimeAgo(updatedIso, currentMs)
+              var localUpdated = formatLocalTime(updatedIso, currentMs)
+              var parts = [(zh ? '更新于 ' : 'Updated ') + (ago || '--')]
+              if (localUpdated) parts.push(localUpdated)
+              if (isStaleState) parts.push(zh ? '缓存数据' : 'cached')
+              setTextIfChanged(elUpdated, parts.join(' · '))
+            }
+            syncHeaderUpdated(nowMs)
+            liveUpdaters.push(syncHeaderUpdated)
+            elUpdated.title = formatLocalFull(updatedIso)
+          } else {
+            elUpdated.textContent = zh ? '尚未更新' : 'Not yet updated'
+            elUpdated.title = ''
+          }
+
+          var globalBusy = busy || syncing.running === true || switchingAccountId !== null
+          elRefresh.disabled = globalBusy
+          elRefresh.textContent = busy ? (zh ? '刷新中…' : 'Refreshing…') : zh ? '刷新' : 'Refresh'
+          elBtnRefreshAll.disabled = globalBusy || authorizedCount === 0
+          elBtnRefreshAll.title =
+            authorizedCount === 0
+              ? zh
+                ? '先捕获或授权至少 1 个账号令牌'
+                : 'Capture or authorize at least 1 account first'
+              : zh
+                ? '通过沙箱刷新全部已授权账号'
+                : 'Refresh all authorized accounts in isolated sandboxes'
+          elBtnSyncOrca.disabled = globalBusy || accounts.length === 0
+          elBtnAuthAdd.disabled = globalBusy || authBusy
+
+          if (syncing.running && syncing.message) {
+            elSyncBanner.hidden = false
+            elSyncBannerText.textContent = syncing.message
+          } else {
+            elSyncBanner.hidden = true
+          }
+
+          syncAuthDrawer(state ? state.authSession : null)
+
+          var bannerMsg = null
+          var bannerDanger = false
+          if (actionNotice) {
+            bannerMsg = actionNotice
+          } else if (syncing.error) {
+            bannerMsg = syncing.error
+          } else if (state && state.lastError && state.status !== 'ok') {
+            bannerMsg = state.lastError.message || (zh ? '额度读取失败' : 'Failed to read quota')
+            bannerDanger = state.lastError.kind === 'prompt'
+          }
+          if (bannerMsg) {
+            elBanner.hidden = false
+            elBanner.className = 'banner' + (bannerDanger ? ' danger' : '')
+            elBannerText.textContent = bannerMsg
+          } else {
+            elBanner.hidden = true
+            elBanner.className = 'banner'
+          }
+
+          elRows.replaceChildren()
+          var unread = 0
+          if (accounts.length > 0) {
+            for (var a = 0; a < accounts.length; a += 1) {
+              ;(function (account) {
+                var section = document.createElement('section')
+                section.className = 'account' + (account.active ? ' is-active' : '')
+
+                var accountHead = document.createElement('div')
+                accountHead.className = 'account-head'
+
+                var accountIdBox = document.createElement('div')
+                accountIdBox.className = 'account-id'
+                var accountLabel = document.createElement('span')
+                accountLabel.className = 'account-label'
+                accountLabel.textContent = account.label || (zh ? '账号' : 'Account')
+                accountLabel.title = account.label || ''
+                accountIdBox.append(accountLabel)
+
+                if (account.active) {
+                  var activePill = document.createElement('span')
+                  activePill.className = 'pill'
+                  activePill.textContent = zh ? '当前' : 'Active'
+                  accountIdBox.append(activePill)
+                }
+                if (account.plan) {
+                  var planBtn = document.createElement('button')
+                  planBtn.type = 'button'
+                  planBtn.className = 'pill plan'
+                  planBtn.textContent = localizePlanLabel(account.plan)
+                  planBtn.title = zh ? '点击编辑套餐与有效期' : 'Click to edit plan and expiry'
+                  planBtn.addEventListener('click', function () {
+                    openMetaEditor(account)
+                  })
+                  accountIdBox.append(planBtn)
+                }
+
+                var actionBox = document.createElement('div')
+                actionBox.className = 'account-actions'
+                if (account.active) {
+                  var refreshActiveBtn = document.createElement('button')
+                  refreshActiveBtn.type = 'button'
+                  refreshActiveBtn.className = 'btn-xs'
+                  refreshActiveBtn.textContent = busy || account.refreshing ? (zh ? '刷新中…' : 'Refreshing…') : zh ? '刷新' : 'Refresh'
+                  refreshActiveBtn.disabled = globalBusy || account.refreshing
+                  refreshActiveBtn.addEventListener('click', function () {
+                    void loadQuota('quota.refresh')
+                  })
+                  actionBox.append(refreshActiveBtn)
+
+                  if (!account.hasCredential) {
+                    var captureBtn = document.createElement('button')
+                    captureBtn.type = 'button'
+                    captureBtn.className = 'btn-xs'
+                    captureBtn.textContent = zh ? '存令牌' : 'Save Token'
+                    captureBtn.disabled = globalBusy
+                    captureBtn.addEventListener('click', function () {
+                      void runAction('account.captureCurrent')
+                    })
+                    actionBox.append(captureBtn)
+                  }
+                } else {
+                  if (account.origin !== 'local') {
+                    var switchBtn = document.createElement('button')
+                    switchBtn.type = 'button'
+                    switchBtn.className = 'btn-xs btn-primary'
+                    switchBtn.textContent =
+                      switchingAccountId === account.id ? (zh ? '切换中…' : 'Switching…') : zh ? '切换' : 'Switch'
+                    switchBtn.title = zh
+                      ? '切换全局 Antigravity 账号（对新开 agy 会话生效）'
+                      : 'Switch active Antigravity account (applies to new agy sessions)'
+                    switchBtn.disabled = globalBusy || account.refreshing
+                    switchBtn.addEventListener('click', function () {
+                      void runAction('account.select', { accountId: account.id }, 35000)
+                    })
+                    actionBox.append(switchBtn)
+                  }
+                  if (account.hasCredential) {
+                    var refreshOneBtn = document.createElement('button')
+                    refreshOneBtn.type = 'button'
+                    refreshOneBtn.className = 'btn-xs'
+                    refreshOneBtn.textContent = account.refreshing ? (zh ? '刷新中…' : 'Refreshing…') : zh ? '刷新' : 'Refresh'
+                    refreshOneBtn.disabled = globalBusy || account.refreshing
+                    refreshOneBtn.addEventListener('click', function () {
+                      void runAction('quota.refreshAccount', { accountId: account.id }, 35000)
+                    })
+                    actionBox.append(refreshOneBtn)
+
+                    if (account.origin === 'local') {
+                      var removeLocalBtn = document.createElement('button')
+                      removeLocalBtn.type = 'button'
+                      removeLocalBtn.className = 'btn-xs btn-ghost'
+                      removeLocalBtn.textContent = zh ? '移除' : 'Remove'
+                      removeLocalBtn.disabled = globalBusy || account.refreshing
+                      removeLocalBtn.addEventListener('click', function () {
+                        void runAction('account.removeCredential', {
+                          accountId: account.id,
+                          removeAccount: true
+                        })
+                      })
+                      actionBox.append(removeLocalBtn)
+                    }
+                  } else {
+                    var authBtn = document.createElement('button')
+                    authBtn.type = 'button'
+                    authBtn.className = 'btn-xs'
+                    authBtn.textContent = zh ? '授权' : 'Authorize'
+                    authBtn.disabled = globalBusy || authBusy
+                    authBtn.addEventListener('click', function () {
+                      void startAuthFlow(account.id)
+                    })
+                    actionBox.append(authBtn)
+                  }
+                }
+
+                accountHead.append(accountIdBox, actionBox)
+                section.append(accountHead)
+
+                var expiryInfo = formatExpiryInfo(account.expiresAt, account.expiryNote, nowMs)
+                var hasSubParts = Boolean(expiryInfo) || (!account.active && Boolean(account.updatedAt)) || !account.plan
+                if (hasSubParts) {
+                  var subLine = document.createElement('div')
+                  subLine.className = 'account-sub'
+                  if (expiryInfo) {
+                    var expBtn = document.createElement('button')
+                    expBtn.type = 'button'
+                    expBtn.title = expiryInfo.full + (zh ? '（点击编辑）' : ' (click to edit)')
+                    expBtn.addEventListener('click', function () {
+                      openMetaEditor(account)
+                    })
+                    var syncAccountExpiry = function (currentMs) {
+                      var info = formatExpiryInfo(account.expiresAt, account.expiryNote, currentMs)
+                      if (!info) return
+                      setClassIfChanged(expBtn, 'btn-link expiry-text' + (info.tone ? ' ' + info.tone : ''))
+                      setTextIfChanged(expBtn, info.text)
+                    }
+                    syncAccountExpiry(nowMs)
+                    liveUpdaters.push(syncAccountExpiry)
+                    subLine.append(expBtn)
+                  } else {
+                    var addMetaBtn = document.createElement('button')
+                    addMetaBtn.type = 'button'
+                    addMetaBtn.className = 'btn-link'
+                    addMetaBtn.textContent = account.plan
+                      ? zh
+                        ? '标到期日'
+                        : 'Set expiry'
+                      : zh
+                        ? '标套餐/到期'
+                        : 'Set plan / expiry'
+                    addMetaBtn.addEventListener('click', function () {
+                      openMetaEditor(account)
+                    })
+                    subLine.append(addMetaBtn)
+                  }
+                  if (!account.active && account.updatedAt) {
+                    var sep = document.createElement('span')
+                    sep.textContent = '·'
+                    var cacheSpan = document.createElement('span')
+                    cacheSpan.title = formatLocalFull(account.updatedAt)
+                    var syncAccountUpdated = function (currentMs) {
+                      var accAgo = formatTimeAgo(account.updatedAt, currentMs)
+                      var accLocal = formatLocalTime(account.updatedAt, currentMs)
+                      setTextIfChanged(
+                        cacheSpan,
+                        (zh ? '更新于 ' : 'Updated ') + (accAgo || '--') + (accLocal ? ' ' + accLocal : '')
+                      )
+                    }
+                    syncAccountUpdated(nowMs)
+                    liveUpdaters.push(syncAccountUpdated)
+                    subLine.append(sep, cacheSpan)
+                  }
+                  section.append(subLine)
+                }
+
+                if (account.lastError && account.lastError.message) {
+                  var errLine = document.createElement('div')
+                  errLine.className = 'account-error'
+                  errLine.textContent = account.lastError.message
+                  section.append(errLine)
+                }
+
+                var accountWindows = Array.isArray(account.windows) ? account.windows : []
+                if (account.refreshing && accountWindows.length === 0) {
+                  var loadingNote = document.createElement('div')
+                  loadingNote.className = 'unread'
+                  loadingNote.textContent = zh ? '正在读取额度…' : 'Reading quota…'
+                  section.append(loadingNote)
+                } else if (accountWindows.length === 0) {
+                  unread += 1
+                  var note = document.createElement('div')
+                  note.className = 'unread'
+                  note.textContent = account.hasCredential
+                    ? zh
+                      ? '点击「刷新」读取额度'
+                      : 'Click Refresh to read quota'
+                    : zh
+                      ? '未读取 · 点「授权」或顶部「一键同步」'
+                      : 'Not loaded · click Authorize or Sync Orca'
+                  section.append(note)
+                } else {
+                  var accountRows = document.createElement('div')
+                  accountRows.className = 'account-windows'
+                  var isCachedOrStale = !account.active || account.status === 'stale'
+                  for (var j = 0; j < accountWindows.length; j += 1) {
+                    appendWindow(accountRows, accountWindows[j], warn, nowMs, isCachedOrStale)
+                  }
+                  section.append(accountRows)
+                }
+                elRows.append(section)
+              })(accounts[a])
+            }
+          } else {
+            var windows = state && state.windows ? state.windows : []
+            var fallbackStale = state && state.status === 'stale'
+            for (var i = 0; i < windows.length; i += 1) {
+              appendWindow(elRows, windows[i], warn, nowMs, fallbackStale)
+            }
+          }
+
+          function syncFooterMeta(currentMs) {
+            var metaParts = []
+            if (state && state.promptLatched) {
+              metaParts.push(zh ? '自动刷新已暂停' : 'Auto-refresh paused')
+            } else {
+              metaParts.push(zh ? '每 ' + poll + ' 分钟自动刷新当前号' : 'Active auto-refresh every ' + poll + 'm')
+              if (state && state.nextRefreshAt) {
+                var nextTs = Date.parse(state.nextRefreshAt)
+                if (Number.isFinite(nextTs)) {
+                  var nextLabel =
+                    nextTs <= currentMs
+                      ? zh
+                        ? '即将刷新'
+                        : 'Refreshing soon'
+                      : (zh ? '下次约 ' : 'Next ~') + formatLocalTime(state.nextRefreshAt, currentMs)
+                  metaParts.push(nextLabel)
+                }
+              }
+            }
+            metaParts.push(zh ? '警戒 ' + warn + '% 已用' : 'Warn >= ' + warn + '%')
+            if (accounts.length > 1) {
+              metaParts.push((zh ? '已读取 ' : 'Loaded ') + cachedCount + '/' + accounts.length)
+            }
+            if (unread > 0) metaParts.push(zh ? '另有 ' + unread + ' 个账号未读取' : unread + ' unread')
+            setTextIfChanged(elMeta, metaParts.join(' · '))
+          }
+          syncFooterMeta(nowMs)
+          liveUpdaters.push(syncFooterMeta)
+        }
+
+        async function loadQuota(name) {
+          if (busy) return
+          busy = true
+          actionNotice = null
+          if (latest) render(latest)
+          try {
+            var next = await requestWorker(name, undefined, 30000)
+            if (next) render(next)
+          } catch (error) {
+            actionNotice = error && error.message ? error.message : String(error)
+            if (latest) render(latest)
+          } finally {
+            busy = false
+            if (latest) render(latest)
+          }
+        }
+
+        async function runAction(name, input, timeoutMs) {
+          actionNotice = null
+          try {
+            var next = await requestWorker(name, input, timeoutMs || 25000)
+            if (next) render(next)
+          } catch (error) {
+            actionNotice = error && error.message ? error.message : String(error)
+            if (latest) render(latest)
+          }
+        }
+
+        async function startAuthFlow(accountId) {
+          if (authBusy) return
+          authBusy = true
+          actionNotice = null
+          setAuthError(null)
+          elSyncConfirm.hidden = true
+          closeMetaEditor()
+          if (latest) render(latest)
+          try {
+            var next = await requestWorker('auth.start', accountId ? { accountId: accountId } : {}, 25000)
+            if (next) render(next)
+          } catch (error) {
+            actionNotice = error && error.message ? error.message : String(error)
+            if (latest) render(latest)
+          } finally {
+            authBusy = false
+            if (latest) render(latest)
+          }
+        }
+
+        async function submitAuthFlow() {
+          if (authBusy || !latest || !latest.authSession) return
+          var code = elAuthCode.value.trim()
+          if (!code) {
+            setAuthError('请先粘贴回调链接或授权码')
+            return
+          }
+          authBusy = true
+          setAuthError(null)
+          if (latest) render(latest)
+          try {
+            var next = await requestWorker(
+              'auth.submit',
+              { sessionId: latest.authSession.sessionId, code: code },
+              45000
+            )
+            if (next) render(next)
+          } catch (error) {
+            setAuthError(error && error.message ? error.message : String(error))
+          } finally {
+            authBusy = false
+            if (latest) render(latest)
+          }
+        }
+
+        elRefresh.addEventListener('click', function () {
+          void loadQuota('quota.refresh')
+        })
+        elBtnRefreshAll.addEventListener('click', function () {
+          elSyncConfirm.hidden = true
+          void runAction('quota.refreshAll')
+        })
+        elBtnSyncOrca.addEventListener('click', function () {
+          elSyncConfirm.hidden = !elSyncConfirm.hidden
+        })
+        elBtnSyncCancel.addEventListener('click', function () {
+          elSyncConfirm.hidden = true
+        })
+        elBtnSyncGo.addEventListener('click', function () {
+          elSyncConfirm.hidden = true
+          void runAction('accounts.syncAllFromOrca', {})
+        })
+        elBtnAuthAdd.addEventListener('click', function () {
+          void startAuthFlow(null)
+        })
+        elBtnAuthCancel.addEventListener('click', function () {
+          var sid = latest && latest.authSession ? latest.authSession.sessionId : null
+          void runAction('auth.cancel', { sessionId: sid })
+        })
+        elBtnAuthOpen.addEventListener('click', function () {
+          void requestWorker('auth.openUrl', {}, 8000).catch(function (error) {
+            setAuthError(error && error.message ? error.message : '无法打开浏览器，请手动复制链接')
+          })
+        })
+        elBtnAuthCopy.addEventListener('click', function () {
+          var url = elAuthUrlBox.value
+          if (!url) return
+          if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+            navigator.clipboard.writeText(url).then(
+              function () {
+                elBtnAuthCopy.textContent = isZh() ? '已复制' : 'Copied'
+                setTimeout(function () {
+                  elBtnAuthCopy.textContent = isZh() ? '复制链接' : 'Copy Link'
+                }, 1500)
+              },
+              function () {
+                elAuthUrlBox.focus()
+                elAuthUrlBox.select()
+              }
+            )
+          } else {
+            elAuthUrlBox.focus()
+            elAuthUrlBox.select()
+          }
+        })
+        elBtnAuthSubmit.addEventListener('click', function () {
+          void submitAuthFlow()
+        })
+        elAuthCode.addEventListener('keydown', function (event) {
+          if (event.key === 'Enter') {
+            event.preventDefault()
+            void submitAuthFlow()
+          }
+        })
+
+        elMetaPresets.addEventListener('click', function (event) {
+          var btn = event.target
+          if (btn && btn.dataset && btn.dataset.plan) {
+            elMetaPlan.value = btn.dataset.plan
+            setMetaError(null)
+          }
+        })
+        elBtnMetaCancel.addEventListener('click', closeMetaEditor)
+        elBtnMetaSave.addEventListener('click', function () {
+          if (!editingMetaAccountId) return
+          var planVal = elMetaPlan.value.trim()
+          if (planVal && /ultra/i.test(planVal) && !/20x|5x|30\s*tb|200\s*刀|100\s*刀/i.test(planVal)) {
+            setMetaError(
+              isZh()
+                ? 'Ultra 套餐必须标明档位：请填写 Ultra 20x 或 Ultra 5x'
+                : 'Specify an Ultra tier: Ultra 20x or Ultra 5x'
+            )
+            return
+          }
+          var id = editingMetaAccountId
+          closeMetaEditor()
+          void runAction('account.setMeta', {
+            accountId: id,
+            plan: planVal || null,
+            expiresAt: elMetaExpiry.value.trim() || null
+          })
+        })
+        elBtnMetaReset.addEventListener('click', function () {
+          if (!editingMetaAccountId) return
+          var id = editingMetaAccountId
+          closeMetaEditor()
+          void runAction('account.setMeta', { accountId: id, clear: true })
+        })
+
+        function tickLiveClock() {
+          if (!latest || liveUpdaters.length === 0) return
+          var nowMs = Date.now()
+          for (var i = 0; i < liveUpdaters.length; i += 1) {
+            liveUpdaters[i](nowMs)
+          }
+        }
+
+        if (window.orca && window.orca.plugin && typeof window.orca.plugin.on === 'function') {
+          window.orca.plugin.on('quota.updated', render)
+        }
+        document.addEventListener('visibilitychange', function () {
+          if (!document.hidden) tickLiveClock()
+        })
+        window.addEventListener('focus', tickLiveClock)
+        uiLang = detectUiLang('auto')
+        applyStaticLocale()
+        setInterval(tickLiveClock, 1000)
+        void loadQuota('quota.get')
+      })()
+    </script>
+  </body>
+</html>

@@ -1,0 +1,112 @@
+{
+  "$schema": "https://raw.githubusercontent.com/stablyai/orca/main/docs/schemas/plugins/orca-plugin.v2.schema.json",
+  "manifestVersion": 2,
+  "execution": "trusted-worker",
+  "id": "antigravity-usage",
+  "name": "Antigravity Usage",
+  "version": "1.0.0",
+  "description": "Track Antigravity (agy CLI) 5-hour and weekly quota across multiple accounts in Orca's status bar and a Magpie-inspired sidebar panel with live local reset countdowns and isolated sandbox refreshes.",
+  "author": {
+    "name": "apple-ouyang",
+    "url": "https://github.com/apple-ouyang"
+  },
+  "repository": "https://github.com/apple-ouyang/orca-antigravity-usage",
+  "homepage": "https://github.com/apple-ouyang/orca-antigravity-usage",
+  "license": "MIT",
+  "icon": "assets/icon.png",
+  "cover": {
+    "path": "assets/cover.png",
+    "alt": "Antigravity Usage sidebar panel for Orca showing multi-account quota bars, live local reset countdowns, and one-click account switching"
+  },
+  "engines": {
+    "orca": ">=1.4.248"
+  },
+  "pluginApi": 1,
+  "main": "index.mjs",
+  "contributes": {
+    "statusBarItems": [
+      {
+        "id": "agy-quota",
+        "text": "Agy --",
+        "icon": "gauge",
+        "tone": "neutral",
+        "tooltip": "Antigravity quota (click to refresh)",
+        "command": "refresh"
+      }
+    ],
+    "commands": [
+      {
+        "id": "refresh",
+        "title": "Refresh Antigravity Quota",
+        "when": "global"
+      }
+    ],
+    "panels": [
+      {
+        "id": "agy-quota-panel",
+        "title": "Antigravity Usage",
+        "icon": "gauge",
+        "entry": "panel/index.html"
+      }
+    ],
+    "settings": [
+      {
+        "key": "uiLanguage",
+        "title": "Interface language",
+        "description": "Language for the sidebar panel. Follow Orca uses Orca's UI locale automatically.",
+        "type": "string",
+        "default": "auto",
+        "enum": [
+          "auto",
+          "en",
+          "zh-CN"
+        ],
+        "enumLabels": [
+          "Follow Orca",
+          "English",
+          "简体中文"
+        ]
+      },
+      {
+        "key": "pollIntervalMinutes",
+        "title": "Poll interval (minutes)",
+        "description": "How often to ask agy for the active account's quota. Non-active accounts stay manual to avoid multi-account polling spikes.",
+        "type": "integer",
+        "default": 15,
+        "minimum": 5,
+        "maximum": 120
+      },
+      {
+        "key": "warnThresholdPercent",
+        "title": "Warning threshold (used %)",
+        "description": "Show a warning tone and notification when any quota window's used percentage reaches this value.",
+        "type": "integer",
+        "default": 80,
+        "minimum": 50,
+        "maximum": 99
+      },
+      {
+        "key": "subscriptionCsvPath",
+        "title": "Subscription ledger CSV path (optional)",
+        "description": "Optional local CSV file with email, product/plan, expires_at, and status columns to pre-fill plan badges and expiry countdowns. Supports ~/ home paths.",
+        "type": "string",
+        "default": "",
+        "placeholder": "~/path/to/subscriptions.csv"
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "settings:own"
+    },
+    {
+      "kind": "notifications:show"
+    },
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "secrets:own"
+    }
+  ]
+}
