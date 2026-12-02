@@ -957,7 +957,7 @@ test('public release manifest and subscription defaults contain no private paths
   const manifest = JSON.parse(readFileSync(join(PLUGIN_DIR, 'orca-plugin.json'), 'utf8'))
   assert.equal(manifest.manifestVersion, 2)
   assert.equal(manifest.id, 'antigravity-usage')
-  assert.equal(manifest.version, '1.1.0')
+  assert.equal(manifest.version, '1.2.0')
   assert.equal(manifest.publisher, undefined)
   assert.equal(manifest.license, 'MIT')
   assert.equal(manifest.icon, 'assets/icon.png')
@@ -1187,9 +1187,274 @@ test('client without local agy automatically mirrors paired Remote Orca Server a
   assert.equal(afterSwitch.windows[0].usedPct, 5)
   assert.equal(afterSwitch.accounts.find((a) => a.id === 'acc-2').active, true)
 
+  // Switch-pool toggle & auto-switch toggle also forward over E2EE remote RPC
+  const afterPool = await clientController.setAccountSwitchPool({ accountId: 'acc-1', enabled: false })
+  assert.equal(afterPool.accounts.find((a) => a.id === 'acc-1').inSwitchPool, false)
+  const afterAutoToggle = await clientController.setAutoSwitchEnabled({ enabled: true })
+  assert.equal(afterAutoToggle.autoSwitchEnabled, true)
+
   // Recursion protection: client in remote mode refuses incoming remoteRpc
   await assert.rejects(() => clientController.handleRemoteRpc({ op: 'quota.get' }), /remote-mirror mode/)
 
   clientController.dispose()
   hostController.dispose()
+})
+
+test('parseResetGeminiRss extracts only Gemini reset items and ignores policy items', async () => {
+  const { parseResetGeminiRss, latestResetEventFromRss } = await import('./global-reset.mjs')
+  const sampleRss = `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <item>
+      <title>Gemini limit change (all plans) — 2026-12-02</title>
+      <guid>policy-1</guid>
+      <pubDate>Wed, 02 Dec 2026 02:00:00 GMT</pubDate>
+      <category>policy</category>
+      <description>Cache hit rate improved by 5%.</description>
+    </item>
+    <item>
+      <title>Gemini quota reset (all plans) — 2026-12-01</title>
+      <link>https://resetgemini.com/resets/2026-12-01/</link>
+      <guid>resetgemini-2127648858826223888</guid>
+      <pubDate>Tue, 01 Dec 2026 06:19:52 GMT</pubDate>
+      <category>reset</category>
+      <description>Resetting Gemini quota on AGY for all users</description>
+    </item>
+    <item>
+      <title>Gemini quota reset (paid plans) — 2026-11-26</title>
+      <link>https://resetgemini.com/resets/2026-11-26/</link>
+      <guid>resetgemini-2125851902009311306</guid>
+      <pubDate>Thu, 26 Nov 2026 07:19:24 GMT</pubDate>
+      <category>reset</category>
+      <description>Resetting Gemini quota for Pro &amp; Ultra users</description>
+    </item>
+  </channel>
+</rss>`
+  const events = parseResetGeminiRss(sampleRss)
+  assert.equal(events.length, 2)
+  assert.equal(events[0].guid, 'resetgemini-2127648858826223888')
+  assert.equal(events[0].scope, 'all')
+  assert.equal(events[0].pubDate, '2026-12-01T06:19:52.000Z')
+  assert.equal(events[1].guid, 'resetgemini-2125851902009311306')
+  assert.equal(events[1].scope, 'paid')
+  assert.equal(latestResetEventFromRss(sampleRss).guid, 'resetgemini-2127648858826223888')
+})
+
+test('applyGlobalGeminiResetToCache clears only older Gemini windows and preserves Claude/GPT usage', async () => {
+  const { applyGlobalGeminiResetToCache } = await import('./global-reset.mjs')
+  const { sanitizeStoredCache } = await import('./index.mjs')
+  const cache = sanitizeStoredCache({
+    accounts: {
+      oldAcc: {
+        id: 'oldAcc',
+        label: 'old@example.com',
+        updatedAt: '2026-11-30T10:00:00.000Z',
+        windows: [
+          { id: 'gemini-5h', group: 'Gemini', groupShort: 'Gm', window: '5h', usedPct: 100, resetsAt: '2026-12-01T01:00:00.000Z' },
+          { id: 'gemini-weekly', group: 'Gemini', groupShort: 'Gm', window: 'weekly', usedPct: 95, resetsAt: '2026-12-05T00:00:00.000Z' },
+          { id: '3p-5h', group: 'Claude/GPT', groupShort: '3p', window: '5h', usedPct: 62, resetsAt: '2026-12-01T12:00:00.000Z' },
+          { id: '3p-weekly', group: 'Claude/GPT', groupShort: '3p', window: 'weekly', usedPct: 80, resetsAt: '2026-12-06T00:00:00.000Z' }
+        ]
+      },
+      freshAcc: {
+        id: 'freshAcc',
+        label: 'fresh@example.com',
+        updatedAt: '2026-12-01T09:00:00.000Z',
+        windows: [
+          { id: 'gemini-5h', group: 'Gemini', groupShort: 'Gm', window: '5h', usedPct: 45, resetsAt: '2026-12-01T14:00:00.000Z' }
+        ]
+      },
+      freeAcc: {
+        id: 'freeAcc',
+        label: 'free@example.com',
+        updatedAt: '2026-11-30T10:00:00.000Z',
+        windows: [
+          { id: 'gemini-weekly', group: 'Gemini', groupShort: 'Gm', window: 'weekly', usedPct: 90, resetsAt: '2026-12-05T00:00:00.000Z' }
+        ]
+      }
+    }
+  })
+  const resetEvent = {
+    guid: 'resetgemini-paid-1',
+    title: 'Gemini quota reset (paid plans) — 2026-12-01',
+    link: 'https://resetgemini.com/resets/2026-12-01/',
+    pubDate: '2026-12-01T06:19:52.000Z',
+    resetAtMs: Date.parse('2026-12-01T06:19:52.000Z'),
+    scope: 'paid'
+  }
+  const accounts = [
+    { id: 'oldAcc', plan: 'Ultra 20x' },
+    { id: 'freshAcc', plan: 'Pro' },
+    { id: 'freeAcc', plan: 'Free' }
+  ]
+  const first = applyGlobalGeminiResetToCache(cache, resetEvent, accounts, { nowMs: Date.parse('2026-12-01T10:00:00.000Z') })
+  assert.equal(first.applied, true)
+  assert.deepEqual(first.affectedAccountIds, ['oldAcc'])
+
+  // oldAcc: Gemini cleared to 0%, Claude/GPT untouched!
+  const oldWindows = cache.accounts.oldAcc.windows
+  assert.equal(oldWindows.find((w) => w.id === 'gemini-5h').usedPct, 0)
+  assert.equal(oldWindows.find((w) => w.id === 'gemini-5h').globalResetAt, '2026-12-01T06:19:52.000Z')
+  assert.equal(oldWindows.find((w) => w.id === 'gemini-weekly').usedPct, 0)
+  assert.equal(oldWindows.find((w) => w.id === '3p-5h').usedPct, 62)
+  assert.equal(oldWindows.find((w) => w.id === '3p-weekly').usedPct, 80)
+
+  // freshAcc refreshed AFTER reset: untouched!
+  assert.equal(cache.accounts.freshAcc.windows[0].usedPct, 45)
+  // freeAcc skipped because scope=paid!
+  assert.equal(cache.accounts.freeAcc.windows[0].usedPct, 90)
+
+  // Idempotent: same guid does not re-apply.
+  const second = applyGlobalGeminiResetToCache(cache, resetEvent, accounts)
+  assert.equal(second.applied, false)
+  assert.equal(second.alreadyApplied, true)
+})
+
+test('switch pool exclusion, one-click switchNext, and auto-switch respect excluded accounts and global reset', async () => {
+  const { createAgyQuotaController } = await import('./index.mjs')
+  const storage = new Map()
+  const notifications = []
+  const switched = []
+  let activeId = 'acc-main'
+  let nowMs = Date.parse('2026-12-01T08:00:00.000Z')
+
+  // Seed cache: backup-1 (family, 0% Gemini) and backup-2 (exhausted before global reset, 75% Claude/GPT)
+  storage.set('quotaCacheV1', {
+    version: 1,
+    accounts: {
+      'acc-family': {
+        id: 'acc-family',
+        label: 'family@example.com',
+        updatedAt: '2026-11-30T12:00:00.000Z',
+        windows: [
+          { id: 'gemini-5h', group: 'Gemini', groupShort: 'Gm', window: '5h', usedPct: 0, resetsAt: '2026-12-02T00:00:00.000Z' }
+        ]
+      },
+      'acc-backup': {
+        id: 'acc-backup',
+        label: 'backup@example.com',
+        updatedAt: '2026-11-30T12:00:00.000Z',
+        windows: [
+          { id: 'gemini-5h', group: 'Gemini', groupShort: 'Gm', window: '5h', usedPct: 100, resetsAt: '2026-12-02T00:00:00.000Z' },
+          { id: '3p-5h', group: 'Claude/GPT', groupShort: '3p', window: '5h', usedPct: 75, resetsAt: '2026-12-02T00:00:00.000Z' }
+        ]
+      }
+    },
+    extraAccounts: [],
+    credentialAccountIds: [],
+    accountMeta: {
+      'acc-family': { plan: 'Ultra 20x（家庭组）' },
+      'acc-backup': { plan: 'Ultra 20x' }
+    },
+    switchPoolDisabledIds: [],
+    autoSwitchOverride: null,
+    lastGlobalReset: null
+  })
+
+  const orca = {
+    log: () => {},
+    host: {
+      call: async (method, params) => {
+        if (method === 'settings.get') {
+          return { settings: { autoSwitchEnabled: false, autoSwitchThresholdPercent: 98, globalResetFeedEnabled: true } }
+        }
+        if (method === 'storage.get') return { value: storage.get(params.key) ?? null }
+        if (method === 'storage.set') {
+          storage.set(params.key, params.value)
+          return { ok: true }
+        }
+        if (method === 'notifications.show') {
+          notifications.push(params)
+          return { ok: true }
+        }
+        return { ok: true }
+      }
+    },
+    panels: { post: () => {} }
+  }
+
+  let rssXml = ''
+  const controller = createAgyQuotaController(orca, {
+    now: () => nowMs,
+    hasLocalAgy: async () => true,
+    listPairedServers: () => [],
+    fetchRoster: async () => ({
+      activeAccountId: activeId,
+      selectedAccountId: activeId,
+      accounts: [
+        { id: 'acc-main', label: 'main@example.com', email: 'main@example.com', active: activeId === 'acc-main', origin: 'orca' },
+        { id: 'acc-family', label: 'family@example.com', email: 'family@example.com', active: activeId === 'acc-family', origin: 'orca' },
+        { id: 'acc-backup', label: 'backup@example.com', email: 'backup@example.com', active: activeId === 'acc-backup', origin: 'orca' }
+      ]
+    }),
+    selectOrcaAccount: async (id) => {
+      switched.push(id)
+      activeId = id
+    },
+    fetchQuota: async () => ({
+      windows: [
+        {
+          id: 'gemini-5h',
+          group: 'Gemini',
+          groupShort: 'Gm',
+          window: '5h',
+          windowLabel: '5 小时',
+          summary: true,
+          label: 'Gemini 5 小时',
+          usedPct: activeId === 'acc-main' ? 100 : 0,
+          resetsAt: '2026-12-02T00:00:00.000Z'
+        },
+        {
+          id: '3p-5h',
+          group: 'Claude/GPT',
+          groupShort: '3p',
+          window: '5h',
+          windowLabel: '5 小时',
+          summary: true,
+          label: 'Claude/GPT 5 小时',
+          usedPct: activeId === 'acc-main' ? 10 : 75,
+          resetsAt: '2026-12-02T00:00:00.000Z'
+        }
+      ]
+    }),
+    fetchGlobalResetFeed: async () => rssXml,
+    loadSubscriptionLedger: () => new Map(),
+    setInterval: () => 1,
+    clearInterval: () => {}
+  })
+
+  await controller.hydrateFromCache()
+  // Exclude family-group account from switch pool
+  await controller.setAccountSwitchPool({ accountId: 'acc-family', enabled: false })
+  const afterExclude = controller.getPublicState()
+  assert.equal(afterExclude.accounts.find((a) => a.id === 'acc-family').inSwitchPool, false)
+  // acc-backup is 100% exhausted and acc-family is excluded -> no eligible switch candidate yet!
+  await assert.rejects(() => controller.switchToNextAccount({ allowUnread: false }), /暂无可用备用账号/)
+
+  // Now ResetGemini publishes a global Gemini reset!
+  rssXml = `<?xml version="1.0"?><rss version="2.0"><channel><item>
+    <title>Gemini quota reset (all plans) — 2026-12-01</title>
+    <guid>resetgemini-live-1</guid>
+    <pubDate>Tue, 01 Dec 2026 06:19:52 GMT</pubDate>
+    <category>reset</category>
+    <description>Resetting Gemini quota on AGY for all users</description>
+  </item></channel></rss>`
+
+  const afterReset = await controller.checkGlobalReset({ force: true })
+  const backupAfterReset = afterReset.accounts.find((a) => a.id === 'acc-backup')
+  // Gemini cleared to 0%, Claude/GPT stayed 75%, and backup is now recommended!
+  assert.equal(backupAfterReset.windows.find((w) => w.id === 'gemini-5h').usedPct, 0)
+  assert.equal(backupAfterReset.windows.find((w) => w.id === '3p-5h').usedPct, 75)
+  assert.equal(afterReset.recommendedSwitchAccountId, 'acc-backup')
+
+  // Enable auto-switch -> active acc-main is at 100% Gemini -> auto-switches straight to acc-backup (skipping excluded acc-family)!
+  await controller.refresh({ reason: 'poll' })
+  const afterAuto = await controller.setAutoSwitchEnabled({ enabled: true })
+  assert.deepEqual(switched, ['acc-backup'])
+  assert.equal(afterAuto.accounts.find((a) => a.id === 'acc-backup').active, true)
+  assert.equal(afterAuto.lastAutoSwitch.toId, 'acc-backup')
+  assert.ok(notifications.some((n) => n.title.includes('自动切号')))
+  assert.ok(notifications.some((n) => n.title.includes('全局额度已重置')))
+
+  controller.dispose()
 })

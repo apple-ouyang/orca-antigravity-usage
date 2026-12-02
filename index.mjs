@@ -13,6 +13,19 @@ import {
 } from './credentials.mjs'
 import { isAmbiguousUltraPlan, loadSubscriptionLedger, sanitizeAccountMeta } from './subscriptions.mjs'
 import { invokeRemoteAntigravityAction, listPairedOrcaServers, resolveTargetServer } from './remote-bridge.mjs'
+import {
+  DEFAULT_AUTO_SWITCH_COOLDOWN_MS,
+  DEFAULT_AUTO_SWITCH_THRESHOLD_PERCENT,
+  DEFAULT_GLOBAL_RESET_FEED_URL,
+  DEFAULT_RESET_FEED_POLL_MS,
+  applyGlobalGeminiResetToCache,
+  clearGeminiWindowsForGlobalReset,
+  computeGeminiUsageSummary,
+  fetchResetFeedText,
+  isSafeResetFeedUrl,
+  latestResetEventFromRss,
+  selectBestSwitchCandidate
+} from './global-reset.mjs'
 
 export const STATUS_BAR_ITEM_ID = 'agy-quota'
 export const DEFAULT_POLL_INTERVAL_MINUTES = 15
@@ -326,12 +339,45 @@ function sanitizeWindow(raw) {
     summary: raw.summary === true || window === '5h',
     label: typeof raw.label === 'string' && raw.label.trim() ? raw.label.trim() : `${group} ${windowLabel}`,
     usedPct,
-    resetsAt: isoOrNull(raw.resetsAt)
+    resetsAt: isoOrNull(raw.resetsAt),
+    globalResetAt: isoOrNull(raw.globalResetAt)
+  }
+}
+
+function sanitizeLastGlobalReset(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return null
+  }
+  const guid = typeof raw.guid === 'string' && raw.guid.trim() ? raw.guid.trim().slice(0, 160) : null
+  const pubDate = isoOrNull(raw.pubDate)
+  if (!guid || !pubDate) {
+    return null
+  }
+  return {
+    guid,
+    pubDate,
+    title: typeof raw.title === 'string' && raw.title.trim() ? raw.title.trim().slice(0, 160) : 'Gemini quota reset',
+    link: typeof raw.link === 'string' && isSafeResetFeedUrl(raw.link) ? raw.link.trim() : null,
+    scope: raw.scope === 'paid' ? 'paid' : 'all',
+    appliedAt: isoOrNull(raw.appliedAt),
+    affectedCount:
+      typeof raw.affectedCount === 'number' && Number.isFinite(raw.affectedCount) && raw.affectedCount >= 0
+        ? Math.round(raw.affectedCount)
+        : 0
   }
 }
 
 export function sanitizeStoredCache(raw) {
-  const empty = { version: 1, accounts: {}, extraAccounts: [], credentialAccountIds: [], accountMeta: {} }
+  const empty = {
+    version: 1,
+    accounts: {},
+    extraAccounts: [],
+    credentialAccountIds: [],
+    accountMeta: {},
+    switchPoolDisabledIds: [],
+    autoSwitchOverride: null,
+    lastGlobalReset: null
+  }
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return empty
   }
@@ -389,7 +435,21 @@ export function sanitizeStoredCache(raw) {
       }
     }
   }
-  return { version: 1, accounts, extraAccounts, credentialAccountIds, accountMeta }
+  const switchPoolDisabledIds = Array.isArray(raw.switchPoolDisabledIds)
+    ? [...new Set(raw.switchPoolDisabledIds.filter((id) => typeof id === 'string' && id.trim().length > 0))]
+    : []
+  const autoSwitchOverride = typeof raw.autoSwitchOverride === 'boolean' ? raw.autoSwitchOverride : null
+  const lastGlobalReset = sanitizeLastGlobalReset(raw.lastGlobalReset)
+  return {
+    version: 1,
+    accounts,
+    extraAccounts,
+    credentialAccountIds,
+    accountMeta,
+    switchPoolDisabledIds,
+    autoSwitchOverride,
+    lastGlobalReset
+  }
 }
 
 function resolveAccountMetaFields(account, cache, ledger) {
@@ -408,13 +468,15 @@ function resolveAccountMetaFields(account, cache, ledger) {
 export function mergeAccountsWithCache(roster, activeWindows, options = {}) {
   const saved = Array.isArray(roster?.accounts) ? roster.accounts : []
   const reading = Array.isArray(activeWindows) ? activeWindows : []
-  const cache = options.cache ?? { accounts: {}, extraAccounts: [], credentialAccountIds: [], accountMeta: {} }
+  const cache = options.cache ?? { accounts: {}, extraAccounts: [], credentialAccountIds: [], accountMeta: {}, switchPoolDisabledIds: [] }
   const ledger = options.ledger ?? null
   const credentialIds = new Set(options.credentialIds ?? cache.credentialAccountIds ?? [])
+  const switchPoolDisabledIds = new Set(options.switchPoolDisabledIds ?? cache.switchPoolDisabledIds ?? [])
   const refreshingIds = new Set(options.refreshingIds ?? [])
   const activeUpdatedAt = options.activeUpdatedAt ?? null
   const activeStatus = options.activeStatus ?? 'ok'
   const activeError = options.activeError ?? null
+  const nowMs = typeof options.nowMs === 'number' && Number.isFinite(options.nowMs) ? options.nowMs : Date.now()
 
   const combined = []
   const usedIds = new Set()
@@ -459,6 +521,8 @@ export function mergeAccountsWithCache(roster, activeWindows, options = {}) {
         updatedAt: activeUpdatedAt ?? fallbackCached?.updatedAt ?? null,
         lastError: activeStatus === 'ok' ? null : activeError ?? fallbackCached?.lastError ?? null,
         hasCredential: credentialIds.has('current'),
+        inSwitchPool: !switchPoolDisabledIds.has('current'),
+        recommendedSwitch: false,
         refreshing: refreshingIds.has('current'),
         ...meta
       }
@@ -471,6 +535,8 @@ export function mergeAccountsWithCache(roster, activeWindows, options = {}) {
     const cached = cache.accounts?.[account.id] ?? null
     const isRefreshing = refreshingIds.has(account.id)
     const hasCredential = credentialIds.has(account.id)
+    const origin = account.origin ?? 'orca'
+    const inSwitchPool = origin !== 'local' && !switchPoolDisabledIds.has(account.id)
     const meta = resolveAccountMetaFields(
       { ...account, email: account.email ?? cached?.email ?? null },
       cache,
@@ -493,13 +559,15 @@ export function mergeAccountsWithCache(roster, activeWindows, options = {}) {
         label: account.label,
         email: account.email ?? cached?.email ?? null,
         subject: account.subject ?? cached?.subject ?? null,
-        origin: account.origin ?? 'orca',
+        origin,
         active: true,
         status,
         windows,
         updatedAt,
         lastError: activeStatus === 'ok' ? null : activeError ?? cached?.lastError ?? null,
         hasCredential,
+        inSwitchPool,
+        recommendedSwitch: false,
         refreshing: isRefreshing,
         ...meta
       }
@@ -519,17 +587,26 @@ export function mergeAccountsWithCache(roster, activeWindows, options = {}) {
       label: account.label,
       email: account.email ?? cached?.email ?? null,
       subject: account.subject ?? cached?.subject ?? null,
-      origin: account.origin ?? 'orca',
+      origin,
       active: false,
       status,
       windows,
       updatedAt: cached?.updatedAt ?? null,
       lastError: cached?.lastError ?? null,
       hasCredential,
+      inSwitchPool,
+      recommendedSwitch: false,
       refreshing: isRefreshing,
       ...meta
     }
   })
+
+  const best = selectBestSwitchCandidate(rows, { nowMs, maxUsedPct: 100, allowUnread: false })
+  if (best.candidate) {
+    for (const row of rows) {
+      row.recommendedSwitch = row.id === best.candidate.id
+    }
+  }
 
   rows.sort((left, right) => {
     if (left.active !== right.active) return Number(right.active) - Number(left.active)
@@ -1063,6 +1140,13 @@ export function createAgyQuotaController(orca, options = {}) {
   const checkLocalAgy =
     options.hasLocalAgy ??
     (options.fetchQuota ? async () => true : async () => Boolean(options.bin ?? (await findAgyBinary(options))))
+  const fetchGlobalResetFeed =
+    options.fetchGlobalResetFeed ??
+    (options.fetchQuota
+      ? async () => ''
+      : (url) => fetchResetFeedText(url, { env: envForAgy(options.env ?? process.env, options).env }))
+  const autoSwitchCooldownMs = options.autoSwitchCooldownMs ?? DEFAULT_AUTO_SWITCH_COOLDOWN_MS
+  const resetFeedPollMs = options.resetFeedPollMs ?? DEFAULT_RESET_FEED_POLL_MS
   const remoteSyncPollMs = options.remoteSyncPollMs ?? REMOTE_SYNC_POLL_MS
   const remoteBusyPollMs = options.remoteBusyPollMs ?? REMOTE_BUSY_POLL_MS
 
@@ -1071,7 +1155,11 @@ export function createAgyQuotaController(orca, options = {}) {
     pollIntervalMinutes: DEFAULT_POLL_INTERVAL_MINUTES,
     warnThresholdPercent: DEFAULT_WARN_THRESHOLD_PERCENT,
     subscriptionCsvPath: '',
-    remoteServer: ''
+    remoteServer: '',
+    autoSwitchEnabled: false,
+    autoSwitchThresholdPercent: DEFAULT_AUTO_SWITCH_THRESHOLD_PERCENT,
+    globalResetFeedEnabled: true,
+    globalResetFeedUrl: DEFAULT_GLOBAL_RESET_FEED_URL
   }
   let cache = sanitizeStoredCache(null)
   let cacheLoaded = false
@@ -1084,12 +1172,25 @@ export function createAgyQuotaController(orca, options = {}) {
     preference: 'auto'
   }
   let remoteAuthorizedCount = 0
+  let remoteAutoSwitchEnabled = false
+  let remoteAutoSwitchThresholdPercent = DEFAULT_AUTO_SWITCH_THRESHOLD_PERCENT
+  let remoteLastAutoSwitch = null
+  let remoteLastGlobalReset = null
+  let remoteResetChecking = false
+  let remoteRecommendedSwitchAccountId = null
+  let remoteRecommendedSwitchLabel = null
+  let remoteRecommendedSwitchGeminiUsedPct = null
   let remoteSyncTimer = null
   let remoteBusyTimer = null
   let lastRoster = { accounts: [], activeAccountId: null, selectedAccountId: null, currentAccount: null }
   let state = { status: 'idle', windows: null, accounts: null, accountCount: 0, cachedCount: 0, updatedAt: null, lastError: null }
   let syncing = { running: false, kind: null, done: 0, total: 0, message: null, error: null }
   let switchingAccountId = null
+  let resetChecking = false
+  let lastResetFeedCheckAtMs = 0
+  let lastAutoSwitchAtMs = 0
+  let lastAutoSwitch = null
+  const recentAutoSwitchFromIds = new Set()
   const refreshingIds = new Set()
   let pollTimer = null
   let clockTimer = null
@@ -1258,6 +1359,25 @@ export function createAgyQuotaController(orca, options = {}) {
     nextRefreshAt = typeof remotePayload.nextRefreshAt === 'string' ? remotePayload.nextRefreshAt : null
     promptLatched = remotePayload.promptLatched === true
     switchingAccountId = typeof remotePayload.switchingAccountId === 'string' ? remotePayload.switchingAccountId : null
+    remoteAutoSwitchEnabled = remotePayload.autoSwitchEnabled === true
+    remoteAutoSwitchThresholdPercent =
+      typeof remotePayload.autoSwitchThresholdPercent === 'number'
+        ? remotePayload.autoSwitchThresholdPercent
+        : DEFAULT_AUTO_SWITCH_THRESHOLD_PERCENT
+    remoteLastAutoSwitch =
+      remotePayload.lastAutoSwitch && typeof remotePayload.lastAutoSwitch === 'object'
+        ? { ...remotePayload.lastAutoSwitch }
+        : null
+    remoteLastGlobalReset = sanitizeLastGlobalReset(remotePayload.lastGlobalReset)
+    remoteResetChecking = remotePayload.resetChecking === true
+    remoteRecommendedSwitchAccountId =
+      typeof remotePayload.recommendedSwitchAccountId === 'string' ? remotePayload.recommendedSwitchAccountId : null
+    remoteRecommendedSwitchLabel =
+      typeof remotePayload.recommendedSwitchLabel === 'string' ? remotePayload.recommendedSwitchLabel : null
+    remoteRecommendedSwitchGeminiUsedPct =
+      typeof remotePayload.recommendedSwitchGeminiUsedPct === 'number'
+        ? remotePayload.recommendedSwitchGeminiUsedPct
+        : null
     syncing =
       remotePayload.syncing && typeof remotePayload.syncing === 'object'
         ? {
@@ -1328,10 +1448,12 @@ export function createAgyQuotaController(orca, options = {}) {
       cache,
       ledger,
       credentialIds: cache.credentialAccountIds,
+      switchPoolDisabledIds: cache.switchPoolDisabledIds,
       refreshingIds,
       activeUpdatedAt: state.updatedAt,
       activeStatus: state.status,
-      activeError: state.lastError
+      activeError: state.lastError,
+      nowMs: now()
     })
     state.accounts = accounts
     state.accountCount = accounts.length
@@ -1352,6 +1474,8 @@ export function createAgyQuotaController(orca, options = {}) {
       updatedAt: account.updatedAt ?? null,
       lastError: account.lastError ? { ...account.lastError } : null,
       hasCredential: account.hasCredential === true,
+      inSwitchPool: account.inSwitchPool !== false && (account.origin ?? 'orca') !== 'local',
+      recommendedSwitch: account.recommendedSwitch === true,
       refreshing: account.refreshing === true,
       plan: account.plan ?? null,
       expiresAt: account.expiresAt ?? null,
@@ -1360,6 +1484,13 @@ export function createAgyQuotaController(orca, options = {}) {
       metaSource: account.metaSource ?? null,
       windows: Array.isArray(account.windows) ? account.windows.map((window) => ({ ...window })) : null
     }))
+  }
+
+  function effectiveAutoSwitchEnabled() {
+    if (remoteModeState.mode === 'remote') {
+      return remoteAutoSwitchEnabled
+    }
+    return cache.autoSwitchOverride !== null ? cache.autoSwitchOverride : config.autoSwitchEnabled === true
   }
 
   function getPublicState() {
@@ -1373,6 +1504,21 @@ export function createAgyQuotaController(orca, options = {}) {
     const cachedCount = accounts
       ? accounts.filter((account) => Array.isArray(account.windows) && account.windows.length > 0).length
       : state.cachedCount ?? 0
+    let recommendedSwitchAccountId = null
+    let recommendedSwitchLabel = null
+    let recommendedSwitchGeminiUsedPct = null
+    if (remoteModeState.mode === 'remote') {
+      recommendedSwitchAccountId = remoteRecommendedSwitchAccountId
+      recommendedSwitchLabel = remoteRecommendedSwitchLabel
+      recommendedSwitchGeminiUsedPct = remoteRecommendedSwitchGeminiUsedPct
+    } else if (accounts && accounts.length > 0) {
+      const best = selectBestSwitchCandidate(accounts, { nowMs: now(), maxUsedPct: 100, allowUnread: true })
+      if (best.candidate) {
+        recommendedSwitchAccountId = best.candidate.id
+        recommendedSwitchLabel = best.candidate.label
+        recommendedSwitchGeminiUsedPct = best.geminiUsedPct
+      }
+    }
     return {
       status: state.status,
       windows: state.windows ? state.windows.map((window) => ({ ...window })) : null,
@@ -1387,6 +1533,21 @@ export function createAgyQuotaController(orca, options = {}) {
       uiLanguage: config.uiLanguage,
       warnThresholdPercent: config.warnThresholdPercent,
       pollIntervalMinutes: config.pollIntervalMinutes,
+      autoSwitchEnabled: effectiveAutoSwitchEnabled(),
+      autoSwitchThresholdPercent:
+        remoteModeState.mode === 'remote' ? remoteAutoSwitchThresholdPercent : config.autoSwitchThresholdPercent,
+      lastAutoSwitch: remoteModeState.mode === 'remote' ? remoteLastAutoSwitch : lastAutoSwitch ? { ...lastAutoSwitch } : null,
+      globalResetFeedEnabled: config.globalResetFeedEnabled === true,
+      lastGlobalReset:
+        remoteModeState.mode === 'remote'
+          ? remoteLastGlobalReset
+          : cache.lastGlobalReset
+            ? { ...cache.lastGlobalReset }
+            : null,
+      resetChecking: remoteModeState.mode === 'remote' ? remoteResetChecking : resetChecking,
+      recommendedSwitchAccountId,
+      recommendedSwitchLabel,
+      recommendedSwitchGeminiUsedPct,
       promptLatched,
       switchingAccountId,
       syncing: { ...syncing },
@@ -1452,12 +1613,23 @@ export function createAgyQuotaController(orca, options = {}) {
     const uiLanguage = ['auto', 'en', 'zh-CN'].includes(settings.uiLanguage) ? settings.uiLanguage : 'auto'
     const subscriptionCsvPath = typeof settings.subscriptionCsvPath === 'string' ? settings.subscriptionCsvPath.trim() : ''
     const remoteServer = typeof settings.remoteServer === 'string' ? settings.remoteServer.trim() : ''
+    const rawResetUrl = typeof settings.globalResetFeedUrl === 'string' ? settings.globalResetFeedUrl.trim() : ''
+    const globalResetFeedUrl = rawResetUrl && isSafeResetFeedUrl(rawResetUrl) ? rawResetUrl : DEFAULT_GLOBAL_RESET_FEED_URL
     config = {
       uiLanguage,
       pollIntervalMinutes: clampInt(settings.pollIntervalMinutes, DEFAULT_POLL_INTERVAL_MINUTES, 5, 120),
       warnThresholdPercent: clampInt(settings.warnThresholdPercent, DEFAULT_WARN_THRESHOLD_PERCENT, 50, 99),
       subscriptionCsvPath,
-      remoteServer
+      remoteServer,
+      autoSwitchEnabled: settings.autoSwitchEnabled === true,
+      autoSwitchThresholdPercent: clampInt(
+        settings.autoSwitchThresholdPercent,
+        DEFAULT_AUTO_SWITCH_THRESHOLD_PERCENT,
+        80,
+        100
+      ),
+      globalResetFeedEnabled: settings.globalResetFeedEnabled !== false,
+      globalResetFeedUrl
     }
     return { ...config }
   }
@@ -1718,6 +1890,12 @@ export function createAgyQuotaController(orca, options = {}) {
       orca.log(
         `[agy-usage-status] refreshed (${reason}): ${headlineWindows(windows).map((window) => `${window.groupShort} ${window.usedPct}%`).join(' ')} accounts=${accounts.length} unread=${unread}`
       )
+      if (config.globalResetFeedEnabled && !disposed) {
+        await checkGlobalReset({ force: false, silent: true }).catch(() => {})
+      }
+      if (reason !== 'account-switch' && reason !== 'auto-switch' && !disposed) {
+        await maybeAutoSwitch(reason).catch(() => {})
+      }
     } catch (error) {
       if (disposed) {
         return getPublicState()
@@ -2152,7 +2330,7 @@ export function createAgyQuotaController(orca, options = {}) {
     return getPublicState()
   }
 
-  async function selectAccount(accountId) {
+  async function selectAccount(accountId, opts = {}) {
     await loadCache()
     const source = await resolveDataSource()
     if (source.mode === 'remote') {
@@ -2206,7 +2384,219 @@ export function createAgyQuotaController(orca, options = {}) {
       switchingAccountId = null
       postStateToPanels()
     }
+    if (opts.skipRefresh === true) {
+      return getPublicState()
+    }
     return refresh({ reason: 'account-switch' })
+  }
+
+  async function setAccountSwitchPool({ accountId, enabled } = {}) {
+    await loadCache()
+    const source = await resolveDataSource()
+    if (source.mode === 'remote') {
+      return proxyRemoteAction('account.setSwitchPool', { accountId, enabled: Boolean(enabled) })
+    }
+    if (!accountId || typeof accountId !== 'string') {
+      throw makeSafeError('invalid_account', '缺少账号 ID')
+    }
+    const accounts = rebuildAccounts()
+    const target = accounts.find((account) => account.id === accountId)
+    if (!target) {
+      throw makeSafeError('not_found', '找不到该账号')
+    }
+    if (target.origin === 'local') {
+      throw makeSafeError('not_orca_account', '独立授权的本地账号无法加入一键切号池')
+    }
+    const disabled = new Set(cache.switchPoolDisabledIds ?? [])
+    if (enabled === false) {
+      disabled.add(accountId)
+    } else {
+      disabled.delete(accountId)
+    }
+    cache.switchPoolDisabledIds = [...disabled]
+    await persistCache()
+    rebuildAccounts()
+    postStateToPanels()
+    orca.log(`[agy-usage-status] updated switch pool (${accountId.slice(0, 8)}, enabled=${enabled !== false})`)
+    return getPublicState()
+  }
+
+  async function setAutoSwitchEnabled({ enabled } = {}) {
+    await loadConfig()
+    await loadCache()
+    const source = await resolveDataSource()
+    if (source.mode === 'remote') {
+      return proxyRemoteAction('autoSwitch.setEnabled', { enabled: Boolean(enabled) })
+    }
+    cache.autoSwitchOverride = Boolean(enabled)
+    await persistCache()
+    rebuildAccounts()
+    postStateToPanels()
+    orca.log(`[agy-usage-status] auto-switch set to ${cache.autoSwitchOverride}`)
+    if (cache.autoSwitchOverride && state.status === 'ok') {
+      await maybeAutoSwitch('toggle').catch(() => {})
+    }
+    return getPublicState()
+  }
+
+  async function switchToNextAccount(opts = {}) {
+    await loadConfig()
+    await loadCache()
+    const source = await resolveDataSource()
+    if (source.mode === 'remote') {
+      return proxyRemoteAction('account.switchNext', { allowUnread: opts.allowUnread !== false })
+    }
+    if (inFlightBatch) {
+      throw makeSafeError('busy', '批量同步或刷新进行中，请稍后再切号')
+    }
+    if (switchingAccountId) {
+      throw makeSafeError('busy', '正在切换账号，请稍候')
+    }
+    const accounts = rebuildAccounts()
+    const active = accounts.find((account) => account.active) ?? null
+    const best = selectBestSwitchCandidate(accounts, {
+      nowMs: now(),
+      maxUsedPct: 100,
+      allowUnread: opts.allowUnread !== false,
+      currentAccountId: active?.id ?? null
+    })
+    if (!best.candidate) {
+      throw makeSafeError('no_switch_candidate', '切号池中暂无可用备用账号（请检查账号是否已加入切号池或刷新额度）')
+    }
+    return selectAccount(best.candidate.id)
+  }
+
+  async function checkGlobalReset(opts = {}) {
+    await loadConfig()
+    await loadCache()
+    const force = opts.force === true
+    const silent = opts.silent === true
+    const source = await resolveDataSource()
+    if (source.mode === 'remote') {
+      return proxyRemoteAction('reset.check', { force })
+    }
+    if (!force && !config.globalResetFeedEnabled) {
+      return getPublicState()
+    }
+    const nowMs = now()
+    if (!force && lastResetFeedCheckAtMs > 0 && nowMs - lastResetFeedCheckAtMs < resetFeedPollMs) {
+      return getPublicState()
+    }
+    if (resetChecking) {
+      return getPublicState()
+    }
+    const feedUrl = config.globalResetFeedUrl || DEFAULT_GLOBAL_RESET_FEED_URL
+    resetChecking = true
+    lastResetFeedCheckAtMs = nowMs
+    if (!silent) {
+      postStateToPanels()
+    }
+    try {
+      const xmlText = await fetchGlobalResetFeed(feedUrl)
+      if (disposed) {
+        return getPublicState()
+      }
+      const latest = latestResetEventFromRss(xmlText)
+      if (!latest) {
+        return getPublicState()
+      }
+      const currentAccounts = rebuildAccounts()
+      const applied = applyGlobalGeminiResetToCache(cache, latest, currentAccounts, { nowMs: now() })
+      if (applied.applied) {
+        // Also clear active in-memory Gemini windows if their reading predates this global reset.
+        const activeAccount = currentAccounts.find((account) => account.active) ?? null
+        const activeUpdatedTs = state.updatedAt ? Date.parse(state.updatedAt) : Number.NaN
+        const activeIsFree = typeof activeAccount?.plan === 'string' && /^\s*free\b/i.test(activeAccount.plan)
+        if (
+          state.windows &&
+          (!Number.isFinite(activeUpdatedTs) || activeUpdatedTs < latest.resetAtMs) &&
+          !(latest.scope === 'paid' && activeIsFree)
+        ) {
+          state.windows = clearGeminiWindowsForGlobalReset(state.windows, latest.pubDate)
+        }
+        recentAutoSwitchFromIds.clear()
+        await persistCache()
+        rebuildAccounts()
+        await syncStatusBar()
+        postStateToPanels()
+        orca.log(
+          `[agy-usage-status] global Gemini reset applied (${latest.guid}, affected=${applied.affectedAccountIds.length})`
+        )
+        if (applied.affectedAccountIds.length > 0) {
+          await orca.host
+            .call('notifications.show', {
+              title: 'Gemini 全局额度已重置',
+              body: `已清空本地 ${applied.affectedAccountIds.length} 个账号的 Gemini 额度（Claude/GPT 保持不变），可直接一键切号`
+            })
+            .catch(() => {})
+        }
+      }
+    } catch (error) {
+      if (!silent) {
+        throw error
+      }
+      orca.log(`[agy-usage-status] global reset check skipped: ${error instanceof Error ? error.message.slice(0, 120) : 'error'}`)
+    } finally {
+      resetChecking = false
+      postStateToPanels()
+    }
+    return getPublicState()
+  }
+
+  async function maybeAutoSwitch(reason) {
+    if (disposed || inFlightBatch || switchingAccountId) {
+      return null
+    }
+    if (!effectiveAutoSwitchEnabled()) {
+      return null
+    }
+    if (state.status !== 'ok' || !Array.isArray(state.windows) || state.windows.length === 0) {
+      return null
+    }
+    const nowMs = now()
+    if (lastAutoSwitchAtMs > 0 && nowMs - lastAutoSwitchAtMs < autoSwitchCooldownMs) {
+      return null
+    }
+    const geminiSummary = computeGeminiUsageSummary(state.windows, nowMs, false)
+    if (!geminiSummary.hasGemini || geminiSummary.maxUsedPct < config.autoSwitchThresholdPercent) {
+      return null
+    }
+    const accounts = rebuildAccounts()
+    const active = accounts.find((account) => account.active) ?? null
+    const best = selectBestSwitchCandidate(accounts, {
+      nowMs,
+      maxUsedPct: config.autoSwitchThresholdPercent,
+      excludeAccountIds: [...recentAutoSwitchFromIds],
+      allowUnread: false,
+      currentAccountId: active?.id ?? null
+    })
+    if (!best.candidate) {
+      return null
+    }
+    lastAutoSwitchAtMs = nowMs
+    if (active?.id) {
+      recentAutoSwitchFromIds.add(active.id)
+    }
+    lastAutoSwitch = {
+      at: new Date(nowMs).toISOString(),
+      fromId: active?.id ?? null,
+      toId: best.candidate.id,
+      toLabel: best.candidate.label,
+      triggerUsedPct: geminiSummary.maxUsedPct,
+      reason: String(reason ?? 'poll')
+    }
+    orca.log(
+      `[agy-usage-status] auto-switching account (${best.candidate.id.slice(0, 8)}, trigger=${geminiSummary.maxUsedPct}%)`
+    )
+    await selectAccount(best.candidate.id, { skipRefresh: true })
+    await orca.host
+      .call('notifications.show', {
+        title: 'Antigravity 已自动切号',
+        body: `当前账号 Gemini 已用 ${geminiSummary.maxUsedPct}%，已切换至 ${best.candidate.label}（对新开 agy 会话生效）`
+      })
+      .catch(() => {})
+    await runRefresh('auto-switch')
+    return lastAutoSwitch
   }
 
   async function setAccountMeta({ accountId, plan, expiresAt, expiryNote, autoRenew, clear = false } = {}) {
@@ -2308,6 +2698,18 @@ export function createAgyQuotaController(orca, options = {}) {
     if (op === 'account.select') {
       return selectAccount(args.accountId)
     }
+    if (op === 'account.switchNext') {
+      return switchToNextAccount({ allowUnread: args.allowUnread !== false })
+    }
+    if (op === 'account.setSwitchPool') {
+      return setAccountSwitchPool({ accountId: args.accountId, enabled: args.enabled !== false })
+    }
+    if (op === 'autoSwitch.setEnabled') {
+      return setAutoSwitchEnabled({ enabled: args.enabled === true })
+    }
+    if (op === 'reset.check') {
+      return checkGlobalReset({ force: args.force === true })
+    }
     if (op === 'account.setMeta') {
       return setAccountMeta(args.meta ?? {})
     }
@@ -2359,6 +2761,10 @@ export function createAgyQuotaController(orca, options = {}) {
     refreshAllAuthorized,
     captureCurrentAccount,
     selectAccount,
+    switchToNextAccount,
+    setAccountSwitchPool,
+    setAutoSwitchEnabled,
+    checkGlobalReset,
     syncAllFromOrca,
     startAuth,
     openAuthUrl,
@@ -2389,6 +2795,7 @@ export default async function activate(orca, options = {}) {
       }
       return activeController.refresh({ reason: 'command' })
     }),
+    orca.commands.register('switchNext', () => activeController.switchToNextAccount({ allowUnread: true })),
     orca.panels.handle('quota.get', async () => {
       const current = activeController.getPublicState()
       if (current.status === 'idle') {
@@ -2402,6 +2809,10 @@ export default async function activate(orca, options = {}) {
     orca.panels.handle('quota.refreshAll', () => activeController.refreshAllAuthorized()),
     orca.panels.handle('account.captureCurrent', () => activeController.captureCurrentAccount()),
     orca.panels.handle('account.select', (input) => activeController.selectAccount(input?.accountId)),
+    orca.panels.handle('account.switchNext', (input) => activeController.switchToNextAccount(input ?? {})),
+    orca.panels.handle('account.setSwitchPool', (input) => activeController.setAccountSwitchPool(input ?? {})),
+    orca.panels.handle('autoSwitch.setEnabled', (input) => activeController.setAutoSwitchEnabled(input ?? {})),
+    orca.panels.handle('reset.check', (input) => activeController.checkGlobalReset({ force: input?.force !== false })),
     orca.panels.handle('account.setMeta', (input) => activeController.setAccountMeta(input ?? {})),
     orca.panels.handle('accounts.syncAllFromOrca', (input) =>
       activeController.syncAllFromOrca({ forceRecapture: input?.forceRecapture === true })
