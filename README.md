@@ -72,6 +72,20 @@ node --test index.test.mjs
 orca plugin validate .
 ```
 
+## CLI (`cli.mjs` / `agy-quota`)
+
+Expose quota inspection, ResetGemini RSS checks, and switch-pool rotation for automations or agents:
+
+```bash
+node cli.mjs status [--live] [--json]
+node cli.mjs reset-check [--dry-run] [--json]
+node cli.mjs switch-next [--max-used 98] [--allow-unread] [--refresh] [--dry-run] [--json]
+node cli.mjs switch <account-id|email|label> [--refresh] [--dry-run] [--json]
+node cli.mjs refresh [--json]
+```
+
+Symlinking or wrapping `cli.mjs` (for example at `~/.local/bin/agy-quota`) lets Orca bots or shell automations inspect active quota headroom, apply `ResetGemini` cache clears, and rotate to the next pooled Orca Antigravity account before relaunching exhausted sessions via `orca agent launch`.
+
 ## License
 
 [MIT](LICENSE)
