@@ -21,6 +21,7 @@ import activate, {
   formatStatusBarState,
   formatTimeAgo,
   formatUpdatedSummary,
+  inspectRosterDrift,
   parseAgyUsageOutput,
   parseAntigravityAccountList,
   readAgyQuota,
@@ -957,7 +958,7 @@ test('public release manifest and subscription defaults contain no private paths
   const manifest = JSON.parse(readFileSync(join(PLUGIN_DIR, 'orca-plugin.json'), 'utf8'))
   assert.equal(manifest.manifestVersion, 2)
   assert.equal(manifest.id, 'antigravity-usage')
-  assert.equal(manifest.version, '1.2.1')
+  assert.equal(manifest.version, '1.2.2')
   assert.equal(manifest.publisher, undefined)
   assert.equal(manifest.license, 'MIT')
   assert.equal(manifest.icon, 'assets/icon.png')
@@ -1576,7 +1577,388 @@ test('cli.mjs status, reset-check, switch-next, and switch respect switch pool a
     assert.equal(s3.exitCode, 0)
     assert.equal(s3.payload.switched, true)
     assert.deepEqual(selectedIds, ['acc-backup', 'acc-main'])
+
+    // Regression: CLI refuses live refresh when native Keychain drifted from Orca selection
+    let liveFetchCalled = false
+    await assert.rejects(
+      () =>
+        runAgyQuotaCli(['refresh', '--json'], {
+          ...baseDeps,
+          listRoster: async () =>
+            parseAntigravityAccountList({
+              result: {
+                activeAccountId: null,
+                selectedAccountId: 'acc-main',
+                restoresSelectionAtLaunch: true,
+                currentAccount: { email: null, subject: null, identityKnown: false, unread: true },
+                accounts: [
+                  { id: 'acc-main', email: 'main@example.com' },
+                  { id: 'acc-backup', email: 'backup@example.com' }
+                ]
+              }
+            }),
+          readQuota: async () => {
+            liveFetchCalled = true
+            return { windows: parseAgyUsageOutput(JSON_FIXTURE).windows }
+          }
+        }),
+      (error) => error.code === 'account_drift'
+    )
+    assert.equal(liveFetchCalled, false)
   } finally {
     rmSync(dataDir, { recursive: true, force: true })
   }
+})
+
+test('parseAntigravityAccountList detects macOS Keychain drift without conflating activeAccountId and selectedAccountId', () => {
+  const unreadDrift = parseAntigravityAccountList({
+    result: {
+      activeAccountId: null,
+      selectedAccountId: 'acc-galaxy',
+      restoresSelectionAtLaunch: true,
+      currentAccount: { email: null, subject: null, authMethod: '', identityKnown: false, unread: true },
+      accounts: [
+        { id: 'acc-old', email: 'old@example.com', subject: 'sub-old' },
+        { id: 'acc-galaxy', email: 'galaxy@example.com', subject: 'sub-galaxy' }
+      ]
+    }
+  })
+  assert.equal(unreadDrift.activeAccountId, 'acc-galaxy')
+  assert.equal(unreadDrift.selectedAccountId, 'acc-galaxy')
+  assert.equal(unreadDrift.nativeActiveAccountId, null)
+  assert.equal(unreadDrift.nativeDrifted, true)
+  assert.equal(unreadDrift.currentAccount.unread, true)
+  assert.equal(inspectRosterDrift(unreadDrift).drifted, true)
+
+  const mismatchedDrift = parseAntigravityAccountList({
+    result: {
+      activeAccountId: 'acc-old',
+      selectedAccountId: 'acc-galaxy',
+      restoresSelectionAtLaunch: true,
+      currentAccount: { email: 'old@example.com', subject: 'sub-old', identityKnown: true },
+      accounts: [
+        { id: 'acc-old', email: 'old@example.com', subject: 'sub-old' },
+        { id: 'acc-galaxy', email: 'galaxy@example.com', subject: 'sub-galaxy' }
+      ]
+    }
+  })
+  assert.equal(mismatchedDrift.activeAccountId, 'acc-galaxy')
+  assert.equal(mismatchedDrift.nativeActiveAccountId, 'acc-old')
+  assert.equal(mismatchedDrift.nativeDrifted, true)
+  assert.equal(inspectRosterDrift(mismatchedDrift).drifted, true)
+
+  const aligned = parseAntigravityAccountList({
+    result: {
+      activeAccountId: 'acc-galaxy',
+      selectedAccountId: 'acc-galaxy',
+      restoresSelectionAtLaunch: true,
+      currentAccount: { email: 'galaxy@example.com', subject: 'sub-galaxy', identityKnown: true },
+      accounts: [
+        { id: 'acc-old', email: 'old@example.com', subject: 'sub-old' },
+        { id: 'acc-galaxy', email: 'galaxy@example.com', subject: 'sub-galaxy' }
+      ]
+    }
+  })
+  assert.equal(aligned.nativeDrifted, false)
+  assert.equal(inspectRosterDrift(aligned).drifted, false)
+})
+
+test('regression: drifted macOS Keychain uses selected account sandbox credential and never triggers false auto-switch', async () => {
+  const orca = createFakeOrca({ autoSwitchEnabled: true, autoSwitchThresholdPercent: 98, globalResetFeedEnabled: false })
+  const credGalaxy = makeCredJson({ email: 'galaxy@example.com', subject: 'sub-galaxy', accessToken: 'tok-galaxy' })
+  orca.secrets.set(secretKeyForAccount('acc-galaxy'), credGalaxy)
+  orca.storage.set(STORAGE_CACHE_KEY, {
+    version: 1,
+    accounts: {
+      'acc-galaxy': {
+        id: 'acc-galaxy',
+        label: 'galaxy@example.com',
+        email: 'galaxy@example.com',
+        subject: 'sub-galaxy',
+        updatedAt: '2026-12-03T12:47:00.000Z',
+        windows: [
+          { id: 'gemini-weekly', group: 'Gemini', groupShort: 'Gm', window: 'weekly', usedPct: 4, resetsAt: '2026-12-10T12:08:14.000Z' },
+          { id: 'gemini-5h', group: 'Gemini', groupShort: 'Gm', window: '5h', usedPct: 9, resetsAt: '2026-12-03T17:08:14.000Z' }
+        ]
+      },
+      'acc-backup': {
+        id: 'acc-backup',
+        label: 'backup@example.com',
+        email: 'backup@example.com',
+        subject: 'sub-backup',
+        updatedAt: '2026-12-03T12:00:00.000Z',
+        windows: [
+          { id: 'gemini-weekly', group: 'Gemini', groupShort: 'Gm', window: 'weekly', usedPct: 0, resetsAt: '2026-12-10T00:00:00.000Z' }
+        ]
+      }
+    },
+    extraAccounts: [],
+    credentialAccountIds: ['acc-galaxy'],
+    accountMeta: {},
+    switchPoolDisabledIds: [],
+    autoSwitchOverride: true,
+    lastGlobalReset: null
+  })
+
+  let nativeQuotaCalls = 0
+  let sandboxCalls = 0
+  const switched = []
+  const controller = createAgyQuotaController(orca, {
+    now: () => Date.parse('2026-12-03T13:02:41.000Z'),
+    fetchRoster: async () =>
+      parseAntigravityAccountList({
+        result: {
+          activeAccountId: null,
+          selectedAccountId: 'acc-galaxy',
+          restoresSelectionAtLaunch: true,
+          currentAccount: { email: null, subject: null, authMethod: '', identityKnown: false, unread: true },
+          accounts: [
+            { id: 'acc-old', email: 'old@example.com', subject: 'sub-old' },
+            { id: 'acc-galaxy', email: 'galaxy@example.com', subject: 'sub-galaxy' },
+            { id: 'acc-backup', email: 'backup@example.com', subject: 'sub-backup' }
+          ]
+        }
+      }),
+    fetchQuota: async () => {
+      nativeQuotaCalls += 1
+      return {
+        windows: [
+          { id: 'gemini-weekly', group: 'Gemini', groupShort: 'Gm', window: 'weekly', windowLabel: '每周', summary: false, label: 'Gemini 每周', usedPct: 98, resetsAt: '2026-12-08T17:44:13.000Z' },
+          { id: 'gemini-5h', group: 'Gemini', groupShort: 'Gm', window: '5h', windowLabel: '5 小时', summary: true, label: 'Gemini 5 小时', usedPct: 28, resetsAt: '2026-12-03T14:44:13.000Z' }
+        ]
+      }
+    },
+    fetchQuotaWithCredential: async (contents) => {
+      sandboxCalls += 1
+      assert.equal(contents, credGalaxy)
+      return {
+        windows: [
+          { id: 'gemini-weekly', group: 'Gemini', groupShort: 'Gm', window: 'weekly', windowLabel: '每周', summary: false, label: 'Gemini 每周', usedPct: 3, resetsAt: '2026-12-10T12:08:14.000Z' },
+          { id: 'gemini-5h', group: 'Gemini', groupShort: 'Gm', window: '5h', windowLabel: '5 小时', summary: true, label: 'Gemini 5 小时', usedPct: 9, resetsAt: '2026-12-03T17:08:14.000Z' }
+        ]
+      }
+    },
+    selectOrcaAccount: async (id) => {
+      switched.push(id)
+      return { ok: true }
+    },
+    setInterval: () => ({ unref() {} }),
+    clearInterval: () => {}
+  })
+
+  await controller.hydrateFromCache()
+  const refreshed = await controller.refresh({ reason: 'poll' })
+  assert.equal(nativeQuotaCalls, 0, 'must not read drifted macOS Keychain when activeAccountId is null/unread')
+  assert.equal(sandboxCalls, 1, 'should transparently refresh selected account in isolated sandbox')
+  assert.deepEqual(switched, [], 'must not auto-switch away from healthy selected account')
+  assert.equal(refreshed.status, 'ok')
+  const galaxyRow = refreshed.accounts.find((a) => a.id === 'acc-galaxy')
+  assert.equal(galaxyRow.active, true)
+  assert.equal(galaxyRow.windows.find((w) => w.id === 'gemini-weekly').usedPct, 3)
+  assert.equal(galaxyRow.windows.find((w) => w.id === 'gemini-5h').usedPct, 9)
+  controller.dispose()
+})
+
+test('regression: drifted Keychain without saved credential keeps stale cache and never poisons or auto-switches', async () => {
+  const orca = createFakeOrca({ autoSwitchEnabled: true, autoSwitchThresholdPercent: 98, globalResetFeedEnabled: false })
+  orca.storage.set(STORAGE_CACHE_KEY, {
+    version: 1,
+    accounts: {
+      'acc-galaxy': {
+        id: 'acc-galaxy',
+        label: 'galaxy@example.com',
+        email: 'galaxy@example.com',
+        subject: 'sub-galaxy',
+        updatedAt: '2026-12-03T12:47:00.000Z',
+        windows: [
+          { id: 'gemini-weekly', group: 'Gemini', groupShort: 'Gm', window: 'weekly', usedPct: 4, resetsAt: '2026-12-10T12:08:14.000Z' }
+        ]
+      },
+      'acc-backup': {
+        id: 'acc-backup',
+        label: 'backup@example.com',
+        email: 'backup@example.com',
+        subject: 'sub-backup',
+        updatedAt: '2026-12-03T12:00:00.000Z',
+        windows: [
+          { id: 'gemini-weekly', group: 'Gemini', groupShort: 'Gm', window: 'weekly', usedPct: 0, resetsAt: '2026-12-10T00:00:00.000Z' }
+        ]
+      }
+    },
+    extraAccounts: [],
+    credentialAccountIds: [],
+    accountMeta: {},
+    switchPoolDisabledIds: [],
+    autoSwitchOverride: true,
+    lastGlobalReset: null
+  })
+
+  let nativeQuotaCalls = 0
+  const switched = []
+  const controller = createAgyQuotaController(orca, {
+    now: () => Date.parse('2026-12-03T13:02:41.000Z'),
+    fetchRoster: async () =>
+      parseAntigravityAccountList({
+        result: {
+          activeAccountId: null,
+          selectedAccountId: 'acc-galaxy',
+          restoresSelectionAtLaunch: true,
+          currentAccount: { email: null, subject: null, authMethod: '', identityKnown: false, unread: true },
+          accounts: [
+            { id: 'acc-galaxy', email: 'galaxy@example.com', subject: 'sub-galaxy' },
+            { id: 'acc-backup', email: 'backup@example.com', subject: 'sub-backup' }
+          ]
+        }
+      }),
+    fetchQuota: async () => {
+      nativeQuotaCalls += 1
+      return {
+        windows: [
+          { id: 'gemini-weekly', group: 'Gemini', groupShort: 'Gm', window: 'weekly', windowLabel: '每周', summary: false, label: 'Gemini 每周', usedPct: 98, resetsAt: '2026-12-08T17:44:13.000Z' }
+        ]
+      }
+    },
+    selectOrcaAccount: async (id) => {
+      switched.push(id)
+      return { ok: true }
+    },
+    setInterval: () => ({ unref() {} }),
+    clearInterval: () => {}
+  })
+
+  await controller.hydrateFromCache()
+  const refreshed = await controller.refresh({ reason: 'poll' })
+  assert.equal(nativeQuotaCalls, 0)
+  assert.deepEqual(switched, [])
+  assert.equal(refreshed.status, 'stale')
+  assert.equal(refreshed.lastError.kind, 'account_drift')
+  const galaxyRow = refreshed.accounts.find((a) => a.id === 'acc-galaxy')
+  assert.equal(galaxyRow.windows.find((w) => w.id === 'gemini-weekly').usedPct, 4)
+  controller.dispose()
+})
+
+test('regression: mid-fetch Keychain drift discards polluted native reading and verifies via sandbox', async () => {
+  const orca = createFakeOrca({ autoSwitchEnabled: true, autoSwitchThresholdPercent: 98, globalResetFeedEnabled: false })
+  const credGalaxy = makeCredJson({ email: 'galaxy@example.com', subject: 'sub-galaxy', accessToken: 'tok-galaxy' })
+  orca.secrets.set(secretKeyForAccount('acc-galaxy'), credGalaxy)
+  orca.storage.set(STORAGE_CACHE_KEY, {
+    version: 1,
+    accounts: {
+      'acc-backup': {
+        id: 'acc-backup',
+        label: 'backup@example.com',
+        email: 'backup@example.com',
+        subject: 'sub-backup',
+        updatedAt: '2026-12-03T12:00:00.000Z',
+        windows: [
+          { id: 'gemini-weekly', group: 'Gemini', groupShort: 'Gm', window: 'weekly', usedPct: 0, resetsAt: '2026-12-10T00:00:00.000Z' }
+        ]
+      }
+    },
+    extraAccounts: [],
+    credentialAccountIds: ['acc-galaxy'],
+    accountMeta: {},
+    switchPoolDisabledIds: [],
+    autoSwitchOverride: true,
+    lastGlobalReset: null
+  })
+
+  let rosterCalls = 0
+  let sandboxCalls = 0
+  const switched = []
+  const controller = createAgyQuotaController(orca, {
+    now: () => Date.parse('2026-12-03T13:02:41.000Z'),
+    fetchRoster: async () => {
+      rosterCalls += 1
+      const drifted = rosterCalls >= 2
+      return parseAntigravityAccountList({
+        result: {
+          activeAccountId: drifted ? null : 'acc-galaxy',
+          selectedAccountId: 'acc-galaxy',
+          restoresSelectionAtLaunch: true,
+          currentAccount: drifted
+            ? { email: null, subject: null, authMethod: '', identityKnown: false, unread: true }
+            : { email: 'galaxy@example.com', subject: 'sub-galaxy', authMethod: 'consumer', identityKnown: true },
+          accounts: [
+            { id: 'acc-galaxy', email: 'galaxy@example.com', subject: 'sub-galaxy' },
+            { id: 'acc-backup', email: 'backup@example.com', subject: 'sub-backup' }
+          ]
+        }
+      })
+    },
+    fetchQuota: async () => ({
+      windows: [
+        { id: 'gemini-weekly', group: 'Gemini', groupShort: 'Gm', window: 'weekly', windowLabel: '每周', summary: false, label: 'Gemini 每周', usedPct: 98, resetsAt: '2026-12-08T17:44:13.000Z' }
+      ]
+    }),
+    fetchQuotaWithCredential: async () => {
+      sandboxCalls += 1
+      return {
+        windows: [
+          { id: 'gemini-weekly', group: 'Gemini', groupShort: 'Gm', window: 'weekly', windowLabel: '每周', summary: false, label: 'Gemini 每周', usedPct: 5, resetsAt: '2026-12-10T12:08:14.000Z' }
+        ]
+      }
+    },
+    selectOrcaAccount: async (id) => {
+      switched.push(id)
+      return { ok: true }
+    },
+    setInterval: () => ({ unref() {} }),
+    clearInterval: () => {}
+  })
+
+  const refreshed = await controller.refresh({ reason: 'poll' })
+  assert.equal(sandboxCalls, 1)
+  assert.deepEqual(switched, [])
+  assert.equal(refreshed.status, 'ok')
+  assert.equal(refreshed.accounts.find((a) => a.id === 'acc-galaxy').windows[0].usedPct, 5)
+  controller.dispose()
+})
+
+test('regression: syncAllFromOrca re-selects active account if Keychain drifted before capturing step 1', async () => {
+  const orca = createFakeOrca()
+  const windows = parseAgyUsageOutput(JSON_FIXTURE).windows
+  let keychainOwner = 'b'
+  const selectHistory = []
+  const credsByAccount = {
+    a: makeCredJson({ email: 'one@example.com', subject: 'sub-a', accessToken: 'tok-a' }),
+    b: makeCredJson({ email: 'two@example.com', subject: 'sub-b', accessToken: 'tok-b' })
+  }
+
+  const controller = createAgyQuotaController(orca, {
+    sleep: async () => {},
+    batchStaggerMs: 0,
+    fetchRoster: async () =>
+      parseAntigravityAccountList({
+        result: {
+          activeAccountId: keychainOwner === 'a' ? 'a' : null,
+          selectedAccountId: 'a',
+          restoresSelectionAtLaunch: true,
+          currentAccount:
+            keychainOwner === 'a'
+              ? { email: 'one@example.com', subject: 'sub-a', identityKnown: true }
+              : { email: null, subject: null, identityKnown: false, unread: true },
+          accounts: [
+            { id: 'a', email: 'one@example.com', subject: 'sub-a' },
+            { id: 'b', email: 'two@example.com', subject: 'sub-b' }
+          ]
+        }
+      }),
+    selectOrcaAccount: async (id) => {
+      selectHistory.push(id)
+      keychainOwner = id
+      return { ok: true }
+    },
+    readNativeCredential: async () => parseNativeCredential(credsByAccount[keychainOwner]),
+    fetchQuota: async () => ({ windows }),
+    fetchQuotaWithCredential: async () => ({ windows }),
+    setInterval: () => ({ unref() {} }),
+    clearInterval: () => {}
+  })
+
+  await controller.syncAllFromOrca({ awaitCompletion: true })
+  assert.equal(orca.secrets.get(secretKeyForAccount('a')), credsByAccount.a)
+  assert.equal(orca.secrets.get(secretKeyForAccount('b')), credsByAccount.b)
+  assert.deepEqual(selectHistory, ['a', 'b', 'a'])
+  controller.dispose()
 })
