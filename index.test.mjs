@@ -957,7 +957,7 @@ test('public release manifest and subscription defaults contain no private paths
   const manifest = JSON.parse(readFileSync(join(PLUGIN_DIR, 'orca-plugin.json'), 'utf8'))
   assert.equal(manifest.manifestVersion, 2)
   assert.equal(manifest.id, 'antigravity-usage')
-  assert.equal(manifest.version, '1.2.0')
+  assert.equal(manifest.version, '1.2.1')
   assert.equal(manifest.publisher, undefined)
   assert.equal(manifest.license, 'MIT')
   assert.equal(manifest.icon, 'assets/icon.png')
@@ -1457,4 +1457,126 @@ test('switch pool exclusion, one-click switchNext, and auto-switch respect exclu
   assert.ok(notifications.some((n) => n.title.includes('全局额度已重置')))
 
   controller.dispose()
+})
+
+test('cli.mjs status, reset-check, switch-next, and switch respect switch pool and atomic cache updates', async () => {
+  const { runAgyQuotaCli } = await import('./cli.mjs')
+  const { mkdtempSync, readFileSync, rmSync, writeFileSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+
+  const dataDir = mkdtempSync(join(tmpdir(), 'agy-quota-cli-test-'))
+  try {
+    let activeId = 'acc-main'
+    const selectedIds = []
+    let restartedCount = 0
+
+    writeFileSync(
+      join(dataDir, 'settings.json'),
+      JSON.stringify({
+        autoSwitchThresholdPercent: 98,
+        globalResetFeedUrl: 'https://resetgemini.com/rss.xml',
+        subscriptionCsvPath: '/tmp/nonexistent-ledger.csv'
+      })
+    )
+    writeFileSync(
+      join(dataDir, 'storage.json'),
+      JSON.stringify({
+        quotaCacheV1: {
+          version: 1,
+          accounts: {
+            'acc-main': {
+              id: 'acc-main',
+              label: 'main@example.com',
+              email: 'main@example.com',
+              updatedAt: '2026-12-01T08:00:00.000Z',
+              windows: [
+                { id: 'gemini-5h', group: 'Gemini', groupShort: 'Gm', window: '5h', usedPct: 100, resetsAt: '2026-12-02T00:00:00.000Z' }
+              ]
+            },
+            'acc-family': {
+              id: 'acc-family',
+              label: 'family@example.com',
+              email: 'family@example.com',
+              updatedAt: '2026-12-01T08:00:00.000Z',
+              windows: [
+                { id: 'gemini-5h', group: 'Gemini', groupShort: 'Gm', window: '5h', usedPct: 0, resetsAt: '2026-12-02T00:00:00.000Z' }
+              ]
+            },
+            'acc-backup': {
+              id: 'acc-backup',
+              label: 'backup@example.com',
+              email: 'backup@example.com',
+              updatedAt: '2026-11-30T08:00:00.000Z',
+              windows: [
+                { id: 'gemini-5h', group: 'Gemini', groupShort: 'Gm', window: '5h', usedPct: 100, resetsAt: '2026-12-02T00:00:00.000Z' },
+                { id: '3p-5h', group: 'Claude/GPT', groupShort: '3p', window: '5h', usedPct: 50, resetsAt: '2026-12-02T00:00:00.000Z' }
+              ]
+            }
+          },
+          switchPoolDisabledIds: ['acc-family'],
+          lastGlobalReset: null
+        }
+      })
+    )
+
+    const baseDeps = {
+      dataDir,
+      now: () => Date.parse('2026-12-01T10:00:00.000Z'),
+      listRoster: async () => ({
+        activeAccountId: activeId,
+        selectedAccountId: activeId,
+        accounts: [
+          { id: 'acc-main', label: 'main@example.com', email: 'main@example.com', active: activeId === 'acc-main', origin: 'orca' },
+          { id: 'acc-family', label: 'family@example.com', email: 'family@example.com', active: activeId === 'acc-family', origin: 'orca' },
+          { id: 'acc-backup', label: 'backup@example.com', email: 'backup@example.com', active: activeId === 'acc-backup', origin: 'orca' }
+        ]
+      }),
+      selectAccount: async (id) => {
+        selectedIds.push(id)
+        activeId = id
+      },
+      restartPlugin: async () => {
+        restartedCount += 1
+        return true
+      },
+      fetchFeed: async () => ''
+    }
+
+    const s1 = await runAgyQuotaCli(['status', '--json'], baseDeps)
+    assert.equal(s1.exitCode, 0)
+    assert.equal(s1.payload.activeExhausted, true)
+    assert.equal(s1.payload.eligibleCount, 0)
+
+    const failSwitch = await runAgyQuotaCli(['switch-next', '--no-reset-check', '--json'], baseDeps)
+    assert.equal(failSwitch.exitCode, 2)
+    assert.equal(failSwitch.payload.error, 'no_switch_candidate')
+
+    const rssXml = `<?xml version="1.0"?><rss version="2.0"><channel><item>
+      <title>Gemini quota reset (all plans) — 2026-12-01</title>
+      <guid>resetgemini-cli-1</guid>
+      <pubDate>Tue, 01 Dec 2026 06:19:52 GMT</pubDate>
+      <category>reset</category>
+      <description>Resetting Gemini quota on AGY for all users</description>
+    </item></channel></rss>`
+    const s2 = await runAgyQuotaCli(['switch-next', '--json'], { ...baseDeps, fetchFeed: async () => rssXml })
+    assert.equal(s2.exitCode, 0)
+    assert.equal(s2.payload.switched, true)
+    assert.equal(s2.payload.resetApplied, true)
+    assert.deepEqual(selectedIds, ['acc-backup'])
+    assert.equal(restartedCount, 1)
+    assert.equal(s2.payload.toAccount.id, 'acc-backup')
+
+    const stored = JSON.parse(readFileSync(join(dataDir, 'storage.json'), 'utf8'))
+    assert.equal(stored.quotaCacheV1.lastGlobalReset.guid, 'resetgemini-cli-1')
+    assert.equal(stored.quotaCacheV1.accounts['acc-backup'].windows[0].usedPct, 0)
+    assert.equal(stored.quotaCacheV1.accounts['acc-backup'].windows[1].usedPct, 50)
+
+    const s3 = await runAgyQuotaCli(['switch', 'main@example.com', '--json'], baseDeps)
+    assert.equal(s3.exitCode, 0)
+    assert.equal(s3.payload.switched, true)
+    assert.deepEqual(selectedIds, ['acc-backup', 'acc-main'])
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true })
+  }
 })

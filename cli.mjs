@@ -1,0 +1,566 @@
+#!/usr/bin/env node
+import { execFile } from 'node:child_process'
+import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
+import { homedir, tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { pathToFileURL } from 'node:url'
+import { selectOrcaAntigravityAccount } from './credentials.mjs'
+import {
+  DEFAULT_AUTO_SWITCH_THRESHOLD_PERCENT,
+  DEFAULT_GLOBAL_RESET_FEED_URL,
+  applyGlobalGeminiResetToCache,
+  computeGeminiUsageSummary,
+  fetchResetFeedText,
+  isSafeResetFeedUrl,
+  latestResetEventFromRss,
+  selectBestSwitchCandidate
+} from './global-reset.mjs'
+import {
+  STORAGE_CACHE_KEY,
+  findAgyBinary,
+  listAntigravityAccounts,
+  loadProxyAssignments,
+  mergeAccountsWithCache,
+  readAgyQuota,
+  sanitizeStoredCache
+} from './index.mjs'
+import { loadSubscriptionLedger } from './subscriptions.mjs'
+
+export const PLUGIN_KEY = 'apple-ouyang.antigravity-usage'
+
+export function resolvePluginDataDir(options = {}) {
+  if (typeof options.dataDir === 'string' && options.dataDir.trim()) {
+    return options.dataDir.trim()
+  }
+  const envDir = options.env?.AGY_USAGE_DATA_DIR
+  if (typeof envDir === 'string' && envDir.trim()) {
+    return envDir.trim()
+  }
+  const home = options.home ?? homedir()
+  const platform = options.platform ?? process.platform
+  if (platform === 'darwin') {
+    return join(home, 'Library', 'Application Support', 'orca', 'plugins-data', PLUGIN_KEY)
+  }
+  if (platform === 'win32') {
+    const appData = options.env?.APPDATA || join(home, 'AppData', 'Roaming')
+    return join(appData, 'orca', 'plugins-data', PLUGIN_KEY)
+  }
+  const xdgConfig = options.env?.XDG_CONFIG_HOME || join(home, '.config')
+  return join(xdgConfig, 'orca', 'plugins-data', PLUGIN_KEY)
+}
+
+async function readJsonFile(filePath) {
+  try {
+    const raw = await readFile(filePath, 'utf8')
+    return JSON.parse(raw)
+  } catch (error) {
+    if (error && (error.code === 'ENOENT' || error.name === 'SyntaxError')) {
+      return null
+    }
+    throw error
+  }
+}
+
+async function writeJsonAtomic(filePath, payload) {
+  await mkdir(dirname(filePath), { recursive: true })
+  const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}`
+  await writeFile(tmpPath, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600 })
+  await rename(tmpPath, filePath)
+}
+
+function resolveOrcaBin(env = process.env) {
+  return env?.ORCA_CLI_COMMAND || 'orca'
+}
+
+function defaultRestartPlugin(options = {}) {
+  const exec = options.exec ?? execFile
+  const env = options.env ?? process.env
+  return new Promise((resolve) => {
+    exec(
+      resolveOrcaBin(env),
+      ['plugin', 'restart', PLUGIN_KEY, '--json'],
+      {
+        timeout: 8_000,
+        maxBuffer: 128 * 1024,
+        cwd: tmpdir(),
+        env,
+        windowsHide: true
+      },
+      (error) => {
+        resolve(!error)
+      }
+    )
+  })
+}
+
+function sanitizeAccountForOutput(account, nowMs) {
+  if (!account) return null
+  const summary = computeGeminiUsageSummary(account.windows, nowMs, true)
+  return {
+    id: account.id,
+    email: account.email ?? null,
+    label: account.label ?? account.email ?? account.id,
+    origin: account.origin ?? 'orca',
+    active: account.active === true,
+    status: account.status ?? 'unread',
+    inSwitchPool: account.inSwitchPool !== false,
+    recommendedSwitch: account.recommendedSwitch === true,
+    hasCredential: account.hasCredential === true,
+    plan: account.plan ?? null,
+    expiresAt: account.expiresAt ?? null,
+    updatedAt: account.updatedAt ?? null,
+    lastError: account.lastError ?? null,
+    gemini: {
+      hasWindow: summary.hasGemini,
+      maxUsedPct: summary.maxUsedPct,
+      fiveHourUsedPct: summary.fiveHourUsedPct,
+      weeklyUsedPct: summary.weeklyUsedPct
+    },
+    thirdPartyMaxUsedPct: summary.thirdPartyMaxUsedPct,
+    windows: Array.isArray(account.windows) ? account.windows.map((w) => ({ ...w })) : null
+  }
+}
+
+async function loadStateBundle(deps = {}) {
+  const dataDir = resolvePluginDataDir(deps)
+  const settingsPath = join(dataDir, 'settings.json')
+  const storagePath = join(dataDir, 'storage.json')
+  const rawSettings = (await readJsonFile(settingsPath)) ?? {}
+  const rawStorage = (await readJsonFile(storagePath)) ?? {}
+  const cache = sanitizeStoredCache(rawStorage?.[STORAGE_CACHE_KEY])
+  const roster = deps.listRoster
+    ? await deps.listRoster()
+    : await listAntigravityAccounts({ runOrca: deps.runOrca })
+
+  const csvPath =
+    typeof rawSettings.subscriptionCsvPath === 'string' && rawSettings.subscriptionCsvPath.trim()
+      ? rawSettings.subscriptionCsvPath.trim()
+      : deps.env?.AGY_SUBSCRIPTION_CSV ?? process.env.AGY_SUBSCRIPTION_CSV ?? ''
+  let ledger = null
+  if (csvPath) {
+    try {
+      ledger = await (deps.loadLedger ?? loadSubscriptionLedger)(csvPath)
+    } catch {
+      ledger = null
+    }
+  }
+  const thresholdPct =
+    typeof rawSettings.autoSwitchThresholdPercent === 'number' &&
+    Number.isFinite(rawSettings.autoSwitchThresholdPercent)
+      ? Math.min(100, Math.max(80, Math.round(rawSettings.autoSwitchThresholdPercent)))
+      : DEFAULT_AUTO_SWITCH_THRESHOLD_PERCENT
+  const feedUrl =
+    typeof rawSettings.globalResetFeedUrl === 'string' && isSafeResetFeedUrl(rawSettings.globalResetFeedUrl)
+      ? rawSettings.globalResetFeedUrl.trim()
+      : DEFAULT_GLOBAL_RESET_FEED_URL
+
+  return {
+    dataDir,
+    settingsPath,
+    storagePath,
+    rawSettings,
+    rawStorage,
+    cache,
+    roster,
+    ledger,
+    thresholdPct,
+    feedUrl
+  }
+}
+
+function buildAccountsView(bundle, activeWindows, options = {}) {
+  const nowMs = options.nowMs ?? Date.now()
+  const activeId = bundle.roster.activeAccountId ?? null
+  const cachedActive = activeId ? bundle.cache.accounts[activeId] : null
+  const windows = activeWindows ?? cachedActive?.windows ?? null
+  const activeUpdatedAt = options.activeUpdatedAt ?? (activeWindows ? new Date(nowMs).toISOString() : cachedActive?.updatedAt ?? null)
+  const rows = mergeAccountsWithCache(bundle.roster, windows, {
+    cache: bundle.cache,
+    ledger: bundle.ledger,
+    activeUpdatedAt,
+    activeStatus: windows ? 'ok' : cachedActive ? 'cached' : 'idle',
+    activeError: options.activeError ?? cachedActive?.lastError ?? null,
+    nowMs
+  })
+  const thresholdPct = options.maxUsedPct ?? bundle.thresholdPct
+  const activeRow = rows.find((r) => r.active) ?? null
+  const activeSummary = activeRow ? computeGeminiUsageSummary(activeRow.windows, nowMs, true) : null
+  const best = selectBestSwitchCandidate(rows, {
+    nowMs,
+    maxUsedPct: thresholdPct,
+    allowUnread: options.allowUnread === true,
+    currentAccountId: activeRow?.id ?? null
+  })
+  return {
+    rows,
+    activeRow,
+    activeSummary,
+    best,
+    thresholdPct
+  }
+}
+
+async function fetchLiveActiveQuota(deps = {}) {
+  const readQuota = deps.readQuota ?? readAgyQuota
+  const proxyEnv = deps.proxyEnv ?? loadProxyAssignments({ home: deps.home, env: deps.env })
+  const agyPath = deps.agyPath ?? (await findAgyBinary({ env: deps.env, home: deps.home }))
+  const result = await readQuota({
+    ...(agyPath ? { agyPath } : {}),
+    env: { ...process.env, ...deps.env, ...proxyEnv }
+  })
+  if (result.kind !== 'ok') {
+    const err = new Error(result.message || `Failed to read Antigravity quota (${result.kind})`)
+    err.code = result.kind
+    throw err
+  }
+  return result
+}
+
+function updateCacheWithLiveReading(cache, roster, liveResult, nowMs) {
+  const activeId = roster.activeAccountId
+  if (!activeId) return false
+  const prev = cache.accounts[activeId] ?? {}
+  const activeMeta = (roster.accounts ?? []).find((a) => a.id === activeId) ?? {}
+  cache.accounts[activeId] = {
+    id: activeId,
+    label: activeMeta.label ?? prev.label ?? activeMeta.email ?? activeId,
+    email: activeMeta.email ?? prev.email ?? null,
+    subject: activeMeta.subject ?? prev.subject ?? null,
+    windows: liveResult.windows,
+    updatedAt: new Date(nowMs).toISOString(),
+    lastError: null
+  }
+  return true
+}
+
+function resolveAccountTarget(rows, selector) {
+  const query = String(selector ?? '').trim().toLowerCase()
+  if (!query) return null
+  const byId = rows.find((r) => r.id.toLowerCase() === query)
+  if (byId) return byId
+  const byEmail = rows.filter((r) => (r.email ?? '').toLowerCase() === query)
+  if (byEmail.length === 1) return byEmail[0]
+  if (byEmail.length > 1) {
+    throw Object.assign(new Error(`Multiple accounts match email ${selector}; pass the full account ID`), { code: 'ambiguous_account' })
+  }
+  const byLabel = rows.filter((r) => (r.label ?? '').toLowerCase() === query)
+  if (byLabel.length === 1) return byLabel[0]
+  if (byLabel.length > 1) {
+    throw Object.assign(new Error(`Multiple accounts match label ${selector}; pass the full account ID`), { code: 'ambiguous_account' })
+  }
+  return null
+}
+
+function parseCliArgs(argv) {
+  const positional = []
+  const flags = {}
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i]
+    if (!arg.startsWith('--')) {
+      positional.push(arg)
+      continue
+    }
+    const eqIdx = arg.indexOf('=')
+    if (eqIdx > 2) {
+      flags[arg.slice(2, eqIdx)] = arg.slice(eqIdx + 1)
+      continue
+    }
+    const key = arg.slice(2)
+    const next = argv[i + 1]
+    if (next !== undefined && !next.startsWith('--') && ['max-used', 'data-dir'].includes(key)) {
+      flags[key] = next
+      i += 1
+    } else {
+      flags[key] = true
+    }
+  }
+  return { command: positional[0] ?? 'status', args: positional.slice(1), flags }
+}
+
+function usageText() {
+  return [
+    'Usage: agy-quota <command> [options]',
+    '',
+    'Commands:',
+    '  status [--live] [--allow-unread] [--max-used <pct>] [--json]',
+    '  refresh [--json]',
+    '  reset-check [--dry-run] [--json]',
+    '  switch-next [--max-used <pct>] [--allow-unread] [--no-reset-check] [--refresh] [--dry-run] [--json]',
+    '  switch <id|email|label> [--refresh] [--dry-run] [--json]'
+  ].join('\n')
+}
+
+export async function runAgyQuotaCli(argv, deps = {}) {
+  const { command, args, flags } = parseCliArgs(argv)
+  const nowMs = (deps.now ?? Date.now)()
+  const asJson = flags.json === true
+  const customDeps = flags['data-dir'] ? { ...deps, dataDir: flags['data-dir'] } : deps
+
+  if (command === 'help' || flags.help === true) {
+    return { exitCode: 0, payload: { ok: true, help: usageText() }, text: usageText() }
+  }
+
+  const maxUsedPct =
+    flags['max-used'] !== undefined ? Math.min(100, Math.max(1, Number(flags['max-used']))) : undefined
+  if (maxUsedPct !== undefined && !Number.isFinite(maxUsedPct)) {
+    return {
+      exitCode: 1,
+      payload: { ok: false, error: 'invalid_argument', message: '--max-used must be a number between 1 and 100' }
+    }
+  }
+
+  const bundle = await loadStateBundle(customDeps)
+
+  if (command === 'status') {
+    let liveResult = null
+    if (flags.live === true) {
+      liveResult = await fetchLiveActiveQuota(customDeps)
+      updateCacheWithLiveReading(bundle.cache, bundle.roster, liveResult, nowMs)
+      await writeJsonAtomic(bundle.storagePath, { ...bundle.rawStorage, [STORAGE_CACHE_KEY]: bundle.cache })
+      await (customDeps.restartPlugin ?? defaultRestartPlugin)(customDeps)
+    }
+    const view = buildAccountsView(bundle, liveResult?.windows ?? null, {
+      nowMs,
+      maxUsedPct,
+      allowUnread: flags['allow-unread'] === true
+    })
+    const activeExhausted =
+      view.activeSummary?.hasGemini === true && view.activeSummary.maxUsedPct >= view.thresholdPct
+    const payload = {
+      ok: true,
+      command: 'status',
+      thresholdPct: view.thresholdPct,
+      activeExhausted,
+      activeAccount: sanitizeAccountForOutput(view.activeRow, nowMs),
+      recommendedSwitch: view.best.candidate
+        ? {
+            ...sanitizeAccountForOutput(view.best.candidate, nowMs),
+            eligibleCount: view.best.eligibleCount,
+            geminiUsedPct: view.best.geminiUsedPct
+          }
+        : null,
+      eligibleCount: view.best.eligibleCount,
+      lastGlobalReset: bundle.cache.lastGlobalReset,
+      accounts: view.rows.map((r) => sanitizeAccountForOutput(r, nowMs))
+    }
+    return {
+      exitCode: 0,
+      payload,
+      text: asJson ? JSON.stringify(payload, null, 2) : formatStatusText(payload)
+    }
+  }
+
+  if (command === 'refresh') {
+    const liveResult = await fetchLiveActiveQuota(customDeps)
+    updateCacheWithLiveReading(bundle.cache, bundle.roster, liveResult, nowMs)
+    await writeJsonAtomic(bundle.storagePath, { ...bundle.rawStorage, [STORAGE_CACHE_KEY]: bundle.cache })
+    const restarted = await (customDeps.restartPlugin ?? defaultRestartPlugin)(customDeps)
+    const view = buildAccountsView(bundle, liveResult.windows, { nowMs, maxUsedPct })
+    const payload = {
+      ok: true,
+      command: 'refresh',
+      restartedPlugin: restarted,
+      activeAccount: sanitizeAccountForOutput(view.activeRow, nowMs),
+      recommendedSwitch: view.best.candidate
+        ? {
+            ...sanitizeAccountForOutput(view.best.candidate, nowMs),
+            eligibleCount: view.best.eligibleCount
+          }
+        : null
+    }
+    return {
+      exitCode: 0,
+      payload,
+      text: asJson ? JSON.stringify(payload, null, 2) : `Refreshed ${payload.activeAccount?.email ?? 'active'}`
+    }
+  }
+
+  if (command === 'reset-check') {
+    const feedXml = await (customDeps.fetchFeed ?? fetchResetFeedText)(bundle.feedUrl)
+    const latest = latestResetEventFromRss(feedXml)
+    let applied = { applied: false, affectedAccountIds: [], event: latest }
+    let restarted = false
+    if (latest) {
+      const preRows = buildAccountsView(bundle, null, { nowMs }).rows
+      applied = applyGlobalGeminiResetToCache(bundle.cache, latest, preRows, { nowMs })
+      if (applied.applied && flags['dry-run'] !== true) {
+        await writeJsonAtomic(bundle.storagePath, { ...bundle.rawStorage, [STORAGE_CACHE_KEY]: bundle.cache })
+        restarted = await (customDeps.restartPlugin ?? defaultRestartPlugin)(customDeps)
+      }
+    }
+    const view = buildAccountsView(bundle, null, { nowMs, maxUsedPct, allowUnread: flags['allow-unread'] === true })
+    const payload = {
+      ok: true,
+      command: 'reset-check',
+      dryRun: flags['dry-run'] === true,
+      applied: applied.applied,
+      affectedAccountIds: applied.affectedAccountIds,
+      event: latest,
+      restartedPlugin: restarted,
+      activeAccount: sanitizeAccountForOutput(view.activeRow, nowMs),
+      recommendedSwitch: view.best.candidate
+        ? {
+            ...sanitizeAccountForOutput(view.best.candidate, nowMs),
+            eligibleCount: view.best.eligibleCount
+          }
+        : null,
+      eligibleCount: view.best.eligibleCount
+    }
+    return {
+      exitCode: 0,
+      payload,
+      text: asJson
+        ? JSON.stringify(payload, null, 2)
+        : `reset-check: applied=${payload.applied} affected=${payload.affectedAccountIds.length} eligible=${payload.eligibleCount}`
+    }
+  }
+
+  if (command === 'switch-next' || command === 'switch') {
+    let resetApplied = false
+    let resetAffected = []
+    if (command === 'switch-next' && flags['no-reset-check'] !== true && flags['dry-run'] !== true) {
+      try {
+        const feedXml = await (customDeps.fetchFeed ?? fetchResetFeedText)(bundle.feedUrl)
+        const latest = latestResetEventFromRss(feedXml)
+        if (latest) {
+          const preRows = buildAccountsView(bundle, null, { nowMs }).rows
+          const res = applyGlobalGeminiResetToCache(bundle.cache, latest, preRows, { nowMs })
+          if (res.applied) {
+            resetApplied = true
+            resetAffected = res.affectedAccountIds
+            await writeJsonAtomic(bundle.storagePath, { ...bundle.rawStorage, [STORAGE_CACHE_KEY]: bundle.cache })
+          }
+        }
+      } catch {
+        // Global RSS check is best-effort during switch-next.
+      }
+    }
+
+    const view = buildAccountsView(bundle, null, {
+      nowMs,
+      maxUsedPct,
+      allowUnread: flags['allow-unread'] === true
+    })
+
+    let target = null
+    if (command === 'switch') {
+      target = resolveAccountTarget(view.rows, args[0])
+      if (!target) {
+        return {
+          exitCode: 2,
+          payload: { ok: false, command, error: 'not_found', message: `Antigravity account not found: ${args[0] ?? ''}` }
+        }
+      }
+      if (target.origin !== 'orca') {
+        return {
+          exitCode: 2,
+          payload: { ok: false, command, error: 'not_orca_account', message: 'Standalone local account is not registered in Orca and cannot be selected as the host default' }
+        }
+      }
+    } else {
+      target = view.best.candidate
+      if (!target) {
+        return {
+          exitCode: 2,
+          payload: {
+            ok: false,
+            command,
+            error: 'no_switch_candidate',
+            message: 'No eligible backup Antigravity account in switch pool (try --allow-unread, run reset-check, or wait for reset)',
+            activeAccount: sanitizeAccountForOutput(view.activeRow, nowMs),
+            eligibleCount: 0
+          }
+        }
+      }
+    }
+
+    if (flags['dry-run'] === true) {
+      const payload = {
+        ok: true,
+        command,
+        dryRun: true,
+        switched: false,
+        fromAccount: sanitizeAccountForOutput(view.activeRow, nowMs),
+        toAccount: sanitizeAccountForOutput(target, nowMs),
+        eligibleCount: view.best.eligibleCount
+      }
+      return { exitCode: 0, payload, text: asJson ? JSON.stringify(payload, null, 2) : `Dry-run: would switch to ${target.email}` }
+    }
+
+    if (target.id !== view.activeRow?.id) {
+      await (customDeps.selectAccount ?? selectOrcaAntigravityAccount)(target.id, { env: customDeps.env })
+    }
+
+    let liveAfter = null
+    if (flags.refresh === true) {
+      const updatedRoster = {
+        ...bundle.roster,
+        activeAccountId: target.id,
+        selectedAccountId: target.id,
+        accounts: (bundle.roster.accounts ?? []).map((a) => ({ ...a, active: a.id === target.id }))
+      }
+      liveAfter = await fetchLiveActiveQuota(customDeps)
+      updateCacheWithLiveReading(bundle.cache, updatedRoster, liveAfter, nowMs)
+      await writeJsonAtomic(bundle.storagePath, { ...bundle.rawStorage, [STORAGE_CACHE_KEY]: bundle.cache })
+    }
+
+    const restarted = await (customDeps.restartPlugin ?? defaultRestartPlugin)(customDeps)
+    const payload = {
+      ok: true,
+      command,
+      switched: target.id !== view.activeRow?.id,
+      resetApplied,
+      resetAffectedAccountIds: resetAffected,
+      restartedPlugin: restarted,
+      fromAccount: sanitizeAccountForOutput(view.activeRow, nowMs),
+      toAccount: liveAfter
+        ? sanitizeAccountForOutput({ ...target, active: true, windows: liveAfter.windows, updatedAt: new Date(nowMs).toISOString() }, nowMs)
+        : sanitizeAccountForOutput({ ...target, active: true }, nowMs),
+      note: 'Host default Antigravity account updated for new agy/Orca launches; relaunch exhausted worktree sessions via `orca agent launch`.'
+    }
+    return {
+      exitCode: 0,
+      payload,
+      text: asJson ? JSON.stringify(payload, null, 2) : `Switched Antigravity account -> ${target.email ?? target.id}`
+    }
+  }
+
+  return {
+    exitCode: 1,
+    payload: { ok: false, error: 'unknown_command', message: `Unknown command: ${command}`, help: usageText() }
+  }
+}
+
+function formatStatusText(payload) {
+  const lines = []
+  const active = payload.activeAccount
+  lines.push(
+    `Active: ${active?.email ?? active?.id ?? 'none'} (Gemini max=${active?.gemini?.maxUsedPct ?? '?'}%, plan=${active?.plan ?? '?'})`
+  )
+  lines.push(
+    `Recommended next: ${payload.recommendedSwitch?.email ?? 'none'} (eligible=${payload.eligibleCount}, threshold=${payload.thresholdPct}%)`
+  )
+  for (const acc of payload.accounts) {
+    lines.push(
+      `  ${acc.active ? '*' : ' '} ${acc.email ?? acc.id} | pool=${acc.inSwitchPool ? 'in' : 'out'} | gem=${acc.gemini.maxUsedPct ?? '?'}% | plan=${acc.plan ?? '-'}`
+    )
+  }
+  return lines.join('\n')
+}
+
+const isDirectExecution = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href
+if (isDirectExecution) {
+  const args = process.argv.slice(2)
+  const wantJson = args.includes('--json')
+  runAgyQuotaCli(args)
+    .then((res) => {
+      const out = wantJson ? JSON.stringify(res.payload, null, 2) : res.text ?? JSON.stringify(res.payload, null, 2)
+      if (out) process.stdout.write(`${out}\n`)
+      process.exitCode = res.exitCode
+    })
+    .catch((err) => {
+      const payload = { ok: false, error: err?.code ?? 'cli_error', message: err instanceof Error ? err.message : String(err) }
+      process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`)
+      process.exitCode = 1
+    })
+}
