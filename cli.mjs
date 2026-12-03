@@ -18,6 +18,7 @@ import {
 import {
   STORAGE_CACHE_KEY,
   findAgyBinary,
+  inspectRosterDrift,
   listAntigravityAccounts,
   loadProxyAssignments,
   mergeAccountsWithCache,
@@ -200,25 +201,57 @@ function buildAccountsView(bundle, activeWindows, options = {}) {
   }
 }
 
-async function fetchLiveActiveQuota(deps = {}) {
+async function fetchLiveActiveQuota(deps = {}, roster = null) {
+  if (roster && inspectRosterDrift(roster).drifted) {
+    const err = new Error(
+      'Native agy Keychain account drifted from Orca selected account (possibly overwritten by an older agy session); skipped live read to avoid cross-account quota mismatch.'
+    )
+    err.code = 'account_drift'
+    throw err
+  }
   const readQuota = deps.readQuota ?? readAgyQuota
   const proxyEnv = deps.proxyEnv ?? loadProxyAssignments({ home: deps.home, env: deps.env })
   const agyPath = deps.agyPath ?? (await findAgyBinary({ env: deps.env, home: deps.home }))
   const result = await readQuota({
-    ...(agyPath ? { agyPath } : {}),
-    env: { ...process.env, ...deps.env, ...proxyEnv }
+    ...(agyPath ? { bin: agyPath, agyPath } : {}),
+    env: { ...process.env, ...deps.env, ...(proxyEnv?.assignments ?? proxyEnv) }
   })
-  if (result.kind !== 'ok') {
+  const windows = Array.isArray(result?.windows) ? result.windows : null
+  if (result?.kind && result.kind !== 'ok') {
     const err = new Error(result.message || `Failed to read Antigravity quota (${result.kind})`)
     err.code = result.kind
     throw err
   }
-  return result
+  if (!windows || windows.length === 0) {
+    const err = new Error(result?.message || 'Failed to read Antigravity quota (no_quota)')
+    err.code = 'no_quota'
+    throw err
+  }
+  if (roster) {
+    const rosterAfter = deps.listRoster
+      ? await deps.listRoster()
+      : await listAntigravityAccounts({ runOrca: deps.runOrca })
+    const driftBefore = inspectRosterDrift(roster)
+    const driftAfter = inspectRosterDrift(rosterAfter)
+    if (
+      driftAfter.drifted ||
+      (driftBefore.nativeActiveAccountId !== null &&
+        driftAfter.nativeActiveAccountId !== null &&
+        driftAfter.nativeActiveAccountId !== driftBefore.nativeActiveAccountId)
+    ) {
+      const err = new Error(
+        'Native agy Keychain account changed during live quota read; discarded reading to avoid cross-account quota mismatch.'
+      )
+      err.code = 'account_drift'
+      throw err
+    }
+  }
+  return { ...result, windows }
 }
 
 function updateCacheWithLiveReading(cache, roster, liveResult, nowMs) {
   const activeId = roster.activeAccountId
-  if (!activeId) return false
+  if (!activeId || inspectRosterDrift(roster).drifted) return false
   const prev = cache.accounts[activeId] ?? {}
   const activeMeta = (roster.accounts ?? []).find((a) => a.id === activeId) ?? {}
   cache.accounts[activeId] = {
@@ -314,7 +347,7 @@ export async function runAgyQuotaCli(argv, deps = {}) {
   if (command === 'status') {
     let liveResult = null
     if (flags.live === true) {
-      liveResult = await fetchLiveActiveQuota(customDeps)
+      liveResult = await fetchLiveActiveQuota(customDeps, bundle.roster)
       updateCacheWithLiveReading(bundle.cache, bundle.roster, liveResult, nowMs)
       await writeJsonAtomic(bundle.storagePath, { ...bundle.rawStorage, [STORAGE_CACHE_KEY]: bundle.cache })
       await (customDeps.restartPlugin ?? defaultRestartPlugin)(customDeps)
@@ -351,7 +384,7 @@ export async function runAgyQuotaCli(argv, deps = {}) {
   }
 
   if (command === 'refresh') {
-    const liveResult = await fetchLiveActiveQuota(customDeps)
+    const liveResult = await fetchLiveActiveQuota(customDeps, bundle.roster)
     updateCacheWithLiveReading(bundle.cache, bundle.roster, liveResult, nowMs)
     await writeJsonAtomic(bundle.storagePath, { ...bundle.rawStorage, [STORAGE_CACHE_KEY]: bundle.cache })
     const restarted = await (customDeps.restartPlugin ?? defaultRestartPlugin)(customDeps)
@@ -497,9 +530,12 @@ export async function runAgyQuotaCli(argv, deps = {}) {
         ...bundle.roster,
         activeAccountId: target.id,
         selectedAccountId: target.id,
+        nativeActiveAccountId: target.id,
+        nativeDrifted: false,
+        currentAccount: bundle.roster.currentAccount ? { ...bundle.roster.currentAccount, unread: false } : null,
         accounts: (bundle.roster.accounts ?? []).map((a) => ({ ...a, active: a.id === target.id }))
       }
-      liveAfter = await fetchLiveActiveQuota(customDeps)
+      liveAfter = await fetchLiveActiveQuota(customDeps, updatedRoster)
       updateCacheWithLiveReading(bundle.cache, updatedRoster, liveAfter, nowMs)
       await writeJsonAtomic(bundle.storagePath, { ...bundle.rawStorage, [STORAGE_CACHE_KEY]: bundle.cache })
     }

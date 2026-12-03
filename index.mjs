@@ -265,20 +265,35 @@ function accountLabel(row, index) {
 export function parseAntigravityAccountList(payload) {
   const root = payload && typeof payload === 'object' && payload.result && typeof payload.result === 'object' ? payload.result : payload
   const rows = root && Array.isArray(root.accounts) ? root.accounts : []
-  const activeAccountId =
-    root && typeof root.activeAccountId === 'string'
-      ? root.activeAccountId
-      : root && typeof root.selectedAccountId === 'string'
-        ? root.selectedAccountId
-        : null
-  const selectedAccountId = root && typeof root.selectedAccountId === 'string' ? root.selectedAccountId : activeAccountId
+  const hasNativeActiveField = Boolean(
+    root && typeof root === 'object' && Object.prototype.hasOwnProperty.call(root, 'activeAccountId')
+  )
+  const nativeActiveAccountId =
+    root && typeof root.activeAccountId === 'string' && root.activeAccountId.trim().length > 0
+      ? root.activeAccountId.trim()
+      : null
+  const rawSelectedAccountId =
+    root && typeof root.selectedAccountId === 'string' && root.selectedAccountId.trim().length > 0
+      ? root.selectedAccountId.trim()
+      : null
+  const restoresSelectionAtLaunch = root?.restoresSelectionAtLaunch === true
   const currentAccount =
     root && root.currentAccount && typeof root.currentAccount === 'object'
       ? {
           email: normalizeEmail(root.currentAccount.email),
-          subject: normalizeSubject(root.currentAccount.subject)
+          subject: normalizeSubject(root.currentAccount.subject),
+          identityKnown: root.currentAccount.identityKnown === true,
+          unread: root.currentAccount.unread === true
         }
       : null
+  const activeAccountId =
+    restoresSelectionAtLaunch && rawSelectedAccountId
+      ? rawSelectedAccountId
+      : nativeActiveAccountId ?? rawSelectedAccountId
+  const selectedAccountId = rawSelectedAccountId ?? activeAccountId
+  const nativeDrifted =
+    currentAccount?.unread === true ||
+    (rawSelectedAccountId !== null && hasNativeActiveField && nativeActiveAccountId !== rawSelectedAccountId)
   const accounts = []
   for (const row of rows) {
     if (!row || typeof row.id !== 'string' || row.id.length === 0) {
@@ -294,7 +309,65 @@ export function parseAntigravityAccountList(payload) {
     })
   }
   accounts.sort((left, right) => Number(right.active) - Number(left.active))
-  return { accounts, activeAccountId, selectedAccountId, currentAccount }
+  return {
+    accounts,
+    activeAccountId,
+    selectedAccountId,
+    nativeActiveAccountId,
+    hasNativeActiveField,
+    restoresSelectionAtLaunch,
+    nativeDrifted,
+    currentAccount
+  }
+}
+
+/**
+ * Determine whether the native agy Keychain/file login is unverified or points to a different
+ * account than Orca's selected account (e.g. an older long-running `agy acp` process refreshed
+ * its OAuth token and overwrote macOS Keychain).
+ */
+export function inspectRosterDrift(roster) {
+  if (!roster || typeof roster !== 'object') {
+    return { drifted: false, nativeActiveAccountId: null, selectedAccountId: null, unread: false }
+  }
+  const hasExplicitNativeFlag = Object.prototype.hasOwnProperty.call(roster, 'hasNativeActiveField')
+  const hasNativeField = hasExplicitNativeFlag
+    ? roster.hasNativeActiveField === true
+    : Object.prototype.hasOwnProperty.call(roster, 'activeAccountId')
+  const nativeActiveAccountId = Object.prototype.hasOwnProperty.call(roster, 'nativeActiveAccountId')
+    ? typeof roster.nativeActiveAccountId === 'string' && roster.nativeActiveAccountId.trim().length > 0
+      ? roster.nativeActiveAccountId.trim()
+      : null
+    : typeof roster.activeAccountId === 'string' && roster.activeAccountId.trim().length > 0
+      ? roster.activeAccountId.trim()
+      : null
+  const selectedAccountId =
+    typeof roster.selectedAccountId === 'string' && roster.selectedAccountId.trim().length > 0
+      ? roster.selectedAccountId.trim()
+      : null
+  const unread = roster.currentAccount?.unread === true
+  const drifted =
+    roster.nativeDrifted === true ||
+    unread ||
+    (selectedAccountId !== null && hasNativeField && nativeActiveAccountId !== selectedAccountId)
+  return { drifted, nativeActiveAccountId, selectedAccountId, unread }
+}
+
+function credentialConflictsWithAccount(parsedCredential, account) {
+  if (!parsedCredential || !account) {
+    return false
+  }
+  const credSub = normalizeSubject(parsedCredential.subject)
+  const accSub = normalizeSubject(account.subject)
+  if (credSub && accSub && credSub !== accSub) {
+    return true
+  }
+  const credEmail = normalizeEmail(parsedCredential.email)?.toLowerCase() ?? null
+  const accEmail = normalizeEmail(account.email ?? account.label)?.toLowerCase() ?? null
+  if (credEmail && accEmail && credEmail !== accEmail) {
+    return true
+  }
+  return false
 }
 
 export function matchCredentialToAccount(credential, accounts = []) {
@@ -1033,7 +1106,16 @@ export function formatStatusBarState(
   if (!windows || windows.length === 0) {
     if (status === 'error') {
       const kind = lastError?.kind
-      const text = kind === 'signed_out' ? 'Agy 未登录' : kind === 'no_binary' ? 'Agy 未安装' : kind === 'prompt' ? 'Agy 停读' : 'Agy 失败'
+      const text =
+        kind === 'signed_out'
+          ? 'Agy 未登录'
+          : kind === 'no_binary'
+            ? 'Agy 未安装'
+            : kind === 'prompt'
+              ? 'Agy 停读'
+              : kind === 'account_drift'
+                ? 'Agy 串号防误读'
+                : 'Agy 失败'
       const tone = kind === 'signed_out' || kind === 'no_binary' ? 'neutral' : kind === 'prompt' ? 'danger' : 'warning'
       return {
         id: STATUS_BAR_ITEM_ID,
@@ -1805,6 +1887,34 @@ export function createAgyQuotaController(orca, options = {}) {
     return getPublicState()
   }
 
+  async function tryRefreshActiveInSandbox(targetAccount) {
+    if (!targetAccount || !targetAccount.id || targetAccount.id === 'current') {
+      return null
+    }
+    const savedCred = await loadCredential(targetAccount.id)
+    if (!savedCred) {
+      return null
+    }
+    let parsed
+    try {
+      parsed = parseNativeCredential(savedCred)
+    } catch {
+      return null
+    }
+    if (credentialConflictsWithAccount(parsed, targetAccount)) {
+      orca.log(`[agy-usage-status] skipped mismatched stored credential for active account (${targetAccount.id.slice(0, 8)})`)
+      return null
+    }
+    const sandboxResult = await fetchQuotaWithCredential(savedCred)
+    if (disposed) {
+      return null
+    }
+    if (sandboxResult.refreshedCredential) {
+      await saveCredential(targetAccount.id, sandboxResult.refreshedCredential).catch(() => {})
+    }
+    return { windows: Array.isArray(sandboxResult?.windows) ? sandboxResult.windows : [] }
+  }
+
   async function runRefresh(reason) {
     await loadConfig()
     await loadCache()
@@ -1837,26 +1947,102 @@ export function createAgyQuotaController(orca, options = {}) {
     }
     startPolling()
     const attemptIso = new Date(now()).toISOString()
-    const rosterPromise = Promise.resolve()
-      .then(() => fetchRoster())
-      .catch(() => lastRoster)
     try {
-      const quota = await fetchQuota()
-      const roster = await rosterPromise
+      let rosterBefore = lastRoster
+      let rosterBeforeLive = false
+      try {
+        rosterBefore = await fetchRoster()
+        rosterBeforeLive = true
+      } catch {
+        rosterBefore = lastRoster
+      }
       if (disposed) {
         return getPublicState()
       }
-      lastRoster = roster
+      lastRoster = rosterBefore
       migrateExtraAccountsIntoRoster()
-      const windows = Array.isArray(quota?.windows) ? quota.windows : []
-      if (windows.length === 0) {
-        throw makeSafeError('no_quota', 'agy did not report quota.')
-      }
-      const active = lastRoster.accounts.find((account) => account.active) ?? lastRoster.accounts[0] ?? {
+      let active = lastRoster.accounts.find((account) => account.active) ?? lastRoster.accounts[0] ?? {
         id: 'current',
         label: '当前登录',
         email: lastRoster.currentAccount?.email ?? null,
         subject: lastRoster.currentAccount?.subject ?? null
+      }
+      const hasSavedOrcaAccounts = Array.isArray(lastRoster.accounts) && lastRoster.accounts.length > 0
+      const driftBefore = inspectRosterDrift(lastRoster)
+      let windows = []
+
+      if (driftBefore.drifted) {
+        const sandbox = await tryRefreshActiveInSandbox(active)
+        if (disposed) {
+          return getPublicState()
+        }
+        if (sandbox && sandbox.windows.length > 0) {
+          windows = sandbox.windows
+          orca.log(`[agy-usage-status] native keychain drifted; refreshed selected account via sandbox (${active.id.slice(0, 8)})`)
+        } else if (sandbox) {
+          throw makeSafeError('no_quota', 'agy did not report quota.')
+        } else {
+          throw makeSafeError(
+            'account_drift',
+            '检测到本机 agy 钥匙串账号已偏移（可能被旧会话续期覆盖），已跳过读取以防串号。请点「一键同步」保存隔离令牌，或重新切换账号。'
+          )
+        }
+      } else {
+        const quota = await fetchQuota()
+        if (disposed) {
+          return getPublicState()
+        }
+        let nativeVerified = true
+        if (hasSavedOrcaAccounts && rosterBeforeLive) {
+          let rosterAfter = null
+          try {
+            rosterAfter = await fetchRoster()
+          } catch {
+            rosterAfter = null
+          }
+          if (disposed) {
+            return getPublicState()
+          }
+          if (rosterAfter) {
+            const driftAfter = inspectRosterDrift(rosterAfter)
+            const nativeChangedMidFetch =
+              driftAfter.drifted ||
+              (driftBefore.nativeActiveAccountId !== null &&
+                driftAfter.nativeActiveAccountId !== null &&
+                driftAfter.nativeActiveAccountId !== driftBefore.nativeActiveAccountId) ||
+              (active.id !== 'current' &&
+                driftAfter.nativeActiveAccountId !== null &&
+                driftAfter.nativeActiveAccountId !== active.id)
+            lastRoster = rosterAfter
+            migrateExtraAccountsIntoRoster()
+            active = lastRoster.accounts.find((account) => account.active) ?? active
+            if (nativeChangedMidFetch) {
+              nativeVerified = false
+              const sandbox = await tryRefreshActiveInSandbox(active)
+              if (disposed) {
+                return getPublicState()
+              }
+              if (sandbox && sandbox.windows.length > 0) {
+                windows = sandbox.windows
+                orca.log(`[agy-usage-status] native keychain changed mid-refresh; verified via sandbox (${active.id.slice(0, 8)})`)
+              } else if (sandbox) {
+                throw makeSafeError('no_quota', 'agy did not report quota.')
+              } else {
+                throw makeSafeError(
+                  'account_drift',
+                  '刷新过程中本机 agy 钥匙串账号发生变化（可能被旧会话续期覆盖），已放弃本次读数以防串号。请点「一键同步」保存隔离令牌，或重试。'
+                )
+              }
+            }
+          }
+        }
+        if (nativeVerified) {
+          windows = Array.isArray(quota?.windows) ? quota.windows : []
+        }
+      }
+
+      if (windows.length === 0) {
+        throw makeSafeError('no_quota', 'agy did not report quota.')
       }
       updateCachedAccountQuota(active, windows, attemptIso)
       await persistCache()
@@ -1950,6 +2136,22 @@ export function createAgyQuotaController(orca, options = {}) {
     const credential = await loadCredential(accountId)
     if (!credential) {
       updateCachedAccountError(target, 'no_credential', '未保存令牌，请点「授权」或「一键同步」')
+      await persistCache()
+      rebuildAccounts()
+      postStateToPanels()
+      return getPublicState()
+    }
+    try {
+      const parsedCred = parseNativeCredential(credential)
+      if (credentialConflictsWithAccount(parsedCred, target)) {
+        updateCachedAccountError(target, 'identity_mismatch', '保存的令牌与该账号身份不一致，请点「一键同步」重新捕获')
+        await persistCache()
+        rebuildAccounts()
+        postStateToPanels()
+        return getPublicState()
+      }
+    } catch {
+      updateCachedAccountError(target, 'invalid_credential', '保存的令牌格式无效，请重新授权或捕获')
       await persistCache()
       rebuildAccounts()
       postStateToPanels()
@@ -2116,13 +2318,24 @@ export function createAgyQuotaController(orca, options = {}) {
     let switchedAway = false
     let capturedCount = 0
     try {
-      // 1. Capture active account first without switching.
+      // 1. Capture active account first without switching, verifying Keychain has not drifted.
       if (active && (forceRecapture || !cache.credentialAccountIds.includes(active.id))) {
         try {
-          const cred = await readHostCredential()
-          if (cred) {
+          const activeDrifted = inspectRosterDrift(lastRoster).drifted
+          let cred = activeDrifted ? null : await readHostCredential()
+          if (cred && credentialConflictsWithAccount(cred, active)) {
+            cred = null
+          }
+          if (!cred) {
+            await selectOrcaAccount(active.id)
+            switchedAway = true
+            cred = await readHostCredential()
+          }
+          if (cred && !credentialConflictsWithAccount(cred, active) && (matchCredentialToAccount(cred, [active]) || (!active.subject && !active.email))) {
             await saveCredential(active.id, cred.contents)
             capturedCount += 1
+          } else if (cred) {
+            updateCachedAccountError(active, 'identity_mismatch', '读取到的凭证身份与目标账号不一致，已跳过')
           }
         } catch {
           // Keep going for other accounts.
