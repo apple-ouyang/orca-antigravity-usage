@@ -43,7 +43,21 @@ const PROXY_KEYS = ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY', 'http_
 const PROXY_PRESENT_KEYS = ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy']
 
 const SIGNED_OUT_PATTERN =
-  /not logged into antigravity|not logged in|not signed in|not authenticated|run agy login|sign in with `?agy`?|authentication required/i
+  /invalid_grant|not logged into antigravity|not logged in|not signed in|not authenticated|run agy login|sign in with `?agy`?|authentication required/i
+const MAX_UNUSABLE_SWITCH_HOPS = 8
+
+/** Login is dead when agy reports signed out or Google rejects the refresh token. Quota exhaustion is not this. */
+export function isAuthUnusable(error) {
+  if (!error || typeof error !== 'object') {
+    return false
+  }
+  const kind = typeof error.kind === 'string' ? error.kind : typeof error.code === 'string' ? error.code : ''
+  if (kind === 'signed_out') {
+    return true
+  }
+  const message = typeof error.message === 'string' ? error.message : ''
+  return SIGNED_OUT_PATTERN.test(`${kind}\n${message}`)
+}
 
 export function secretKeyForAccount(accountId) {
   return `${SECRET_CREDENTIAL_PREFIX}${accountId}`
@@ -1589,6 +1603,7 @@ export function createAgyQuotaController(orca, options = {}) {
     let recommendedSwitchAccountId = null
     let recommendedSwitchLabel = null
     let recommendedSwitchGeminiUsedPct = null
+    let recommendedSwitchBalancePct = null
     if (remoteModeState.mode === 'remote') {
       recommendedSwitchAccountId = remoteRecommendedSwitchAccountId
       recommendedSwitchLabel = remoteRecommendedSwitchLabel
@@ -1599,6 +1614,7 @@ export function createAgyQuotaController(orca, options = {}) {
         recommendedSwitchAccountId = best.candidate.id
         recommendedSwitchLabel = best.candidate.label
         recommendedSwitchGeminiUsedPct = best.geminiUsedPct
+        recommendedSwitchBalancePct = best.balancePct
       }
     }
     return {
@@ -1630,6 +1646,7 @@ export function createAgyQuotaController(orca, options = {}) {
       recommendedSwitchAccountId,
       recommendedSwitchLabel,
       recommendedSwitchGeminiUsedPct,
+      recommendedSwitchBalancePct,
       promptLatched,
       switchingAccountId,
       syncing: { ...syncing },
@@ -2600,7 +2617,55 @@ export function createAgyQuotaController(orca, options = {}) {
     if (opts.skipRefresh === true) {
       return getPublicState()
     }
-    return refresh({ reason: 'account-switch' })
+    // Call runRefresh directly. refresh() joins inFlightRefresh, and auto-switch
+    // invokes selectAccount from inside that same refresh.
+    const refreshed = await runRefresh(opts.reason ?? 'account-switch')
+    if (opts.skipUsableCheck === true || !isAuthUnusable(refreshed?.lastError)) {
+      if ((opts.hop ?? 0) > 0 && refreshed?.status === 'ok') {
+        await notifyAccountSwitch(`Antigravity 已切到可用账号`, `当前为 ${target.label}`)
+      }
+      return refreshed
+    }
+    return advancePastUnusableAccount(target, opts)
+  }
+
+  async function notifyAccountSwitch(title, body) {
+    await orca.host
+      .call('notifications.show', { title, body })
+      .catch(() => {})
+  }
+
+  async function advancePastUnusableAccount(failedTarget, opts = {}) {
+    const hop = (opts.hop ?? 0) + 1
+    const excluded = new Set(opts.excludeAccountIds ?? [])
+    excluded.add(failedTarget.id)
+    updateCachedAccountError(failedTarget, 'signed_out', '登录失效，已跳过')
+    await persistCache()
+    rebuildAccounts()
+    orca.log(`[agy-usage-status] switched account unusable (${failedTarget.id.slice(0, 8)}), trying next`)
+    await notifyAccountSwitch('Antigravity 账号登录失效', `${failedTarget.label} 无法登录，正在切下一个`)
+    if (hop >= MAX_UNUSABLE_SWITCH_HOPS) {
+      await notifyAccountSwitch('Antigravity 没有可登录的备用号', '连续多个账号无法登录，已停止自动切号')
+      return getPublicState()
+    }
+    const best = selectBestSwitchCandidate(rebuildAccounts(), {
+      nowMs: now(),
+      maxUsedPct: opts.maxUsedPct ?? 100,
+      allowUnread: opts.allowUnread === true,
+      excludeAccountIds: [...excluded],
+      currentAccountId: failedTarget.id
+    })
+    if (!best.candidate) {
+      await notifyAccountSwitch('Antigravity 没有可登录的备用号', `${failedTarget.label} 无法登录，切号池里没有下一个`)
+      return getPublicState()
+    }
+    return selectAccount(best.candidate.id, {
+      ...opts,
+      hop,
+      excludeAccountIds: [...excluded],
+      skipRefresh: false,
+      skipUsableCheck: false
+    })
   }
 
   async function setAccountSwitchPool({ accountId, enabled } = {}) {
@@ -2801,14 +2866,23 @@ export function createAgyQuotaController(orca, options = {}) {
     orca.log(
       `[agy-usage-status] auto-switching account (${best.candidate.id.slice(0, 8)}, trigger=${geminiSummary.maxUsedPct}%)`
     )
-    await selectAccount(best.candidate.id, { skipRefresh: true })
-    await orca.host
-      .call('notifications.show', {
-        title: 'Antigravity 已自动切号',
-        body: `当前账号 Gemini 已用 ${geminiSummary.maxUsedPct}%，已切换至 ${best.candidate.label}（对新开 agy 会话生效）`
-      })
-      .catch(() => {})
-    await runRefresh('auto-switch')
+    const result = await selectAccount(best.candidate.id, {
+      reason: 'auto-switch',
+      maxUsedPct: config.autoSwitchThresholdPercent,
+      allowUnread: false,
+      excludeAccountIds: [...recentAutoSwitchFromIds]
+    })
+    const landed = result.accounts?.find((account) => account.active) ?? null
+    if (result.status === 'ok' && landed) {
+      lastAutoSwitch.toId = landed.id
+      lastAutoSwitch.toLabel = landed.label
+      if (landed.id === best.candidate.id) {
+        await notifyAccountSwitch(
+          'Antigravity 已自动切号',
+          `当前账号 Gemini 已用 ${geminiSummary.maxUsedPct}%，已切换至 ${landed.label}（对新开 agy 会话生效）`
+        )
+      }
+    }
     return lastAutoSwitch
   }
 

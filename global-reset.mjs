@@ -393,14 +393,52 @@ export function planPriorityScore(plan) {
   return 15
 }
 
+function isWeeklyOpusWindow(window) {
+  if (!window || window.window !== 'weekly' || isGeminiWindow(window)) {
+    return false
+  }
+  const id = typeof window.id === 'string' ? window.id.toLowerCase() : ''
+  const group = typeof window.group === 'string' ? window.group.toLowerCase() : ''
+  return id.startsWith('3p-') || group.includes('claude') || group.includes('gpt')
+}
+
+function weeklyRemainingPct(windows, kind, nowMs) {
+  const matches = (Array.isArray(windows) ? windows : []).filter((window) =>
+    kind === 'gemini' ? window?.window === 'weekly' && isGeminiWindow(window) : isWeeklyOpusWindow(window)
+  )
+  let remaining = null
+  for (const window of matches) {
+    const used = effectiveWindowUsedPct(window, nowMs, true)
+    if (used === null) {
+      continue
+    }
+    const left = Math.min(100, Math.max(0, 100 - used))
+    remaining = remaining === null ? left : Math.min(remaining, left)
+  }
+  return remaining === null ? 0 : remaining
+}
+
+/** Weekly Gemini and Opus (Claude/GPT) remaining. Five-hour windows are ignored. Missing side is 0. */
+export function weeklySwitchBalance(windows, nowMs = Date.now()) {
+  const geminiRemaining = weeklyRemainingPct(windows, 'gemini', nowMs)
+  const opusRemaining = weeklyRemainingPct(windows, 'opus', nowMs)
+  return {
+    geminiRemaining,
+    opusRemaining,
+    score: Math.min(geminiRemaining, opusRemaining)
+  }
+}
+
 /**
  * Select the best eligible Orca Antigravity account from the switch pool.
+ * Score is the smaller of weekly Gemini remaining and weekly Opus remaining.
+ * Ties go to more Opus remaining, then more Gemini remaining.
+ * A score of 0 is not a candidate. Five-hour windows do not affect the score.
  * Excluded (`inSwitchPool === false`), local-only, active, and expired accounts are never selected.
+ * `options.maxUsedPct` is the auto-switch trigger on the active account and does not filter destinations.
  */
 export function selectBestSwitchCandidate(accounts = [], options = {}) {
   const nowMs = typeof options.nowMs === 'number' && Number.isFinite(options.nowMs) ? options.nowMs : Date.now()
-  const maxUsedPct =
-    typeof options.maxUsedPct === 'number' && Number.isFinite(options.maxUsedPct) ? options.maxUsedPct : 100
   const allowUnread = options.allowUnread === true
   const currentAccountId = typeof options.currentAccountId === 'string' ? options.currentAccountId : null
   const excluded = new Set(Array.isArray(options.excludeAccountIds) ? options.excludeAccountIds : [])
@@ -422,28 +460,28 @@ export function selectBestSwitchCandidate(accounts = [], options = {}) {
     if (isAccountExpired(account, nowMs)) {
       continue
     }
-    const summary = computeGeminiUsageSummary(account.windows, nowMs, true)
-    if (summary.hasGemini) {
-      if (summary.maxUsedPct >= maxUsedPct) {
-        continue
-      }
+    const balance = weeklySwitchBalance(account.windows, nowMs)
+    const knownWeekly = (Array.isArray(account.windows) ? account.windows : []).some(
+      (window) => (window?.window === 'weekly' && isGeminiWindow(window)) || isWeeklyOpusWindow(window)
+    )
+    if (balance.score > 0) {
       scored.push({
         account,
         hasQuota: true,
-        geminiUsedPct: summary.maxUsedPct,
-        geminiWeeklyUsedPct: summary.weeklyUsedPct ?? summary.maxUsedPct,
-        thirdPartyUsedPct: summary.thirdPartyMaxUsedPct ?? 0,
-        planScore: planPriorityScore(account.plan),
+        balance: balance.score,
+        opusRemaining: balance.opusRemaining,
+        geminiRemaining: balance.geminiRemaining,
+        geminiUsedPct: 100 - balance.geminiRemaining,
         updatedTs: account.updatedAt ? Date.parse(account.updatedAt) || 0 : 0
       })
-    } else if (allowUnread) {
+    } else if (allowUnread && !knownWeekly) {
       scored.push({
         account,
         hasQuota: false,
-        geminiUsedPct: 101,
-        geminiWeeklyUsedPct: 101,
-        thirdPartyUsedPct: 101,
-        planScore: planPriorityScore(account.plan),
+        balance: -1,
+        opusRemaining: -1,
+        geminiRemaining: -1,
+        geminiUsedPct: null,
         updatedTs: account.updatedAt ? Date.parse(account.updatedAt) || 0 : 0
       })
     }
@@ -451,19 +489,19 @@ export function selectBestSwitchCandidate(accounts = [], options = {}) {
 
   scored.sort((a, b) => {
     if (a.hasQuota !== b.hasQuota) return Number(b.hasQuota) - Number(a.hasQuota)
-    if (a.geminiUsedPct !== b.geminiUsedPct) return a.geminiUsedPct - b.geminiUsedPct
-    if (a.geminiWeeklyUsedPct !== b.geminiWeeklyUsedPct) return a.geminiWeeklyUsedPct - b.geminiWeeklyUsedPct
-    if (a.planScore !== b.planScore) return b.planScore - a.planScore
-    if (a.thirdPartyUsedPct !== b.thirdPartyUsedPct) return a.thirdPartyUsedPct - b.thirdPartyUsedPct
+    if (a.balance !== b.balance) return b.balance - a.balance
+    if (a.opusRemaining !== b.opusRemaining) return b.opusRemaining - a.opusRemaining
+    if (a.geminiRemaining !== b.geminiRemaining) return b.geminiRemaining - a.geminiRemaining
     return b.updatedTs - a.updatedTs
   })
 
   if (scored.length === 0) {
-    return { candidate: null, eligibleCount: 0, geminiUsedPct: null }
+    return { candidate: null, eligibleCount: 0, geminiUsedPct: null, balancePct: null }
   }
   return {
     candidate: scored[0].account,
     eligibleCount: scored.length,
-    geminiUsedPct: scored[0].hasQuota ? scored[0].geminiUsedPct : null
+    geminiUsedPct: scored[0].geminiUsedPct,
+    balancePct: scored[0].hasQuota ? scored[0].balance : null
   }
 }

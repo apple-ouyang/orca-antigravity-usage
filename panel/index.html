@@ -1098,6 +1098,8 @@
             state && typeof state.recommendedSwitchGeminiUsedPct === 'number'
               ? state.recommendedSwitchGeminiUsedPct
               : null
+          var recBalancePct =
+            state && typeof state.recommendedSwitchBalancePct === 'number' ? state.recommendedSwitchBalancePct : null
           var resetChecking = state && state.resetChecking === true
           var lastGlobalReset = state && state.lastGlobalReset ? state.lastGlobalReset : null
 
@@ -1138,10 +1140,18 @@
             ? zh
               ? '一键切到 ' +
                 (recLabel || '备用号') +
-                (recGeminiPct !== null ? '（Gemini ' + recGeminiPct + '% 已用）' : '（未读取额度）')
+                (recBalancePct !== null
+                  ? '（每周综合剩余 ' + recBalancePct + '%）'
+                  : recGeminiPct !== null
+                    ? '（Gemini 每周 ' + recGeminiPct + '% 已用）'
+                    : '（未读取额度）')
               : 'Switch to ' +
                 (recLabel || 'next account') +
-                (recGeminiPct !== null ? ' (Gemini ' + recGeminiPct + '% used)' : ' (quota unread)')
+                (recBalancePct !== null
+                  ? ' (weekly balance ' + recBalancePct + '% left)'
+                  : recGeminiPct !== null
+                    ? ' (Gemini weekly ' + recGeminiPct + '% used)'
+                    : ' (quota unread)')
             : zh
               ? '切号池中暂无可用备用账号'
               : 'No eligible backup account in switch pool'
