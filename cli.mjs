@@ -22,6 +22,7 @@ import {
   listAntigravityAccounts,
   loadProxyAssignments,
   mergeAccountsWithCache,
+  isAuthUnusable,
   readAgyQuota,
   sanitizeStoredCache
 } from './index.mjs'
@@ -323,6 +324,114 @@ function usageText() {
   ].join('\n')
 }
 
+async function probeActiveLogin(deps) {
+  const readQuota = deps.readQuota ?? readAgyQuota
+  try {
+    const result = await readQuota({ env: deps.env, home: deps.home })
+    const windows = Array.isArray(result?.windows) ? result.windows : null
+    if (result?.kind && result.kind !== 'ok') {
+      const error = new Error(result.message || `Failed to read Antigravity quota (${result.kind})`)
+      error.kind = result.kind
+      throw error
+    }
+    if (!windows || windows.length === 0) {
+      const error = new Error('agy did not report quota.')
+      error.kind = 'no_quota'
+      throw error
+    }
+    return { ok: true, windows }
+  } catch (error) {
+    return { ok: false, error }
+  }
+}
+
+async function switchUntilLoginWorks({ bundle, customDeps, view, target, nowMs, maxUsedPct, allowUnread, refresh }) {
+  const excluded = new Set()
+  const skipped = []
+  const select = customDeps.selectAccount ?? ((id) => selectOrcaAntigravityAccount(id, { env: customDeps.env }))
+  let current = target
+  let activeId = view.activeRow?.id ?? null
+  const startedId = activeId
+
+  for (let hop = 0; hop < 8 && current; hop += 1) {
+    if (current.id !== activeId) {
+      await select(current.id, { env: customDeps.env })
+      activeId = current.id
+    }
+    const probe = await probeActiveLogin(customDeps)
+    if (probe.ok) {
+      let toAccount = sanitizeAccountForOutput({ ...current, active: true, windows: probe.windows }, nowMs)
+      if (refresh) {
+        const updatedRoster = {
+          ...bundle.roster,
+          activeAccountId: current.id,
+          selectedAccountId: current.id,
+          nativeActiveAccountId: current.id,
+          nativeDrifted: false,
+          currentAccount: bundle.roster.currentAccount ? { ...bundle.roster.currentAccount, unread: false } : null,
+          accounts: (bundle.roster.accounts ?? []).map((account) => ({ ...account, active: account.id === current.id }))
+        }
+        const liveAfter = { windows: probe.windows }
+        updateCacheWithLiveReading(bundle.cache, updatedRoster, liveAfter, nowMs)
+        await writeJsonAtomic(bundle.storagePath, { ...bundle.rawStorage, [STORAGE_CACHE_KEY]: bundle.cache })
+        toAccount = sanitizeAccountForOutput(
+          { ...current, active: true, windows: probe.windows, updatedAt: new Date(nowMs).toISOString() },
+          nowMs
+        )
+      }
+      return {
+        usable: true,
+        switched: current.id !== startedId,
+        skipped,
+        toAccount
+      }
+    }
+    if (!isAuthUnusable(probe.error)) {
+      return {
+        usable: false,
+        switched: current.id !== startedId,
+        skipped,
+        toAccount: sanitizeAccountForOutput({ ...current, active: true }, nowMs),
+        error: probe.error?.kind || probe.error?.code || 'verify_failed',
+        message: probe.error instanceof Error ? probe.error.message : 'Could not verify the Antigravity login'
+      }
+    }
+    skipped.push({ id: current.id, email: current.email ?? current.label ?? null })
+    excluded.add(current.id)
+    const rows = buildAccountsView(bundle, null, { nowMs, maxUsedPct, allowUnread }).rows.map((row) => ({
+      ...row,
+      active: row.id === current.id
+    }))
+    const best = selectBestSwitchCandidate(rows, {
+      nowMs,
+      maxUsedPct: maxUsedPct ?? 100,
+      allowUnread,
+      excludeAccountIds: [...excluded],
+      currentAccountId: current.id
+    })
+    if (!best.candidate) {
+      return {
+        usable: false,
+        switched: current.id !== startedId,
+        skipped,
+        toAccount: sanitizeAccountForOutput({ ...current, active: true }, nowMs),
+        error: 'no_usable_account',
+        message: 'No further pooled account could be verified'
+      }
+    }
+    current = best.candidate
+  }
+
+  return {
+    usable: false,
+    switched: activeId !== startedId,
+    skipped,
+    toAccount: current ? sanitizeAccountForOutput({ ...current, active: true }, nowMs) : null,
+    error: 'no_usable_account',
+    message: 'Stopped after too many unusable Antigravity accounts'
+  }
+}
+
 export async function runAgyQuotaCli(argv, deps = {}) {
   const { command, args, flags } = parseCliArgs(argv)
   const nowMs = (deps.now ?? Date.now)()
@@ -520,44 +629,44 @@ export async function runAgyQuotaCli(argv, deps = {}) {
       return { exitCode: 0, payload, text: asJson ? JSON.stringify(payload, null, 2) : `Dry-run: would switch to ${target.email}` }
     }
 
-    if (target.id !== view.activeRow?.id) {
-      await (customDeps.selectAccount ?? selectOrcaAntigravityAccount)(target.id, { env: customDeps.env })
-    }
-
-    let liveAfter = null
-    if (flags.refresh === true) {
-      const updatedRoster = {
-        ...bundle.roster,
-        activeAccountId: target.id,
-        selectedAccountId: target.id,
-        nativeActiveAccountId: target.id,
-        nativeDrifted: false,
-        currentAccount: bundle.roster.currentAccount ? { ...bundle.roster.currentAccount, unread: false } : null,
-        accounts: (bundle.roster.accounts ?? []).map((a) => ({ ...a, active: a.id === target.id }))
-      }
-      liveAfter = await fetchLiveActiveQuota(customDeps, updatedRoster)
-      updateCacheWithLiveReading(bundle.cache, updatedRoster, liveAfter, nowMs)
-      await writeJsonAtomic(bundle.storagePath, { ...bundle.rawStorage, [STORAGE_CACHE_KEY]: bundle.cache })
-    }
+    const landed = await switchUntilLoginWorks({
+      bundle,
+      customDeps,
+      view,
+      target,
+      nowMs,
+      maxUsedPct: maxUsedPct ?? view.thresholdPct,
+      allowUnread: flags['allow-unread'] === true,
+      refresh: flags.refresh === true
+    })
 
     const restarted = await (customDeps.restartPlugin ?? defaultRestartPlugin)(customDeps)
     const payload = {
-      ok: true,
+      ok: landed.usable,
       command,
-      switched: target.id !== view.activeRow?.id,
+      switched: landed.switched,
+      usable: landed.usable,
+      skipped: landed.skipped,
       resetApplied,
       resetAffectedAccountIds: resetAffected,
       restartedPlugin: restarted,
       fromAccount: sanitizeAccountForOutput(view.activeRow, nowMs),
-      toAccount: liveAfter
-        ? sanitizeAccountForOutput({ ...target, active: true, windows: liveAfter.windows, updatedAt: new Date(nowMs).toISOString() }, nowMs)
-        : sanitizeAccountForOutput({ ...target, active: true }, nowMs),
-      note: 'Host default Antigravity account updated for new agy/Orca launches; relaunch exhausted worktree sessions via `orca agent launch`.'
+      toAccount: landed.toAccount,
+      error: landed.usable ? undefined : landed.error,
+      message: landed.usable ? undefined : landed.message,
+      note: landed.usable
+        ? 'Host default Antigravity account updated for new agy/Orca launches; relaunch exhausted worktree sessions via `orca agent launch`.'
+        : 'Switched accounts were not logged in. No further pooled account could be verified.'
     }
+    const skipNote = landed.skipped.length > 0 ? ` skipped ${landed.skipped.map((row) => row.email ?? row.id).join(', ')}.` : ''
     return {
-      exitCode: 0,
+      exitCode: landed.usable ? 0 : 2,
       payload,
-      text: asJson ? JSON.stringify(payload, null, 2) : `Switched Antigravity account -> ${target.email ?? target.id}`
+      text: asJson
+        ? JSON.stringify(payload, null, 2)
+        : landed.usable
+          ? `Switched Antigravity account -> ${landed.toAccount?.email ?? landed.toAccount?.id}${skipNote}`
+          : `No usable Antigravity account.${skipNote}`
     }
   }
 
