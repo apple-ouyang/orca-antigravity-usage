@@ -5,6 +5,8 @@ export const DEFAULT_GLOBAL_RESET_FEED_URL = 'https://resetgemini.com/rss.xml'
 export const DEFAULT_AUTO_SWITCH_THRESHOLD_PERCENT = 98
 export const DEFAULT_AUTO_SWITCH_COOLDOWN_MS = 5 * 60_000
 export const DEFAULT_RESET_FEED_POLL_MS = 15 * 60_000
+/** A weekly 0% older than this is unknown, not a full window. */
+export const SWITCH_READING_MAX_AGE_MS = 6 * 60 * 60 * 1000
 const EARLIEST_VALID_RESET_MS = Date.UTC(2020, 0, 1)
 const RESET_FEED_TIMEOUT_MS = 12_000
 const RESET_FEED_MAX_BYTES = 256 * 1024
@@ -403,13 +405,39 @@ function isWeeklyOpusWindow(window) {
   return id.startsWith('3p-') || group.includes('claude') || group.includes('gpt')
 }
 
-function weeklyRemainingPct(windows, kind, nowMs) {
+function readingIsFresh(updatedAtMs, nowMs) {
+  return Number.isFinite(updatedAtMs) && updatedAtMs <= nowMs && nowMs - updatedAtMs <= SWITCH_READING_MAX_AGE_MS
+}
+
+/**
+ * Used percent for switch scoring.
+ * A fresh reading is trusted. A stale non-zero reading still counts, because it cannot look empty.
+ * A stale 0% is unknown, unless this window was cleared by a global reset (`globalResetAt`).
+ */
+function switchWindowUsedPct(window, nowMs, updatedAtMs) {
+  const used = effectiveWindowUsedPct(window, nowMs, true)
+  if (used === null) {
+    return null
+  }
+  if (readingIsFresh(updatedAtMs, nowMs)) {
+    return used
+  }
+  if (typeof window?.globalResetAt === 'string' && window.globalResetAt.length > 0) {
+    return used
+  }
+  if (used === 0) {
+    return null
+  }
+  return used
+}
+
+function weeklyRemainingPct(windows, kind, nowMs, updatedAtMs) {
   const matches = (Array.isArray(windows) ? windows : []).filter((window) =>
     kind === 'gemini' ? window?.window === 'weekly' && isGeminiWindow(window) : isWeeklyOpusWindow(window)
   )
   let remaining = null
   for (const window of matches) {
-    const used = effectiveWindowUsedPct(window, nowMs, true)
+    const used = switchWindowUsedPct(window, nowMs, updatedAtMs)
     if (used === null) {
       continue
     }
@@ -420,9 +448,11 @@ function weeklyRemainingPct(windows, kind, nowMs) {
 }
 
 /** Weekly Gemini and Opus (Claude/GPT) remaining. Five-hour windows are ignored. Missing side is 0. */
-export function weeklySwitchBalance(windows, nowMs = Date.now()) {
-  const geminiRemaining = weeklyRemainingPct(windows, 'gemini', nowMs)
-  const opusRemaining = weeklyRemainingPct(windows, 'opus', nowMs)
+export function weeklySwitchBalance(windows, nowMs = Date.now(), updatedAt = null) {
+  const updatedAtMs =
+    typeof updatedAt === 'number' ? updatedAt : typeof updatedAt === 'string' ? Date.parse(updatedAt) : Number.NaN
+  const geminiRemaining = weeklyRemainingPct(windows, 'gemini', nowMs, updatedAtMs)
+  const opusRemaining = weeklyRemainingPct(windows, 'opus', nowMs, updatedAtMs)
   return {
     geminiRemaining,
     opusRemaining,
@@ -430,9 +460,9 @@ export function weeklySwitchBalance(windows, nowMs = Date.now()) {
   }
 }
 
-/** Sign-in failure or a Terms-of-Service block. Visible, but not a switch target. */
+/** Sign-in failure, an empty quota read, or a Terms-of-Service block. Visible, but not a switch target. */
 export function isCachedSwitchBlocked(account) {
-  return isCachedLoginDead(account) || isTosDisabled(account?.lastError)
+  return isCachedLoginDead(account) || account?.lastError?.kind === 'no_quota' || isTosDisabled(account?.lastError)
 }
 
 /** Saved sign-in failure. These accounts stay visible but are not switch targets until a later refresh clears the error. */
@@ -451,6 +481,7 @@ export function isCachedLoginDead(account) {
  * Score is the smaller of weekly Gemini remaining and weekly Opus remaining.
  * Ties go to more Opus remaining, then more Gemini remaining.
  * A score of 0 is not a candidate. Five-hour windows do not affect the score.
+ * A weekly 0% older than 6 hours is unknown and does not count as a full window. A `globalResetAt` mark still counts.
  * Excluded (`inSwitchPool === false`), local-only, active, expired, signed-out, and Terms-of-Service disabled accounts are never selected.
  * `options.maxUsedPct` is the auto-switch trigger on the active account and does not filter destinations.
  */
@@ -477,7 +508,7 @@ export function selectBestSwitchCandidate(accounts = [], options = {}) {
     if (isAccountExpired(account, nowMs) || isCachedSwitchBlocked(account)) {
       continue
     }
-    const balance = weeklySwitchBalance(account.windows, nowMs)
+    const balance = weeklySwitchBalance(account.windows, nowMs, account.updatedAt)
     const knownWeekly = (Array.isArray(account.windows) ? account.windows : []).some(
       (window) => (window?.window === 'weekly' && isGeminiWindow(window)) || isWeeklyOpusWindow(window)
     )

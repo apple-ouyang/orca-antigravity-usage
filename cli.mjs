@@ -19,6 +19,7 @@ import {
   STORAGE_CACHE_KEY,
   findAgyBinary,
   inspectRosterDrift,
+  quotaReadingMatchesAccount,
   listAntigravityAccounts,
   loadProxyAssignments,
   mergeAccountsWithCache,
@@ -346,6 +347,23 @@ async function probeActiveLogin(deps) {
   }
 }
 
+function confirmedOtherAccount(roster, accountId) {
+  if (!roster || typeof accountId !== 'string') {
+    return false
+  }
+  const otherId = inspectRosterDrift(roster).nativeActiveAccountId
+  if (!otherId || otherId === accountId) {
+    return false
+  }
+  const current = roster.currentAccount
+  return (
+    current?.identityKnown === true &&
+    current?.unread !== true &&
+    typeof current.email === 'string' &&
+    current.email.trim().length > 0
+  )
+}
+
 async function switchUntilLoginWorks({ bundle, customDeps, view, target, nowMs, maxUsedPct, allowUnread, refresh }) {
   const excluded = new Set()
   const skipped = []
@@ -360,20 +378,19 @@ async function switchUntilLoginWorks({ bundle, customDeps, view, target, nowMs, 
       activeId = current.id
     }
     const probe = await probeActiveLogin(customDeps)
+    let rosterAfter = null
+    try {
+      rosterAfter = customDeps.listRoster
+        ? await customDeps.listRoster()
+        : await listAntigravityAccounts({ runOrca: customDeps.runOrca, env: customDeps.env })
+    } catch {
+      rosterAfter = null
+    }
+    const identityConfirmed = quotaReadingMatchesAccount(rosterAfter, current.id)
     if (probe.ok) {
-      let toAccount = sanitizeAccountForOutput({ ...current, active: true, windows: probe.windows }, nowMs)
-      if (refresh) {
-        const updatedRoster = {
-          ...bundle.roster,
-          activeAccountId: current.id,
-          selectedAccountId: current.id,
-          nativeActiveAccountId: current.id,
-          nativeDrifted: false,
-          currentAccount: bundle.roster.currentAccount ? { ...bundle.roster.currentAccount, unread: false } : null,
-          accounts: (bundle.roster.accounts ?? []).map((account) => ({ ...account, active: account.id === current.id }))
-        }
-        const liveAfter = { windows: probe.windows }
-        updateCacheWithLiveReading(bundle.cache, updatedRoster, liveAfter, nowMs)
+      let toAccount = sanitizeAccountForOutput({ ...current, active: true }, nowMs)
+      if (refresh && identityConfirmed) {
+        updateCacheWithLiveReading(bundle.cache, rosterAfter, { windows: probe.windows }, nowMs)
         await writeJsonAtomic(bundle.storagePath, { ...bundle.rawStorage, [STORAGE_CACHE_KEY]: bundle.cache })
         toAccount = sanitizeAccountForOutput(
           { ...current, active: true, windows: probe.windows, updatedAt: new Date(nowMs).toISOString() },
@@ -384,8 +401,23 @@ async function switchUntilLoginWorks({ bundle, customDeps, view, target, nowMs, 
         usable: true,
         switched: current.id !== startedId,
         skipped,
+        quotaAttributed: identityConfirmed,
         toAccount
       }
+    }
+    if ((isAuthUnusable(probe.error) || isTosDisabled(probe.error)) && !confirmedOtherAccount(rosterAfter, current.id)) {
+      const prev = bundle.cache.accounts?.[current.id] ?? {}
+      bundle.cache.accounts[current.id] = {
+        ...prev,
+        id: current.id,
+        label: current.label ?? prev.label ?? current.email ?? current.id,
+        email: current.email ?? prev.email ?? null,
+        lastError: {
+          kind: isTosDisabled(probe.error) ? 'tos_disabled' : 'signed_out',
+          message: (probe.error instanceof Error ? probe.error.message : '登录失效').slice(0, 240)
+        }
+      }
+      await writeJsonAtomic(bundle.storagePath, { ...bundle.rawStorage, [STORAGE_CACHE_KEY]: bundle.cache })
     }
     if (!isAuthUnusable(probe.error) && !isTosDisabled(probe.error)) {
       return {
@@ -647,6 +679,7 @@ export async function runAgyQuotaCli(argv, deps = {}) {
       command,
       switched: landed.switched,
       usable: landed.usable,
+      quotaAttributed: landed.quotaAttributed === true,
       skipped: landed.skipped,
       resetApplied,
       resetAffectedAccountIds: resetAffected,

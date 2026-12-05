@@ -1014,7 +1014,7 @@ test('public release manifest and subscription defaults contain no private paths
   const manifest = JSON.parse(readFileSync(join(PLUGIN_DIR, 'orca-plugin.json'), 'utf8'))
   assert.equal(manifest.manifestVersion, 2)
   assert.equal(manifest.id, 'antigravity-usage')
-  assert.equal(manifest.version, '1.2.7')
+  assert.equal(manifest.version, '1.2.8')
   assert.equal(manifest.publisher, undefined)
   assert.equal(manifest.license, 'MIT')
   assert.equal(manifest.icon, 'assets/icon.png')
@@ -1382,7 +1382,7 @@ test('weekly switch balance prefers 50/50 over 100 Gemini plus 20 Opus and ignor
     origin: 'orca',
     active: false,
     inSwitchPool: true,
-    updatedAt: '2026-12-04T00:00:00.000Z',
+    updatedAt: '2026-12-04T11:00:00.000Z',
     windows,
     ...extra
   })
@@ -1436,6 +1436,86 @@ test('weekly switch balance prefers 50/50 over 100 Gemini plus 20 Opus and ignor
   )
   assert.equal(skippedTos.candidate.id, 'live')
   assert.equal(skippedTos.eligibleCount, 1)
+
+  const skippedEmpty = selectBestSwitchCandidate(
+    [
+      account('empty-full', [weekly('gemini-weekly', 'Gemini', 0), weekly('3p-weekly', 'Claude/GPT', 0)], {
+        lastError: { kind: 'no_quota', message: '读不到额度' }
+      }),
+      account('live', [weekly('gemini-weekly', 'Gemini', 40), weekly('3p-weekly', 'Claude/GPT', 40)])
+    ],
+    { nowMs }
+  )
+  assert.equal(skippedEmpty.candidate.id, 'live')
+  assert.equal(skippedEmpty.eligibleCount, 1)
+})
+
+test('a weekly 0% older than 6 hours is not a full switch candidate', async () => {
+  const { selectBestSwitchCandidate, SWITCH_READING_MAX_AGE_MS } = await import('./global-reset.mjs')
+  const nowMs = Date.parse('2026-12-05T06:00:00.000Z')
+  const weekly = (id, group, usedPct, extra = {}) => ({
+    id,
+    group,
+    window: 'weekly',
+    usedPct,
+    resetsAt: '2026-12-10T00:00:00.000Z',
+    ...extra
+  })
+  const account = (id, updatedAt, windows) => ({
+    id,
+    origin: 'orca',
+    active: false,
+    inSwitchPool: true,
+    updatedAt,
+    windows
+  })
+  const freshAt = new Date(nowMs - 60 * 60 * 1000).toISOString()
+  const staleAt = new Date(nowMs - SWITCH_READING_MAX_AGE_MS - 1).toISOString()
+  const edgeAt = new Date(nowMs - SWITCH_READING_MAX_AGE_MS).toISOString()
+
+  const staleZero = selectBestSwitchCandidate(
+    [
+      account('stale-zero', staleAt, [weekly('gemini-weekly', 'Gemini', 0), weekly('3p-weekly', 'Claude/GPT', 0)]),
+      account('fresh-partial', freshAt, [weekly('gemini-weekly', 'Gemini', 40), weekly('3p-weekly', 'Claude/GPT', 40)])
+    ],
+    { nowMs }
+  )
+  assert.equal(staleZero.candidate.id, 'fresh-partial')
+  assert.equal(staleZero.eligibleCount, 1)
+
+  const freshZero = selectBestSwitchCandidate(
+    [
+      account('fresh-zero', freshAt, [weekly('gemini-weekly', 'Gemini', 0), weekly('3p-weekly', 'Claude/GPT', 0)]),
+      account('fresh-partial', freshAt, [weekly('gemini-weekly', 'Gemini', 40), weekly('3p-weekly', 'Claude/GPT', 40)])
+    ],
+    { nowMs }
+  )
+  assert.equal(freshZero.candidate.id, 'fresh-zero')
+
+  const edge = selectBestSwitchCandidate(
+    [account('edge-zero', edgeAt, [weekly('gemini-weekly', 'Gemini', 0), weekly('3p-weekly', 'Claude/GPT', 0)])],
+    { nowMs }
+  )
+  assert.equal(edge.candidate.id, 'edge-zero')
+
+  const staleNonZero = selectBestSwitchCandidate(
+    [account('stale-used', staleAt, [weekly('gemini-weekly', 'Gemini', 40), weekly('3p-weekly', 'Claude/GPT', 40)])],
+    { nowMs }
+  )
+  assert.equal(staleNonZero.candidate.id, 'stale-used')
+  assert.equal(staleNonZero.balancePct, 60)
+
+  const resetMark = selectBestSwitchCandidate(
+    [
+      account('reset-mark', staleAt, [
+        weekly('gemini-weekly', 'Gemini', 0, { resetsAt: null, globalResetAt: '2026-12-05T06:00:00.000Z' }),
+        weekly('3p-weekly', 'Claude/GPT', 40)
+      ])
+    ],
+    { nowMs }
+  )
+  assert.equal(resetMark.candidate.id, 'reset-mark')
+  assert.equal(resetMark.balancePct, 60)
 })
 
 test('signed-out account is listed immediately after the active account', async () => {
@@ -1920,7 +2000,7 @@ test('switch skips a dead login, notifies, and lands on the next pooled account'
         id: 'acc-dead',
         label: 'dead@example.com',
         email: 'dead@example.com',
-        updatedAt: '2026-12-03T12:00:00.000Z',
+        updatedAt: '2026-12-04T10:00:00.000Z',
         windows: [
           geminiWindow(0),
           { id: 'gemini-weekly', group: 'Gemini', groupShort: 'Gm', window: 'weekly', usedPct: 0, resetsAt: '2026-12-10T00:00:00.000Z' },
@@ -2036,7 +2116,7 @@ test('switch stops and notifies when every pooled login is dead', async () => {
       'acc-dead': {
         id: 'acc-dead',
         label: 'dead@example.com',
-        updatedAt: '2026-12-03T12:00:00.000Z',
+        updatedAt: '2026-12-04T10:00:00.000Z',
         windows: [
           { ...window },
           { id: 'gemini-weekly', group: 'Gemini', groupShort: 'Gm', window: 'weekly', usedPct: 0, resetsAt: '2026-12-10T00:00:00.000Z' },
@@ -2107,6 +2187,438 @@ test('switch stops and notifies when every pooled login is dead', async () => {
   assert.equal(after.accounts.find((account) => account.active).id, 'acc-dead')
   assert.ok(notifications.some((note) => note.title.includes('没有可登录的备用号')))
   controller.dispose()
+})
+
+test('signed-out active account switches away without waiting for 98% Gemini', async () => {
+  const { createAgyQuotaController } = await import('./index.mjs')
+  const notifications = []
+  const switched = []
+  let activeId = 'acc-bad'
+  const nowMs = Date.parse('2026-12-05T06:00:00.000Z')
+  const weekly = (id, group, usedPct) => ({
+    id,
+    group,
+    window: 'weekly',
+    usedPct,
+    resetsAt: '2026-12-10T00:00:00.000Z'
+  })
+  const storage = new Map()
+  storage.set('quotaCacheV1', {
+    version: 1,
+    accounts: {
+      'acc-bad': {
+        id: 'acc-bad',
+        label: 'bad@example.com',
+        email: 'bad@example.com',
+        updatedAt: '2026-12-05T05:00:00.000Z',
+        windows: [weekly('gemini-weekly', 'Gemini', 0), weekly('3p-weekly', 'Claude/GPT', 0)]
+      },
+      'acc-good': {
+        id: 'acc-good',
+        label: 'good@example.com',
+        email: 'good@example.com',
+        updatedAt: '2026-12-05T05:00:00.000Z',
+        windows: [weekly('gemini-weekly', 'Gemini', 40), weekly('3p-weekly', 'Claude/GPT', 40)]
+      }
+    },
+    extraAccounts: [],
+    credentialAccountIds: [],
+    accountMeta: {},
+    switchPoolDisabledIds: [],
+    autoSwitchOverride: true,
+    lastGlobalReset: null
+  })
+  const orca = {
+    log: () => {},
+    host: {
+      call: async (method, params) => {
+        if (method === 'settings.get') {
+          return { settings: { autoSwitchEnabled: true, autoSwitchThresholdPercent: 98, globalResetFeedEnabled: false } }
+        }
+        if (method === 'storage.get') return { value: storage.get(params.key) ?? null }
+        if (method === 'storage.set') {
+          storage.set(params.key, params.value)
+          return { ok: true }
+        }
+        if (method === 'notifications.show') {
+          notifications.push(params)
+          return { ok: true }
+        }
+        return { ok: true }
+      }
+    },
+    panels: { post: () => {} }
+  }
+  const controller = createAgyQuotaController(orca, {
+    now: () => nowMs,
+    hasLocalAgy: async () => true,
+    listPairedServers: () => [],
+    fetchRoster: async () => ({
+      activeAccountId: activeId,
+      selectedAccountId: activeId,
+      chatAgySignedOut: activeId === 'acc-bad',
+      accounts: [
+        { id: 'acc-bad', label: 'bad@example.com', email: 'bad@example.com', active: activeId === 'acc-bad', origin: 'orca' },
+        { id: 'acc-good', label: 'good@example.com', email: 'good@example.com', active: activeId === 'acc-good', origin: 'orca' }
+      ]
+    }),
+    selectOrcaAccount: async (id) => {
+      switched.push(id)
+      activeId = id
+    },
+    fetchQuota: async () => {
+      if (activeId === 'acc-bad') {
+        const error = new Error('token refresh failed: oauth2: "invalid_grant"')
+        error.kind = 'signed_out'
+        throw error
+      }
+      return { windows: [weekly('gemini-weekly', 'Gemini', 40), weekly('3p-weekly', 'Claude/GPT', 40)] }
+    },
+    loadSubscriptionLedger: () => new Map(),
+    setInterval: () => 1,
+    clearInterval: () => {}
+  })
+  await controller.hydrateFromCache()
+  const after = await controller.refresh({ reason: 'poll' })
+  assert.deepEqual(switched, ['acc-good'])
+  assert.equal(after.accounts.find((account) => account.active).id, 'acc-good')
+  assert.equal(after.accounts.find((account) => account.id === 'acc-bad').lastError.kind, 'signed_out')
+  assert.equal(after.accounts.find((account) => account.id === 'acc-good').lastError, null)
+  assert.ok(notifications.some((note) => note.title.includes('自动切号') && note.body.includes('登录失效')))
+  controller.dispose()
+})
+
+test('no quota on the active account auto-switches even when its cache still looks full', async () => {
+  const { createAgyQuotaController } = await import('./index.mjs')
+  const notifications = []
+  const switched = []
+  let activeId = 'acc-bad'
+  const nowMs = Date.parse('2026-12-05T08:00:00.000Z')
+  const weekly = (id, group, usedPct) => ({
+    id,
+    group,
+    window: 'weekly',
+    usedPct,
+    resetsAt: '2026-12-10T00:00:00.000Z'
+  })
+  const storage = new Map()
+  storage.set('quotaCacheV1', {
+    version: 1,
+    accounts: {
+      'acc-bad': {
+        id: 'acc-bad',
+        label: 'bad@example.com',
+        email: 'bad@example.com',
+        updatedAt: '2026-12-05T07:00:00.000Z',
+        windows: [weekly('gemini-weekly', 'Gemini', 0), weekly('3p-weekly', 'Claude/GPT', 0)]
+      },
+      'acc-good': {
+        id: 'acc-good',
+        label: 'good@example.com',
+        email: 'good@example.com',
+        updatedAt: '2026-12-05T07:00:00.000Z',
+        windows: [weekly('gemini-weekly', 'Gemini', 34), weekly('3p-weekly', 'Claude/GPT', 0)]
+      }
+    },
+    extraAccounts: [],
+    credentialAccountIds: [],
+    accountMeta: {},
+    switchPoolDisabledIds: [],
+    autoSwitchOverride: true,
+    lastGlobalReset: null
+  })
+  const orca = {
+    log: () => {},
+    host: {
+      call: async (method, params) => {
+        if (method === 'settings.get') {
+          return { settings: { autoSwitchEnabled: true, autoSwitchThresholdPercent: 98, globalResetFeedEnabled: false } }
+        }
+        if (method === 'storage.get') return { value: storage.get(params.key) ?? null }
+        if (method === 'storage.set') {
+          storage.set(params.key, params.value)
+          return { ok: true }
+        }
+        if (method === 'notifications.show') {
+          notifications.push(params)
+          return { ok: true }
+        }
+        return { ok: true }
+      }
+    },
+    panels: { post: () => {} }
+  }
+  const controller = createAgyQuotaController(orca, {
+    now: () => nowMs,
+    hasLocalAgy: async () => true,
+    listPairedServers: () => [],
+    fetchRoster: async () => ({
+      activeAccountId: activeId,
+      selectedAccountId: activeId,
+      accounts: [
+        { id: 'acc-bad', label: 'bad@example.com', email: 'bad@example.com', active: activeId === 'acc-bad', origin: 'orca' },
+        { id: 'acc-good', label: 'good@example.com', email: 'good@example.com', active: activeId === 'acc-good', origin: 'orca' }
+      ]
+    }),
+    selectOrcaAccount: async (id) => {
+      switched.push(id)
+      activeId = id
+    },
+    fetchQuota: async () => {
+      if (activeId === 'acc-bad') {
+        const error = new Error('agy did not report quota.')
+        error.kind = 'no_quota'
+        throw error
+      }
+      return { windows: [weekly('gemini-weekly', 'Gemini', 34), weekly('3p-weekly', 'Claude/GPT', 0)] }
+    },
+    loadSubscriptionLedger: () => new Map(),
+    setInterval: () => 1,
+    clearInterval: () => {}
+  })
+  await controller.hydrateFromCache()
+  const after = await controller.refresh({ reason: 'poll' })
+  assert.deepEqual(switched, ['acc-good'])
+  assert.equal(after.accounts.find((account) => account.active).id, 'acc-good')
+  assert.equal(after.accounts.find((account) => account.id === 'acc-bad').lastError.kind, 'no_quota')
+  assert.ok(notifications.some((note) => note.title.includes('自动切号') && note.body.includes('读不到额度')))
+  controller.dispose()
+})
+
+test('account drift with no saved reading auto-switches to a pooled account', async () => {
+  const { createAgyQuotaController } = await import('./index.mjs')
+  const switched = []
+  let activeId = 'acc-empty'
+  const nowMs = Date.parse('2026-12-05T08:00:00.000Z')
+  const weekly = (id, group, usedPct) => ({
+    id,
+    group,
+    window: 'weekly',
+    usedPct,
+    resetsAt: '2026-12-10T00:00:00.000Z'
+  })
+  const storage = new Map()
+  storage.set('quotaCacheV1', {
+    version: 1,
+    accounts: {
+      'acc-good': {
+        id: 'acc-good',
+        label: 'good@example.com',
+        email: 'good@example.com',
+        updatedAt: '2026-12-05T07:00:00.000Z',
+        windows: [weekly('gemini-weekly', 'Gemini', 32), weekly('3p-weekly', 'Claude/GPT', 0)]
+      }
+    },
+    extraAccounts: [],
+    credentialAccountIds: [],
+    accountMeta: {},
+    switchPoolDisabledIds: [],
+    autoSwitchOverride: true,
+    lastGlobalReset: null
+  })
+  const orca = {
+    log: () => {},
+    host: {
+      call: async (method, params) => {
+        if (method === 'settings.get') {
+          return { settings: { autoSwitchEnabled: true, autoSwitchThresholdPercent: 98, globalResetFeedEnabled: false } }
+        }
+        if (method === 'storage.get') return { value: storage.get(params.key) ?? null }
+        if (method === 'storage.set') {
+          storage.set(params.key, params.value)
+          return { ok: true }
+        }
+        if (method === 'notifications.show') return { ok: true }
+        return { ok: true }
+      }
+    },
+    panels: { post: () => {} }
+  }
+  const controller = createAgyQuotaController(orca, {
+    now: () => nowMs,
+    hasLocalAgy: async () => true,
+    listPairedServers: () => [],
+    fetchRoster: async () => ({
+      activeAccountId: activeId === 'acc-empty' ? null : activeId,
+      selectedAccountId: activeId,
+      nativeDrifted: activeId === 'acc-empty',
+      currentAccount: activeId === 'acc-empty' ? { email: null, identityKnown: false, unread: true } : { email: 'good@example.com', identityKnown: true, unread: false },
+      accounts: [
+        { id: 'acc-empty', label: 'empty@example.com', email: 'empty@example.com', active: activeId === 'acc-empty', origin: 'orca' },
+        { id: 'acc-good', label: 'good@example.com', email: 'good@example.com', active: activeId === 'acc-good', origin: 'orca' }
+      ]
+    }),
+    selectOrcaAccount: async (id) => {
+      switched.push(id)
+      activeId = id
+    },
+    fetchQuota: async () => ({ windows: [weekly('gemini-weekly', 'Gemini', 32), weekly('3p-weekly', 'Claude/GPT', 0)] }),
+    loadSubscriptionLedger: () => new Map(),
+    setInterval: () => 1,
+    clearInterval: () => {}
+  })
+  await controller.hydrateFromCache()
+  const after = await controller.refresh({ reason: 'poll' })
+  assert.deepEqual(switched, ['acc-good'])
+  assert.equal(after.status, 'ok')
+  assert.equal(after.accounts.find((account) => account.active).id, 'acc-good')
+  controller.dispose()
+})
+
+test('a successful quota read clears a signed-out mark from chatAgySignedOut', async () => {
+  const { createAgyQuotaController } = await import('./index.mjs')
+  const switched = []
+  const storage = new Map()
+  storage.set('quotaCacheV1', {
+    version: 1,
+    accounts: {
+      'acc-main': {
+        id: 'acc-main',
+        label: 'main@example.com',
+        email: 'main@example.com',
+        updatedAt: '2026-12-05T05:00:00.000Z',
+        windows: [
+          { id: 'gemini-weekly', group: 'Gemini', window: 'weekly', usedPct: 10, resetsAt: '2026-12-10T00:00:00.000Z' },
+          { id: '3p-weekly', group: 'Claude/GPT', window: 'weekly', usedPct: 10, resetsAt: '2026-12-10T00:00:00.000Z' }
+        ]
+      }
+    },
+    extraAccounts: [],
+    credentialAccountIds: [],
+    accountMeta: {},
+    switchPoolDisabledIds: [],
+    autoSwitchOverride: true,
+    lastGlobalReset: null
+  })
+  const orca = {
+    log: () => {},
+    host: {
+      call: async (method, params) => {
+        if (method === 'settings.get') {
+          return { settings: { autoSwitchEnabled: true, autoSwitchThresholdPercent: 98, globalResetFeedEnabled: false } }
+        }
+        if (method === 'storage.get') return { value: storage.get(params.key) ?? null }
+        if (method === 'storage.set') {
+          storage.set(params.key, params.value)
+          return { ok: true }
+        }
+        return { ok: true }
+      }
+    },
+    panels: { post: () => {} }
+  }
+  const controller = createAgyQuotaController(orca, {
+    now: () => Date.parse('2026-12-05T06:00:00.000Z'),
+    hasLocalAgy: async () => true,
+    listPairedServers: () => [],
+    fetchRoster: async () => ({
+      activeAccountId: 'acc-main',
+      selectedAccountId: 'acc-main',
+      chatAgySignedOut: true,
+      accounts: [{ id: 'acc-main', label: 'main@example.com', email: 'main@example.com', active: true, origin: 'orca' }]
+    }),
+    selectOrcaAccount: async (id) => {
+      switched.push(id)
+    },
+    fetchQuota: async () => ({
+      windows: [
+        { id: 'gemini-weekly', group: 'Gemini', window: 'weekly', usedPct: 10, resetsAt: '2026-12-10T00:00:00.000Z' },
+        { id: '3p-weekly', group: 'Claude/GPT', window: 'weekly', usedPct: 10, resetsAt: '2026-12-10T00:00:00.000Z' }
+      ]
+    }),
+    loadSubscriptionLedger: () => new Map(),
+    setInterval: () => 1,
+    clearInterval: () => {}
+  })
+  await controller.hydrateFromCache()
+  const after = await controller.refresh({ reason: 'poll' })
+  assert.deepEqual(switched, [])
+  assert.equal(after.status, 'ok')
+  assert.equal(after.accounts.find((account) => account.id === 'acc-main').lastError, null)
+  controller.dispose()
+})
+
+test('low-quota notification is once per account until that account drops below the warn line', async () => {
+  const { createAgyQuotaController } = await import('./index.mjs')
+  const notifications = []
+  const storage = new Map()
+  let usedPct = 100
+  const windowsFor = () => [
+    { id: 'gemini-weekly', group: 'Gemini', window: 'weekly', label: 'Gemini 每周', usedPct: 10, resetsAt: '2026-12-10T00:00:00.000Z' },
+    { id: '3p-weekly', group: 'Claude/GPT', window: 'weekly', label: 'Claude/GPT 每周', usedPct, resetsAt: '2026-12-10T00:00:00.000Z' }
+  ]
+  storage.set('quotaCacheV1', {
+    version: 1,
+    accounts: {},
+    extraAccounts: [],
+    credentialAccountIds: [],
+    accountMeta: {},
+    switchPoolDisabledIds: [],
+    autoSwitchOverride: false,
+    lastGlobalReset: null
+  })
+  const orca = {
+    log: () => {},
+    host: {
+      call: async (method, params) => {
+        if (method === 'settings.get') {
+          return { settings: { autoSwitchEnabled: false, autoSwitchThresholdPercent: 98, globalResetFeedEnabled: false, warnThresholdPercent: 80 } }
+        }
+        if (method === 'storage.get') return { value: storage.get(params.key) ?? null }
+        if (method === 'storage.set') {
+          storage.set(params.key, params.value)
+          return { ok: true }
+        }
+        if (method === 'notifications.show') {
+          notifications.push(params)
+          return { ok: true }
+        }
+        return { ok: true }
+      }
+    },
+    panels: { post: () => {} }
+  }
+  const deps = {
+    now: () => Date.parse('2026-12-05T06:00:00.000Z'),
+    hasLocalAgy: async () => true,
+    listPairedServers: () => [],
+    fetchRoster: async () => ({
+      activeAccountId: 'acc-main',
+      selectedAccountId: 'acc-main',
+      nativeActiveAccountId: 'acc-main',
+      hasNativeActiveField: true,
+      currentAccount: { email: 'main@example.com', identityKnown: true, unread: false },
+      accounts: [{ id: 'acc-main', label: 'main@example.com', email: 'main@example.com', active: true, origin: 'orca' }]
+    }),
+    fetchQuota: async () => ({ windows: windowsFor() }),
+    loadSubscriptionLedger: () => new Map(),
+    setInterval: () => 1,
+    clearInterval: () => {}
+  }
+  const first = createAgyQuotaController(orca, deps)
+  await first.hydrateFromCache()
+  await first.refresh({ reason: 'poll' })
+  await first.refresh({ reason: 'poll' })
+  first.dispose()
+  assert.equal(notifications.filter((note) => note.title.includes('额度将尽')).length, 1)
+
+  const restarted = createAgyQuotaController(orca, deps)
+  await restarted.hydrateFromCache()
+  await restarted.refresh({ reason: 'poll' })
+  restarted.dispose()
+  assert.equal(notifications.filter((note) => note.title.includes('额度将尽')).length, 1)
+
+  usedPct = 10
+  const recovered = createAgyQuotaController(orca, deps)
+  await recovered.hydrateFromCache()
+  await recovered.refresh({ reason: 'poll' })
+  recovered.dispose()
+  usedPct = 100
+  const again = createAgyQuotaController(orca, deps)
+  await again.hydrateFromCache()
+  await again.refresh({ reason: 'poll' })
+  again.dispose()
+  assert.equal(notifications.filter((note) => note.title.includes('额度将尽')).length, 2)
 })
 
 test('cli.mjs status, reset-check, switch-next, and switch respect switch pool and atomic cache updates', async () => {
@@ -2294,7 +2806,7 @@ test('cli switch-next skips an unusable login and verifies the next account', as
               id: 'acc-dead',
               email: 'dead@example.com',
               label: 'dead@example.com',
-              updatedAt: '2026-12-03T10:00:00.000Z',
+              updatedAt: '2026-12-04T10:00:00.000Z',
               windows: [
                 { id: 'gemini-5h', group: 'Gemini', groupShort: 'Gm', window: '5h', usedPct: 0, resetsAt: '2026-12-05T00:00:00.000Z' },
                 { id: 'gemini-weekly', group: 'Gemini', groupShort: 'Gm', window: 'weekly', usedPct: 0, resetsAt: '2026-12-10T00:00:00.000Z' },
@@ -2354,6 +2866,107 @@ test('cli switch-next skips an unusable login and verifies the next account', as
       result.payload.skipped.map((row) => row.id),
       ['acc-dead']
     )
+    const stored = JSON.parse((await import('node:fs')).readFileSync(join(dataDir, 'storage.json'), 'utf8'))
+    assert.equal(stored.quotaCacheV1.accounts['acc-dead'].lastError.kind, 'signed_out')
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true })
+  }
+})
+
+test('cli switch --refresh does not store quota when Orca identity is still empty', async () => {
+  const { runAgyQuotaCli } = await import('./cli.mjs')
+  const { mkdtempSync, readFileSync, rmSync, writeFileSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const dataDir = mkdtempSync(join(tmpdir(), 'agy-quota-cli-identity-'))
+  try {
+    writeFileSync(join(dataDir, 'settings.json'), JSON.stringify({ autoSwitchThresholdPercent: 98, globalResetFeedEnabled: false }))
+    writeFileSync(
+      join(dataDir, 'storage.json'),
+      JSON.stringify({
+        quotaCacheV1: {
+          version: 1,
+          accounts: {
+            'acc-main': {
+              id: 'acc-main',
+              email: 'main@example.com',
+              label: 'main@example.com',
+              updatedAt: '2026-12-05T04:00:00.000Z',
+              windows: [
+                { id: 'gemini-weekly', group: 'Gemini', window: 'weekly', usedPct: 32, resetsAt: '2026-12-10T00:00:00.000Z' },
+                { id: '3p-weekly', group: 'Claude/GPT', window: 'weekly', usedPct: 10, resetsAt: '2026-12-10T00:00:00.000Z' }
+              ]
+            },
+            'acc-next': {
+              id: 'acc-next',
+              email: 'next@example.com',
+              label: 'next@example.com',
+              updatedAt: '2026-12-05T04:00:00.000Z',
+              windows: [
+                { id: 'gemini-weekly', group: 'Gemini', window: 'weekly', usedPct: 40, resetsAt: '2026-12-10T00:00:00.000Z' },
+                { id: '3p-weekly', group: 'Claude/GPT', window: 'weekly', usedPct: 40, resetsAt: '2026-12-10T00:00:00.000Z' }
+              ]
+            }
+          },
+          switchPoolDisabledIds: [],
+          lastGlobalReset: null
+        }
+      })
+    )
+    const unreadRoster = {
+      activeAccountId: 'acc-next',
+      selectedAccountId: 'acc-next',
+      nativeActiveAccountId: null,
+      hasNativeActiveField: true,
+      nativeDrifted: true,
+      currentAccount: { email: null, identityKnown: false, unread: true },
+      accounts: [
+        { id: 'acc-main', email: 'main@example.com', label: 'main@example.com', active: false, origin: 'orca' },
+        { id: 'acc-next', email: 'next@example.com', label: 'next@example.com', active: true, origin: 'orca' }
+      ]
+    }
+    const hidden = await runAgyQuotaCli(['switch', 'next@example.com', '--refresh', '--json'], {
+      dataDir,
+      now: () => Date.parse('2026-12-05T06:00:00.000Z'),
+      listRoster: async () => unreadRoster,
+      selectAccount: async () => {},
+      restartPlugin: async () => true,
+      readQuota: async () => ({
+        windows: [
+          { id: 'gemini-weekly', group: 'Gemini', window: 'weekly', usedPct: 1, resetsAt: '2026-12-10T00:00:00.000Z' },
+          { id: '3p-weekly', group: 'Claude/GPT', window: 'weekly', usedPct: 1, resetsAt: '2026-12-10T00:00:00.000Z' }
+        ]
+      })
+    })
+    assert.equal(hidden.exitCode, 0)
+    assert.equal(hidden.payload.quotaAttributed, false)
+    const stored = JSON.parse(readFileSync(join(dataDir, 'storage.json'), 'utf8'))
+    assert.equal(stored.quotaCacheV1.accounts['acc-next'].windows[0].usedPct, 40)
+
+    const confirmed = await runAgyQuotaCli(['switch', 'next@example.com', '--refresh', '--json'], {
+      dataDir,
+      now: () => Date.parse('2026-12-05T06:00:00.000Z'),
+      listRoster: async () => ({
+        activeAccountId: 'acc-next',
+        selectedAccountId: 'acc-next',
+        nativeActiveAccountId: 'acc-next',
+        hasNativeActiveField: true,
+        nativeDrifted: false,
+        currentAccount: { email: 'next@example.com', identityKnown: true, unread: false },
+        accounts: unreadRoster.accounts
+      }),
+      selectAccount: async () => {},
+      restartPlugin: async () => true,
+      readQuota: async () => ({
+        windows: [
+          { id: 'gemini-weekly', group: 'Gemini', window: 'weekly', usedPct: 1, resetsAt: '2026-12-10T00:00:00.000Z' },
+          { id: '3p-weekly', group: 'Claude/GPT', window: 'weekly', usedPct: 1, resetsAt: '2026-12-10T00:00:00.000Z' }
+        ]
+      })
+    })
+    assert.equal(confirmed.payload.quotaAttributed, true)
+    const storedAfter = JSON.parse(readFileSync(join(dataDir, 'storage.json'), 'utf8'))
+    assert.equal(storedAfter.quotaCacheV1.accounts['acc-next'].windows[0].usedPct, 1)
   } finally {
     rmSync(dataDir, { recursive: true, force: true })
   }
@@ -2409,7 +3022,19 @@ test('parseAntigravityAccountList detects macOS Keychain drift without conflatin
     }
   })
   assert.equal(aligned.nativeDrifted, false)
+  assert.equal(aligned.chatAgySignedOut, false)
   assert.equal(inspectRosterDrift(aligned).drifted, false)
+
+  const signedOut = parseAntigravityAccountList({
+    result: {
+      activeAccountId: 'acc-galaxy',
+      selectedAccountId: 'acc-galaxy',
+      chatAgySignedOut: true,
+      currentAccount: { email: 'galaxy@example.com', identityKnown: true },
+      accounts: [{ id: 'acc-galaxy', email: 'galaxy@example.com' }]
+    }
+  })
+  assert.equal(signedOut.chatAgySignedOut, true)
 })
 
 test('regression: drifted macOS Keychain uses selected account sandbox credential and never triggers false auto-switch', async () => {
