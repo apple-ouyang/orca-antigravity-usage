@@ -396,67 +396,82 @@ export function planPriorityScore(plan) {
   return 15
 }
 
-function isWeeklyOpusWindow(window) {
-  if (!window || window.window !== 'weekly' || isGeminiWindow(window)) {
-    return false
-  }
-  const id = typeof window.id === 'string' ? window.id.toLowerCase() : ''
-  const group = typeof window.group === 'string' ? window.group.toLowerCase() : ''
-  return id.startsWith('3p-') || group.includes('claude') || group.includes('gpt')
-}
-
 function readingIsFresh(updatedAtMs, nowMs) {
   return Number.isFinite(updatedAtMs) && updatedAtMs <= nowMs && nowMs - updatedAtMs <= SWITCH_READING_MAX_AGE_MS
 }
 
 /**
- * Used percent for switch scoring.
- * A fresh reading is trusted. A stale non-zero reading still counts, because it cannot look empty.
- * A stale 0% is unknown, unless this window was cleared by a global reset (`globalResetAt`).
+ * Evaluate a cached account's usable Gemini headroom for switching.
+ * Only Gemini windows (5h and weekly) count; Claude/GPT (3p) windows are ignored.
+ * Usable remaining is the bottleneck across active Gemini windows: `100 - max(usedPct)`.
+ * A weekly 0% older than 6 hours without a `globalResetAt` mark is treated as unknown.
  */
-function switchWindowUsedPct(window, nowMs, updatedAtMs) {
-  const used = effectiveWindowUsedPct(window, nowMs, true)
-  if (used === null) {
-    return null
-  }
-  if (readingIsFresh(updatedAtMs, nowMs)) {
-    return used
-  }
-  if (typeof window?.globalResetAt === 'string' && window.globalResetAt.length > 0) {
-    return used
-  }
-  if (used === 0) {
-    return null
-  }
-  return used
-}
-
-function weeklyRemainingPct(windows, kind, nowMs, updatedAtMs) {
-  const matches = (Array.isArray(windows) ? windows : []).filter((window) =>
-    kind === 'gemini' ? window?.window === 'weekly' && isGeminiWindow(window) : isWeeklyOpusWindow(window)
-  )
-  let remaining = null
-  for (const window of matches) {
-    const used = switchWindowUsedPct(window, nowMs, updatedAtMs)
-    if (used === null) {
-      continue
-    }
-    const left = Math.min(100, Math.max(0, 100 - used))
-    remaining = remaining === null ? left : Math.min(remaining, left)
-  }
-  return remaining === null ? 0 : remaining
-}
-
-/** Weekly Gemini and Opus (Claude/GPT) remaining. Five-hour windows are ignored. Missing side is 0. */
-export function weeklySwitchBalance(windows, nowMs = Date.now(), updatedAt = null) {
+export function geminiSwitchHeadroom(windows, nowMs = Date.now(), updatedAt = null) {
   const updatedAtMs =
     typeof updatedAt === 'number' ? updatedAt : typeof updatedAt === 'string' ? Date.parse(updatedAt) : Number.NaN
-  const geminiRemaining = weeklyRemainingPct(windows, 'gemini', nowMs, updatedAtMs)
-  const opusRemaining = weeklyRemainingPct(windows, 'opus', nowMs, updatedAtMs)
+  const fresh = readingIsFresh(updatedAtMs, nowMs)
+  const geminiWindows = (Array.isArray(windows) ? windows : []).filter((window) => isGeminiWindow(window))
+  if (geminiWindows.length === 0) {
+    return {
+      hasGemini: false,
+      known: false,
+      maxUsedPct: null,
+      remainingPct: 0,
+      weeklyRemainingPct: null,
+      fiveHourRemainingPct: null
+    }
+  }
+
+  let maxUsedPct = null
+  let weeklyUsedPct = null
+  let fiveHourUsedPct = null
+  let hasUnknownWeekly = false
+
+  for (const window of geminiWindows) {
+    const eff = effectiveWindowUsedPct(window, nowMs, true)
+    if (eff === null) {
+      continue
+    }
+    const hasGlobalReset = typeof window?.globalResetAt === 'string' && window.globalResetAt.length > 0
+    const resetTs = window?.resetsAt ? Date.parse(window.resetsAt) : Number.NaN
+    const resetPassed = Number.isFinite(resetTs) && resetTs >= Date.UTC(2000, 0, 1) && resetTs <= nowMs
+
+    if (window.window === 'weekly') {
+      if (!fresh && !hasGlobalReset && eff === 0) {
+        hasUnknownWeekly = true
+        continue
+      }
+      weeklyUsedPct = weeklyUsedPct === null ? eff : Math.max(weeklyUsedPct, eff)
+      maxUsedPct = maxUsedPct === null ? eff : Math.max(maxUsedPct, eff)
+      continue
+    }
+
+    if (fresh || hasGlobalReset || resetPassed || eff > 0) {
+      if (window.window === '5h') {
+        fiveHourUsedPct = fiveHourUsedPct === null ? eff : Math.max(fiveHourUsedPct, eff)
+      }
+      maxUsedPct = maxUsedPct === null ? eff : Math.max(maxUsedPct, eff)
+    }
+  }
+
+  if (hasUnknownWeekly || maxUsedPct === null) {
+    return {
+      hasGemini: true,
+      known: false,
+      maxUsedPct: null,
+      remainingPct: 0,
+      weeklyRemainingPct: null,
+      fiveHourRemainingPct: null
+    }
+  }
+
   return {
-    geminiRemaining,
-    opusRemaining,
-    score: Math.min(geminiRemaining, opusRemaining)
+    hasGemini: true,
+    known: true,
+    maxUsedPct,
+    remainingPct: Math.min(100, Math.max(0, 100 - maxUsedPct)),
+    weeklyRemainingPct: weeklyUsedPct === null ? null : Math.min(100, Math.max(0, 100 - weeklyUsedPct)),
+    fiveHourRemainingPct: fiveHourUsedPct === null ? null : Math.min(100, Math.max(0, 100 - fiveHourUsedPct))
   }
 }
 
@@ -478,15 +493,18 @@ export function isCachedLoginDead(account) {
 
 /**
  * Select the best eligible Orca Antigravity account from the switch pool.
- * Score is the smaller of weekly Gemini remaining and weekly Opus remaining.
- * Ties go to more Opus remaining, then more Gemini remaining.
- * A score of 0 is not a candidate. Five-hour windows do not affect the score.
- * A weekly 0% older than 6 hours is unknown and does not count as a full window. A `globalResetAt` mark still counts.
- * Excluded (`inSwitchPool === false`), local-only, active, expired, signed-out, and Terms-of-Service disabled accounts are never selected.
- * `options.maxUsedPct` is the auto-switch trigger on the active account and does not filter destinations.
+ * Only Gemini quota (5h and weekly) is considered; Claude/GPT usage is ignored.
+ * Accounts whose effective Gemini usage is at or above `maxUsedPct` (default 98%) or with 0% remaining are excluded.
+ * Candidates are ranked by highest usable Gemini remaining (`100 - maxUsedPct`), then highest weekly Gemini remaining, then newest reading.
+ * A weekly 0% older than 6 hours without a `globalResetAt` mark is unknown and does not count as a full window.
+ * Excluded (`inSwitchPool === false`), local-only, active, expired, signed-out, no-quota, and Terms-of-Service disabled accounts are never selected.
  */
 export function selectBestSwitchCandidate(accounts = [], options = {}) {
   const nowMs = typeof options.nowMs === 'number' && Number.isFinite(options.nowMs) ? options.nowMs : Date.now()
+  const maxUsedPct =
+    typeof options.maxUsedPct === 'number' && Number.isFinite(options.maxUsedPct)
+      ? Math.min(100, Math.max(1, Math.round(options.maxUsedPct)))
+      : DEFAULT_AUTO_SWITCH_THRESHOLD_PERCENT
   const allowUnread = options.allowUnread === true
   const currentAccountId = typeof options.currentAccountId === 'string' ? options.currentAccountId : null
   const excluded = new Set(Array.isArray(options.excludeAccountIds) ? options.excludeAccountIds : [])
@@ -508,27 +526,24 @@ export function selectBestSwitchCandidate(accounts = [], options = {}) {
     if (isAccountExpired(account, nowMs) || isCachedSwitchBlocked(account)) {
       continue
     }
-    const balance = weeklySwitchBalance(account.windows, nowMs, account.updatedAt)
-    const knownWeekly = (Array.isArray(account.windows) ? account.windows : []).some(
-      (window) => (window?.window === 'weekly' && isGeminiWindow(window)) || isWeeklyOpusWindow(window)
-    )
-    if (balance.score > 0) {
-      scored.push({
-        account,
-        hasQuota: true,
-        balance: balance.score,
-        opusRemaining: balance.opusRemaining,
-        geminiRemaining: balance.geminiRemaining,
-        geminiUsedPct: 100 - balance.geminiRemaining,
-        updatedTs: account.updatedAt ? Date.parse(account.updatedAt) || 0 : 0
-      })
-    } else if (allowUnread && !knownWeekly) {
+    const headroom = geminiSwitchHeadroom(account.windows, nowMs, account.updatedAt)
+    if (headroom.known) {
+      if (headroom.remainingPct > 0 && headroom.maxUsedPct < maxUsedPct) {
+        scored.push({
+          account,
+          hasQuota: true,
+          geminiRemaining: headroom.remainingPct,
+          weeklyRemaining: headroom.weeklyRemainingPct ?? headroom.remainingPct,
+          geminiUsedPct: headroom.maxUsedPct,
+          updatedTs: account.updatedAt ? Date.parse(account.updatedAt) || 0 : 0
+        })
+      }
+    } else if (allowUnread && !headroom.hasGemini) {
       scored.push({
         account,
         hasQuota: false,
-        balance: -1,
-        opusRemaining: -1,
         geminiRemaining: -1,
+        weeklyRemaining: -1,
         geminiUsedPct: null,
         updatedTs: account.updatedAt ? Date.parse(account.updatedAt) || 0 : 0
       })
@@ -537,19 +552,21 @@ export function selectBestSwitchCandidate(accounts = [], options = {}) {
 
   scored.sort((a, b) => {
     if (a.hasQuota !== b.hasQuota) return Number(b.hasQuota) - Number(a.hasQuota)
-    if (a.balance !== b.balance) return b.balance - a.balance
-    if (a.opusRemaining !== b.opusRemaining) return b.opusRemaining - a.opusRemaining
     if (a.geminiRemaining !== b.geminiRemaining) return b.geminiRemaining - a.geminiRemaining
+    if (a.weeklyRemaining !== b.weeklyRemaining) return b.weeklyRemaining - a.weeklyRemaining
     return b.updatedTs - a.updatedTs
   })
 
   if (scored.length === 0) {
-    return { candidate: null, eligibleCount: 0, geminiUsedPct: null, balancePct: null }
+    return { candidate: null, eligibleCount: 0, geminiUsedPct: null, geminiRemainingPct: null, balancePct: null }
   }
+  const top = scored[0]
+  const remaining = top.hasQuota ? top.geminiRemaining : null
   return {
-    candidate: scored[0].account,
+    candidate: top.account,
     eligibleCount: scored.length,
-    geminiUsedPct: scored[0].geminiUsedPct,
-    balancePct: scored[0].hasQuota ? scored[0].balance : null
+    geminiUsedPct: top.geminiUsedPct,
+    geminiRemainingPct: remaining,
+    balancePct: remaining
   }
 }

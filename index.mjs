@@ -55,6 +55,7 @@ const PROXY_PRESENT_KEYS = ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_prox
 const SIGNED_OUT_PATTERN =
   /invalid_grant|not logged into antigravity|not logged in|not signed in|not authenticated|run agy login|sign in with `?agy`?|authentication required/i
 const MAX_UNUSABLE_SWITCH_HOPS = 8
+const DEFAULT_AUTO_SWITCH_PINGPONG_MS = 30 * 60_000
 
 /** Login is dead when agy reports signed out or Google rejects the refresh token. Quota exhaustion is not this. */
 export function isAuthUnusable(error) {
@@ -745,7 +746,11 @@ export function mergeAccountsWithCache(roster, activeWindows, options = {}) {
     }
   })
 
-  const best = selectBestSwitchCandidate(rows, { nowMs, maxUsedPct: 100, allowUnread: false })
+  const maxUsedPct =
+    typeof options.maxUsedPct === 'number' && Number.isFinite(options.maxUsedPct)
+      ? options.maxUsedPct
+      : DEFAULT_AUTO_SWITCH_THRESHOLD_PERCENT
+  const best = selectBestSwitchCandidate(rows, { nowMs, maxUsedPct, allowUnread: false })
   if (best.candidate) {
     for (const row of rows) {
       row.recommendedSwitch = row.id === best.candidate.id
@@ -1316,6 +1321,7 @@ export function createAgyQuotaController(orca, options = {}) {
       ? async () => ''
       : (url) => fetchResetFeedText(url, { env: envForAgy(options.env ?? process.env, options).env }))
   const autoSwitchCooldownMs = options.autoSwitchCooldownMs ?? DEFAULT_AUTO_SWITCH_COOLDOWN_MS
+  const autoSwitchPingPongMs = options.autoSwitchPingPongMs ?? DEFAULT_AUTO_SWITCH_PINGPONG_MS
   const resetFeedPollMs = options.resetFeedPollMs ?? DEFAULT_RESET_FEED_POLL_MS
   const findServiceDisabled =
     options.findServiceDisabled ??
@@ -1395,7 +1401,7 @@ export function createAgyQuotaController(orca, options = {}) {
   let lastResetFeedCheckAtMs = 0
   let lastAutoSwitchAtMs = 0
   let lastAutoSwitch = null
-  const recentAutoSwitchFromIds = new Set()
+  const recentAutoSwitchFromIds = new Map()
   const refreshingIds = new Set()
   let pollTimer = null
   let clockTimer = null
@@ -1657,6 +1663,7 @@ export function createAgyQuotaController(orca, options = {}) {
       activeUpdatedAt: state.updatedAt,
       activeStatus: state.status,
       activeError: state.lastError,
+      maxUsedPct: config.autoSwitchThresholdPercent,
       nowMs: now()
     })
     state.accounts = accounts
@@ -1717,12 +1724,16 @@ export function createAgyQuotaController(orca, options = {}) {
       recommendedSwitchLabel = remoteRecommendedSwitchLabel
       recommendedSwitchGeminiUsedPct = remoteRecommendedSwitchGeminiUsedPct
     } else if (accounts && accounts.length > 0) {
-      const best = selectBestSwitchCandidate(accounts, { nowMs: now(), maxUsedPct: 100, allowUnread: true })
+      const best = selectBestSwitchCandidate(accounts, {
+        nowMs: now(),
+        maxUsedPct: config.autoSwitchThresholdPercent,
+        allowUnread: true
+      })
       if (best.candidate) {
         recommendedSwitchAccountId = best.candidate.id
         recommendedSwitchLabel = best.candidate.label
         recommendedSwitchGeminiUsedPct = best.geminiUsedPct
-        recommendedSwitchBalancePct = best.balancePct
+        recommendedSwitchBalancePct = best.geminiRemainingPct
       }
     }
     return {
@@ -2829,13 +2840,24 @@ export function createAgyQuotaController(orca, options = {}) {
     const landedError = refreshed?.lastError
     const landedUnusable =
       isAuthUnusable(landedError) || isTosDisabled(landedError) || landedError?.kind === 'no_quota'
-    if (opts.skipUsableCheck === true || !landedUnusable) {
+    const landedThreshold = clampInt(opts.maxUsedPct, config.autoSwitchThresholdPercent, 1, 100)
+    const landedGemini =
+      opts.requireGeminiQuota === true && refreshed?.status === 'ok' && Array.isArray(refreshed.windows)
+        ? computeGeminiUsageSummary(refreshed.windows, now(), false)
+        : null
+    const landedQuotaExhausted =
+      landedGemini !== null && landedGemini.hasGemini && landedGemini.maxUsedPct >= landedThreshold
+    if (opts.skipUsableCheck === true || (!landedUnusable && !landedQuotaExhausted)) {
       if ((opts.hop ?? 0) > 0 && refreshed?.status === 'ok') {
         await notifyAccountSwitch(`Antigravity 已切到可用账号`, `当前为 ${target.label}`)
       }
       return refreshed
     }
-    return advancePastUnusableAccount(target, opts)
+    return advancePastUnusableAccount(target, {
+      ...opts,
+      maxUsedPct: landedThreshold,
+      exhaustedGeminiPct: landedQuotaExhausted ? landedGemini.maxUsedPct : null
+    })
   }
 
   async function notifyAccountSwitch(title, body) {
@@ -2848,43 +2870,78 @@ export function createAgyQuotaController(orca, options = {}) {
     const hop = (opts.hop ?? 0) + 1
     const excluded = new Set(opts.excludeAccountIds ?? [])
     excluded.add(failedTarget.id)
-    const tos = isTosDisabled(state.lastError)
-    const noQuota = state.lastError?.kind === 'no_quota'
-    const kind = tos ? 'tos_disabled' : noQuota ? 'no_quota' : 'signed_out'
-    const message = tos ? '账号因违反服务条款已停用，已跳过' : noQuota ? '读不到额度，已跳过' : '登录失效，已跳过'
-    updateCachedAccountError(failedTarget, kind, message)
-    await persistCache()
-    rebuildAccounts()
-    orca.log(`[agy-usage-status] switched account unusable (${failedTarget.id.slice(0, 8)}, ${kind}), trying next`)
+    const exhaustedGeminiPct =
+      typeof opts.exhaustedGeminiPct === 'number' && Number.isFinite(opts.exhaustedGeminiPct)
+        ? opts.exhaustedGeminiPct
+        : null
+    const tos = exhaustedGeminiPct === null && isTosDisabled(state.lastError)
+    const noQuota = exhaustedGeminiPct === null && state.lastError?.kind === 'no_quota'
+    const kind = exhaustedGeminiPct !== null ? 'gemini_exhausted' : tos ? 'tos_disabled' : noQuota ? 'no_quota' : 'signed_out'
+    if (exhaustedGeminiPct === null) {
+      const message = tos ? '账号因违反服务条款已停用，已跳过' : noQuota ? '读不到额度，已跳过' : '登录失效，已跳过'
+      updateCachedAccountError(failedTarget, kind, message)
+      await persistCache()
+      rebuildAccounts()
+    }
+    orca.log(
+      exhaustedGeminiPct !== null
+        ? `[agy-usage-status] switched account Gemini exhausted (${failedTarget.id.slice(0, 8)}, ${exhaustedGeminiPct}%), trying next`
+        : `[agy-usage-status] switched account unusable (${failedTarget.id.slice(0, 8)}, ${kind}), trying next`
+    )
     await notifyAccountSwitch(
-      tos ? 'Antigravity 账号已停用' : 'Antigravity 账号登录失效',
-      tos ? `${failedTarget.label} 因违反服务条款已停用，正在切下一个` : `${failedTarget.label} 无法登录，正在切下一个`
+      exhaustedGeminiPct !== null
+        ? 'Antigravity 目标账号 Gemini 额度已用完'
+        : tos
+          ? 'Antigravity 账号已停用'
+          : 'Antigravity 账号登录失效',
+      exhaustedGeminiPct !== null
+        ? `${failedTarget.label} 的 Gemini 额度已用 ${exhaustedGeminiPct}%，正在切下一个`
+        : tos
+          ? `${failedTarget.label} 因违反服务条款已停用，正在切下一个`
+          : `${failedTarget.label} 无法登录，正在切下一个`
     )
     if (hop >= MAX_UNUSABLE_SWITCH_HOPS) {
       await notifyAccountSwitch(
-        tos ? 'Antigravity 没有可用的备用号' : 'Antigravity 没有可登录的备用号',
-        tos ? '连续多个账号不可用，已停止自动切号' : '连续多个账号无法登录，已停止自动切号'
+        exhaustedGeminiPct !== null
+          ? 'Antigravity 没有剩余 Gemini 额度的备用号'
+          : tos
+            ? 'Antigravity 没有可用的备用号'
+            : 'Antigravity 没有可登录的备用号',
+        exhaustedGeminiPct !== null
+          ? '连续多个账号 Gemini 额度已用完，已停止自动切号'
+          : tos
+            ? '连续多个账号不可用，已停止自动切号'
+            : '连续多个账号无法登录，已停止自动切号'
       )
       return getPublicState()
     }
+    const nextMaxUsedPct = clampInt(opts.maxUsedPct, config.autoSwitchThresholdPercent, 1, 100)
     const best = selectBestSwitchCandidate(rebuildAccounts(), {
       nowMs: now(),
-      maxUsedPct: opts.maxUsedPct ?? 100,
+      maxUsedPct: nextMaxUsedPct,
       allowUnread: opts.allowUnread === true,
       excludeAccountIds: [...excluded],
       currentAccountId: failedTarget.id
     })
     if (!best.candidate) {
       await notifyAccountSwitch(
-        tos ? 'Antigravity 没有可用的备用号' : 'Antigravity 没有可登录的备用号',
-        tos
-          ? `${failedTarget.label} 因违反服务条款已停用，切号池里没有下一个`
-          : `${failedTarget.label} 无法登录，切号池里没有下一个`
+        exhaustedGeminiPct !== null
+          ? 'Antigravity 没有剩余 Gemini 额度的备用号'
+          : tos
+            ? 'Antigravity 没有可用的备用号'
+            : 'Antigravity 没有可登录的备用号',
+        exhaustedGeminiPct !== null
+          ? `${failedTarget.label} 的 Gemini 额度已用 ${exhaustedGeminiPct}%，切号池里没有剩余 Gemini 额度的备用号`
+          : tos
+            ? `${failedTarget.label} 因违反服务条款已停用，切号池里没有下一个`
+            : `${failedTarget.label} 无法登录，切号池里没有下一个`
       )
       return getPublicState()
     }
     return selectAccount(best.candidate.id, {
       ...opts,
+      exhaustedGeminiPct: null,
+      maxUsedPct: nextMaxUsedPct,
       hop,
       excludeAccountIds: [...excluded],
       skipRefresh: false,
@@ -2958,14 +3015,18 @@ export function createAgyQuotaController(orca, options = {}) {
     const active = accounts.find((account) => account.active) ?? null
     const best = selectBestSwitchCandidate(accounts, {
       nowMs: now(),
-      maxUsedPct: 100,
+      maxUsedPct: config.autoSwitchThresholdPercent,
       allowUnread: opts.allowUnread !== false,
       currentAccountId: active?.id ?? null
     })
     if (!best.candidate) {
-      throw makeSafeError('no_switch_candidate', '切号池中暂无可用备用账号（请检查账号是否已加入切号池或刷新额度）')
+      throw makeSafeError('no_switch_candidate', '切号池中暂无有 Gemini 额度的备用账号（请检查切号池或刷新额度）')
     }
-    return selectAccount(best.candidate.id)
+    return selectAccount(best.candidate.id, {
+      maxUsedPct: config.autoSwitchThresholdPercent,
+      allowUnread: opts.allowUnread !== false,
+      requireGeminiQuota: true
+    })
   }
 
   async function checkGlobalReset(opts = {}) {
@@ -3077,19 +3138,33 @@ export function createAgyQuotaController(orca, options = {}) {
       }
       triggerUsedPct = geminiSummary.maxUsedPct
     }
-    const best = selectBestSwitchCandidate(accounts, {
+    for (const [id, switchedAt] of recentAutoSwitchFromIds.entries()) {
+      if (!Number.isFinite(switchedAt) || nowMs - switchedAt >= autoSwitchPingPongMs) {
+        recentAutoSwitchFromIds.delete(id)
+      }
+    }
+    let best = selectBestSwitchCandidate(accounts, {
       nowMs,
       maxUsedPct: config.autoSwitchThresholdPercent,
-      excludeAccountIds: [...recentAutoSwitchFromIds],
+      excludeAccountIds: [...recentAutoSwitchFromIds.keys()],
       allowUnread: false,
       currentAccountId: active?.id ?? null
     })
+    if (!best.candidate && recentAutoSwitchFromIds.size > 0) {
+      recentAutoSwitchFromIds.clear()
+      best = selectBestSwitchCandidate(accounts, {
+        nowMs,
+        maxUsedPct: config.autoSwitchThresholdPercent,
+        allowUnread: false,
+        currentAccountId: active?.id ?? null
+      })
+    }
     if (!best.candidate) {
       return null
     }
     lastAutoSwitchAtMs = nowMs
     if (active?.id) {
-      recentAutoSwitchFromIds.add(active.id)
+      recentAutoSwitchFromIds.set(active.id, nowMs)
     }
     lastAutoSwitch = {
       at: new Date(nowMs).toISOString(),
@@ -3114,7 +3189,8 @@ export function createAgyQuotaController(orca, options = {}) {
       reason: 'auto-switch',
       maxUsedPct: config.autoSwitchThresholdPercent,
       allowUnread: false,
-      excludeAccountIds: [...recentAutoSwitchFromIds]
+      requireGeminiQuota: true,
+      excludeAccountIds: [...recentAutoSwitchFromIds.keys()]
     })
     const landed = result.accounts?.find((account) => account.active) ?? null
     if (result.status === 'ok' && landed) {

@@ -184,6 +184,7 @@ function buildAccountsView(bundle, activeWindows, options = {}) {
     activeUpdatedAt,
     activeStatus: windows ? 'ok' : cachedActive ? 'cached' : 'idle',
     activeError: options.activeError ?? cachedActive?.lastError ?? null,
+    maxUsedPct: options.maxUsedPct ?? bundle.thresholdPct,
     nowMs
   })
   const thresholdPct = options.maxUsedPct ?? bundle.thresholdPct
@@ -364,13 +365,24 @@ function confirmedOtherAccount(roster, accountId) {
   )
 }
 
-async function switchUntilLoginWorks({ bundle, customDeps, view, target, nowMs, maxUsedPct, allowUnread, refresh }) {
+async function switchUntilLoginWorks({
+  bundle,
+  customDeps,
+  view,
+  target,
+  nowMs,
+  maxUsedPct,
+  allowUnread,
+  refresh,
+  requireGeminiQuota = false
+}) {
   const excluded = new Set()
   const skipped = []
   const select = customDeps.selectAccount ?? ((id) => selectOrcaAntigravityAccount(id, { env: customDeps.env }))
   let current = target
   let activeId = view.activeRow?.id ?? null
   const startedId = activeId
+  const thresholdPct = maxUsedPct ?? bundle.thresholdPct ?? DEFAULT_AUTO_SWITCH_THRESHOLD_PERCENT
 
   for (let hop = 0; hop < 8 && current; hop += 1) {
     if (current.id !== activeId) {
@@ -388,8 +400,11 @@ async function switchUntilLoginWorks({ bundle, customDeps, view, target, nowMs, 
     }
     const identityConfirmed = quotaReadingMatchesAccount(rosterAfter, current.id)
     if (probe.ok) {
+      const liveSummary = computeGeminiUsageSummary(probe.windows, nowMs, false)
+      const geminiExhausted =
+        requireGeminiQuota && liveSummary.hasGemini && liveSummary.maxUsedPct >= thresholdPct
       let toAccount = sanitizeAccountForOutput({ ...current, active: true }, nowMs)
-      if (refresh && identityConfirmed) {
+      if ((refresh || geminiExhausted) && identityConfirmed) {
         updateCacheWithLiveReading(bundle.cache, rosterAfter, { windows: probe.windows }, nowMs)
         await writeJsonAtomic(bundle.storagePath, { ...bundle.rawStorage, [STORAGE_CACHE_KEY]: bundle.cache })
         toAccount = sanitizeAccountForOutput(
@@ -397,13 +412,45 @@ async function switchUntilLoginWorks({ bundle, customDeps, view, target, nowMs, 
           nowMs
         )
       }
-      return {
-        usable: true,
-        switched: current.id !== startedId,
-        skipped,
-        quotaAttributed: identityConfirmed,
-        toAccount
+      if (!geminiExhausted) {
+        return {
+          usable: true,
+          switched: current.id !== startedId,
+          skipped,
+          quotaAttributed: identityConfirmed,
+          toAccount
+        }
       }
+      skipped.push({
+        id: current.id,
+        email: current.email ?? current.label ?? null,
+        reason: 'gemini_exhausted',
+        geminiUsedPct: liveSummary.maxUsedPct
+      })
+      excluded.add(current.id)
+      const rows = buildAccountsView(bundle, null, { nowMs, maxUsedPct: thresholdPct, allowUnread }).rows.map((row) => ({
+        ...row,
+        active: row.id === current.id
+      }))
+      const best = selectBestSwitchCandidate(rows, {
+        nowMs,
+        maxUsedPct: thresholdPct,
+        allowUnread,
+        excludeAccountIds: [...excluded],
+        currentAccountId: current.id
+      })
+      if (!best.candidate) {
+        return {
+          usable: false,
+          switched: current.id !== startedId,
+          skipped,
+          toAccount,
+          error: 'no_quota_account',
+          message: 'No further pooled account has remaining Gemini quota'
+        }
+      }
+      current = best.candidate
+      continue
     }
     if ((isAuthUnusable(probe.error) || isTosDisabled(probe.error)) && !confirmedOtherAccount(rosterAfter, current.id)) {
       const prev = bundle.cache.accounts?.[current.id] ?? {}
@@ -431,13 +478,13 @@ async function switchUntilLoginWorks({ bundle, customDeps, view, target, nowMs, 
     }
     skipped.push({ id: current.id, email: current.email ?? current.label ?? null })
     excluded.add(current.id)
-    const rows = buildAccountsView(bundle, null, { nowMs, maxUsedPct, allowUnread }).rows.map((row) => ({
+    const rows = buildAccountsView(bundle, null, { nowMs, maxUsedPct: thresholdPct, allowUnread }).rows.map((row) => ({
       ...row,
       active: row.id === current.id
     }))
     const best = selectBestSwitchCandidate(rows, {
       nowMs,
-      maxUsedPct: maxUsedPct ?? 100,
+      maxUsedPct: thresholdPct,
       allowUnread,
       excludeAccountIds: [...excluded],
       currentAccountId: current.id
@@ -511,7 +558,8 @@ export async function runAgyQuotaCli(argv, deps = {}) {
         ? {
             ...sanitizeAccountForOutput(view.best.candidate, nowMs),
             eligibleCount: view.best.eligibleCount,
-            geminiUsedPct: view.best.geminiUsedPct
+            geminiUsedPct: view.best.geminiUsedPct,
+            geminiRemainingPct: view.best.geminiRemainingPct
           }
         : null,
       eligibleCount: view.best.eligibleCount,
@@ -670,7 +718,8 @@ export async function runAgyQuotaCli(argv, deps = {}) {
       nowMs,
       maxUsedPct: maxUsedPct ?? view.thresholdPct,
       allowUnread: flags['allow-unread'] === true,
-      refresh: flags.refresh === true
+      refresh: flags.refresh === true,
+      requireGeminiQuota: command === 'switch-next'
     })
 
     const restarted = await (customDeps.restartPlugin ?? defaultRestartPlugin)(customDeps)
