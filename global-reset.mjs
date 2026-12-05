@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process'
+import { isTosDisabled } from './tos-disabled.mjs'
 
 export const DEFAULT_GLOBAL_RESET_FEED_URL = 'https://resetgemini.com/rss.xml'
 export const DEFAULT_AUTO_SWITCH_THRESHOLD_PERCENT = 98
@@ -429,12 +430,28 @@ export function weeklySwitchBalance(windows, nowMs = Date.now()) {
   }
 }
 
+/** Sign-in failure or a Terms-of-Service block. Visible, but not a switch target. */
+export function isCachedSwitchBlocked(account) {
+  return isCachedLoginDead(account) || isTosDisabled(account?.lastError)
+}
+
+/** Saved sign-in failure. These accounts stay visible but are not switch targets until a later refresh clears the error. */
+export function isCachedLoginDead(account) {
+  const error = account?.lastError
+  if (!error || typeof error !== 'object') return false
+  if (error.kind === 'signed_out') return true
+  const message = typeof error.message === 'string' ? error.message : ''
+  return /invalid_grant|登录失效|无法登录|not logged into antigravity|not logged in|not signed in|not authenticated|run agy login|authentication required/i.test(
+    message
+  )
+}
+
 /**
  * Select the best eligible Orca Antigravity account from the switch pool.
  * Score is the smaller of weekly Gemini remaining and weekly Opus remaining.
  * Ties go to more Opus remaining, then more Gemini remaining.
  * A score of 0 is not a candidate. Five-hour windows do not affect the score.
- * Excluded (`inSwitchPool === false`), local-only, active, and expired accounts are never selected.
+ * Excluded (`inSwitchPool === false`), local-only, active, expired, signed-out, and Terms-of-Service disabled accounts are never selected.
  * `options.maxUsedPct` is the auto-switch trigger on the active account and does not filter destinations.
  */
 export function selectBestSwitchCandidate(accounts = [], options = {}) {
@@ -457,7 +474,7 @@ export function selectBestSwitchCandidate(accounts = [], options = {}) {
     if (excluded.has(account.id)) {
       continue
     }
-    if (isAccountExpired(account, nowMs)) {
+    if (isAccountExpired(account, nowMs) || isCachedSwitchBlocked(account)) {
       continue
     }
     const balance = weeklySwitchBalance(account.windows, nowMs)

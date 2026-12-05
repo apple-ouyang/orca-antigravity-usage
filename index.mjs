@@ -8,6 +8,7 @@ import {
   openAuthUrlInBrowser,
   parseNativeCredential,
   readNativeHostCredential,
+  runAgyInSandbox,
   runAgyQuotaInSandbox,
   selectOrcaAntigravityAccount
 } from './credentials.mjs'
@@ -24,8 +25,16 @@ import {
   fetchResetFeedText,
   isSafeResetFeedUrl,
   latestResetEventFromRss,
+  isCachedSwitchBlocked,
   selectBestSwitchCandidate
 } from './global-reset.mjs'
+import {
+  TOS_DISABLED_MESSAGE,
+  agyCliLogDir,
+  findTosDisabledSince,
+  isTosDisabled,
+  isTosDisabledText
+} from './tos-disabled.mjs'
 
 export const STATUS_BAR_ITEM_ID = 'agy-quota'
 export const DEFAULT_POLL_INTERVAL_MINUTES = 15
@@ -237,6 +246,9 @@ function extractJson(text) {
 export function parseAgyUsageOutput(stdout, stderr = '') {
   const out = typeof stdout === 'string' ? stdout : ''
   const err = typeof stderr === 'string' ? stderr : ''
+  if (isTosDisabledText(`${out}\n${err}`)) {
+    return { kind: 'tos_disabled' }
+  }
   const envelope = extractJson(out)
   if (envelope) {
     const parsed = parseEnvelope(envelope)
@@ -463,7 +475,9 @@ export function sanitizeStoredCache(raw) {
     accountMeta: {},
     switchPoolDisabledIds: [],
     autoSwitchOverride: null,
-    lastGlobalReset: null
+    lastGlobalReset: null,
+    serviceWatchSince: null,
+    tosNotifiedFor: null
   }
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return empty
@@ -527,6 +541,10 @@ export function sanitizeStoredCache(raw) {
     : []
   const autoSwitchOverride = typeof raw.autoSwitchOverride === 'boolean' ? raw.autoSwitchOverride : null
   const lastGlobalReset = sanitizeLastGlobalReset(raw.lastGlobalReset)
+  const serviceWatchSince =
+    typeof raw.serviceWatchSince === 'string' && Number.isFinite(Date.parse(raw.serviceWatchSince)) ? raw.serviceWatchSince : null
+  const tosNotifiedFor =
+    typeof raw.tosNotifiedFor === 'string' && raw.tosNotifiedFor.trim() ? raw.tosNotifiedFor.trim().slice(0, 80) : null
   return {
     version: 1,
     accounts,
@@ -535,7 +553,9 @@ export function sanitizeStoredCache(raw) {
     accountMeta,
     switchPoolDisabledIds,
     autoSwitchOverride,
-    lastGlobalReset
+    lastGlobalReset,
+    serviceWatchSince,
+    tosNotifiedFor
   }
 }
 
@@ -549,6 +569,19 @@ function resolveAccountMetaFields(account, cache, ledger) {
   const autoRenew = manual ? manual.autoRenew === true : fromCsv?.autoRenew === true
   const metaSource = manual ? 'manual' : fromCsv ? 'ledger' : null
   return { plan, expiresAt, expiryNote, autoRenew, metaSource }
+}
+
+function visibleAccountError(activeStatus, activeError, cachedError) {
+  if (isTosDisabled(activeError)) {
+    return activeError
+  }
+  if (isTosDisabled(cachedError)) {
+    return cachedError
+  }
+  if (activeStatus === 'ok') {
+    return null
+  }
+  return activeError ?? cachedError ?? null
 }
 
 /** Merge saved Orca roster, extra plugin-authorized accounts, cached quotas, and credential flags. */
@@ -651,7 +684,7 @@ export function mergeAccountsWithCache(roster, activeWindows, options = {}) {
         status,
         windows,
         updatedAt,
-        lastError: activeStatus === 'ok' ? null : activeError ?? cached?.lastError ?? null,
+        lastError: visibleAccountError(activeStatus, activeError, cached?.lastError),
         hasCredential,
         inSwitchPool,
         recommendedSwitch: false,
@@ -697,6 +730,9 @@ export function mergeAccountsWithCache(roster, activeWindows, options = {}) {
 
   rows.sort((left, right) => {
     if (left.active !== right.active) return Number(right.active) - Number(left.active)
+    const leftDead = isCachedSwitchBlocked(left)
+    const rightDead = isCachedSwitchBlocked(right)
+    if (leftDead !== rightDead) return Number(rightDead) - Number(leftDead)
     const leftHasData = Number(Boolean(left.windows && left.windows.length > 0))
     const rightHasData = Number(Boolean(right.windows && right.windows.length > 0))
     if (leftHasData !== rightHasData) return rightHasData - leftHasData
@@ -895,6 +931,11 @@ function interpretParsedQuota(parsed) {
   if (parsed.kind === 'signed_out') {
     const error = new Error('agy is not signed in. Run agy in a terminal and sign in.')
     error.kind = 'signed_out'
+    throw error
+  }
+  if (parsed.kind === 'tos_disabled') {
+    const error = new Error(TOS_DISABLED_MESSAGE)
+    error.kind = 'tos_disabled'
     throw error
   }
   const error = new Error('agy did not report quota.')
@@ -1117,6 +1158,15 @@ export function formatStatusBarState(
   const windows = state?.windows ?? null
   const status = state?.status ?? 'idle'
   const lastError = state?.lastError ?? null
+  if (isTosDisabled(lastError)) {
+    return {
+      id: STATUS_BAR_ITEM_ID,
+      icon: 'gauge',
+      text: 'Agy 已停用',
+      tone: 'danger',
+      tooltip: TOS_DISABLED_MESSAGE
+    }
+  }
   if (!windows || windows.length === 0) {
     if (status === 'error') {
       const kind = lastError?.kind
@@ -1243,6 +1293,41 @@ export function createAgyQuotaController(orca, options = {}) {
       : (url) => fetchResetFeedText(url, { env: envForAgy(options.env ?? process.env, options).env }))
   const autoSwitchCooldownMs = options.autoSwitchCooldownMs ?? DEFAULT_AUTO_SWITCH_COOLDOWN_MS
   const resetFeedPollMs = options.resetFeedPollMs ?? DEFAULT_RESET_FEED_POLL_MS
+  const findServiceDisabled =
+    options.findServiceDisabled ??
+    (options.fetchQuota ? async () => null : (sinceMs) => findTosDisabledSince(agyCliLogDir(options.home), sinceMs))
+  const probeServiceDisabled =
+    options.probeServiceDisabled ??
+    (async (credentialContents) => {
+      if (!credentialContents) {
+        return null
+      }
+      const bin = options.bin ?? (await findAgyBinary(options))
+      if (!bin) {
+        return null
+      }
+      const prepared = envForAgy(options.env ?? process.env, options)
+      try {
+        const output = await runAgyInSandbox({
+          bin,
+          credentialContents,
+          env: prepared.env,
+          proxySource: prepared.proxySource,
+          args: ['-p', 'ok', '--output-format', 'json', '--print-timeout', '15s'],
+          timeoutMs: 20_000
+        })
+        const blob = `${output.stdout ?? ''}\n${output.stderr ?? ''}`
+        if (isTosDisabledText(blob)) {
+          return true
+        }
+        if (/"status"\s*:\s*"SUCCESS"/.test(blob)) {
+          return false
+        }
+        return null
+      } catch {
+        return null
+      }
+    })
   const remoteSyncPollMs = options.remoteSyncPollMs ?? REMOTE_SYNC_POLL_MS
   const remoteBusyPollMs = options.remoteBusyPollMs ?? REMOTE_BUSY_POLL_MS
 
@@ -1822,15 +1907,56 @@ export function createAgyQuotaController(orca, options = {}) {
     return created
   }
 
-  function updateCachedAccountQuota(account, windows, updatedAtIso) {
+  function storedTosError(error) {
+    return isTosDisabled(error) ? { kind: 'tos_disabled', message: TOS_DISABLED_MESSAGE } : null
+  }
+
+  async function resolveActiveTosError(account, reason, attemptIso) {
+    const previous = cache.accounts[account.id] ?? null
+    if (typeof cache.serviceWatchSince !== 'string' || !Number.isFinite(Date.parse(cache.serviceWatchSince))) {
+      cache.serviceWatchSince = previous?.updatedAt ?? attemptIso
+    }
+    let tosError = storedTosError(previous?.lastError)
+    const manualRefresh = reason === 'panel-refresh' || reason === 'command' || reason === 'account-refresh'
+    if (manualRefresh && tosError) {
+      const credential = await loadCredential(account.id)
+      const verdict = credential ? await probeServiceDisabled(credential) : null
+      if (verdict === false) {
+        tosError = null
+        cache.serviceWatchSince = attemptIso
+        if (cache.tosNotifiedFor === account.id) {
+          cache.tosNotifiedFor = null
+        }
+      }
+    }
+    if (!tosError) {
+      const sinceMs = Date.parse(cache.serviceWatchSince)
+      if (Number.isFinite(sinceMs)) {
+        let hit = null
+        try {
+          hit = await findServiceDisabled(sinceMs)
+        } catch {
+          hit = null
+        }
+        if (typeof hit === 'number' && Number.isFinite(hit) && hit >= sinceMs) {
+          tosError = { kind: 'tos_disabled', message: TOS_DISABLED_MESSAGE }
+        }
+      }
+    }
+    return tosError
+  }
+
+  function updateCachedAccountQuota(account, windows, updatedAtIso, lastError = undefined) {
+    const prev = cache.accounts[account.id] ?? null
+    const resolved = lastError === undefined ? storedTosError(prev?.lastError) : storedTosError(lastError)
     cache.accounts[account.id] = {
       id: account.id,
       label: account.label,
-      email: account.email ?? cache.accounts[account.id]?.email ?? null,
-      subject: account.subject ?? cache.accounts[account.id]?.subject ?? null,
+      email: account.email ?? prev?.email ?? null,
+      subject: account.subject ?? prev?.subject ?? null,
       windows: windows.map((window) => ({ ...window })),
       updatedAt: updatedAtIso,
-      lastError: null
+      lastError: resolved
     }
   }
 
@@ -2061,7 +2187,8 @@ export function createAgyQuotaController(orca, options = {}) {
       if (windows.length === 0) {
         throw makeSafeError('no_quota', 'agy did not report quota.')
       }
-      updateCachedAccountQuota(active, windows, attemptIso)
+      const tosError = await resolveActiveTosError(active, reason, attemptIso)
+      updateCachedAccountQuota(active, windows, attemptIso, tosError)
       await persistCache()
 
       promptLatched = false
@@ -2069,7 +2196,18 @@ export function createAgyQuotaController(orca, options = {}) {
       state.status = 'ok'
       state.windows = windows
       state.updatedAt = attemptIso
-      state.lastError = null
+      state.lastError = tosError
+      if (
+        tosError &&
+        cache.tosNotifiedFor !== active.id &&
+        reason !== 'account-switch' &&
+        reason !== 'auto-switch'
+      ) {
+        cache.tosNotifiedFor = active.id
+        await persistCache()
+        await notifyAccountSwitch('Antigravity 账号已停用', `${active.label || active.id.slice(0, 8)} 因违反服务条款已停用`)
+        orca.log(`[agy-usage-status] service disabled (tos, ${active.id.slice(0, 8)})`)
+      }
       const accounts = rebuildAccounts()
 
       const tone = computeQuotaTone(windows, config.warnThresholdPercent)
@@ -2109,7 +2247,15 @@ export function createAgyQuotaController(orca, options = {}) {
         stopPolling()
       }
       state.status = state.windows ? 'stale' : 'error'
-      state.lastError = { kind, message: error instanceof Error ? error.message : 'agy quota read failed' }
+      state.lastError = {
+        kind,
+        message:
+          kind === 'tos_disabled'
+            ? TOS_DISABLED_MESSAGE
+            : error instanceof Error
+              ? error.message
+              : 'agy quota read failed'
+      }
       rebuildAccounts()
       await syncStatusBar()
       postStateToPanels()
@@ -2190,7 +2336,14 @@ export function createAgyQuotaController(orca, options = {}) {
       if (windows.length === 0) {
         throw makeSafeError('no_quota', 'agy 未返回额度数据')
       }
-      updateCachedAccountQuota(target, windows, attemptIso)
+      let sticky = storedTosError(cache.accounts[target.id]?.lastError)
+      if (sticky) {
+        const verdict = await probeServiceDisabled(credential)
+        if (verdict === false) {
+          sticky = null
+        }
+      }
+      updateCachedAccountQuota(target, windows, attemptIso, sticky)
       await persistCache()
       orca.log(`[agy-usage-status] sandbox refreshed account (${accountId.slice(0, 8)}): windows=${windows.length}`)
     } catch (error) {
@@ -2198,9 +2351,11 @@ export function createAgyQuotaController(orca, options = {}) {
       const message =
         kind === 'signed_out'
           ? '保存的令牌已失效，请重新授权或捕获'
-          : error instanceof Error
-            ? error.message
-            : '刷新该账号失败'
+          : kind === 'tos_disabled'
+            ? TOS_DISABLED_MESSAGE
+            : error instanceof Error
+              ? error.message
+              : '刷新该账号失败'
       updateCachedAccountError(target, kind, message)
       await persistCache()
       orca.log(`[agy-usage-status] sandbox refresh failed (${accountId.slice(0, 8)}, ${kind})`)
@@ -2614,13 +2769,15 @@ export function createAgyQuotaController(orca, options = {}) {
       switchingAccountId = null
       postStateToPanels()
     }
+    cache.serviceWatchSince = new Date(now()).toISOString()
+    await persistCache()
     if (opts.skipRefresh === true) {
       return getPublicState()
     }
     // Call runRefresh directly. refresh() joins inFlightRefresh, and auto-switch
     // invokes selectAccount from inside that same refresh.
     const refreshed = await runRefresh(opts.reason ?? 'account-switch')
-    if (opts.skipUsableCheck === true || !isAuthUnusable(refreshed?.lastError)) {
+    if (opts.skipUsableCheck === true || (!isAuthUnusable(refreshed?.lastError) && !isTosDisabled(refreshed?.lastError))) {
       if ((opts.hop ?? 0) > 0 && refreshed?.status === 'ok') {
         await notifyAccountSwitch(`Antigravity 已切到可用账号`, `当前为 ${target.label}`)
       }
@@ -2639,13 +2796,22 @@ export function createAgyQuotaController(orca, options = {}) {
     const hop = (opts.hop ?? 0) + 1
     const excluded = new Set(opts.excludeAccountIds ?? [])
     excluded.add(failedTarget.id)
-    updateCachedAccountError(failedTarget, 'signed_out', '登录失效，已跳过')
+    const tos = isTosDisabled(state.lastError)
+    const kind = tos ? 'tos_disabled' : 'signed_out'
+    const message = tos ? '账号因违反服务条款已停用，已跳过' : '登录失效，已跳过'
+    updateCachedAccountError(failedTarget, kind, message)
     await persistCache()
     rebuildAccounts()
-    orca.log(`[agy-usage-status] switched account unusable (${failedTarget.id.slice(0, 8)}), trying next`)
-    await notifyAccountSwitch('Antigravity 账号登录失效', `${failedTarget.label} 无法登录，正在切下一个`)
+    orca.log(`[agy-usage-status] switched account unusable (${failedTarget.id.slice(0, 8)}, ${kind}), trying next`)
+    await notifyAccountSwitch(
+      tos ? 'Antigravity 账号已停用' : 'Antigravity 账号登录失效',
+      tos ? `${failedTarget.label} 因违反服务条款已停用，正在切下一个` : `${failedTarget.label} 无法登录，正在切下一个`
+    )
     if (hop >= MAX_UNUSABLE_SWITCH_HOPS) {
-      await notifyAccountSwitch('Antigravity 没有可登录的备用号', '连续多个账号无法登录，已停止自动切号')
+      await notifyAccountSwitch(
+        tos ? 'Antigravity 没有可用的备用号' : 'Antigravity 没有可登录的备用号',
+        tos ? '连续多个账号不可用，已停止自动切号' : '连续多个账号无法登录，已停止自动切号'
+      )
       return getPublicState()
     }
     const best = selectBestSwitchCandidate(rebuildAccounts(), {
@@ -2656,7 +2822,12 @@ export function createAgyQuotaController(orca, options = {}) {
       currentAccountId: failedTarget.id
     })
     if (!best.candidate) {
-      await notifyAccountSwitch('Antigravity 没有可登录的备用号', `${failedTarget.label} 无法登录，切号池里没有下一个`)
+      await notifyAccountSwitch(
+        tos ? 'Antigravity 没有可用的备用号' : 'Antigravity 没有可登录的备用号',
+        tos
+          ? `${failedTarget.label} 因违反服务条款已停用，切号池里没有下一个`
+          : `${failedTarget.label} 无法登录，切号池里没有下一个`
+      )
       return getPublicState()
     }
     return selectAccount(best.candidate.id, {
