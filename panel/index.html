@@ -1256,10 +1256,12 @@
               ? '自动切号：关'
               : 'Auto: OFF'
           elBtnAutoSwitch.title = zh
-            ? '当前账号 Gemini ≥ ' + autoSwitchThreshold + '% 时自动切至切号池最优备用号（对新开 agy 会话生效）'
-            : 'Auto-switch to best pool account when active Gemini >= ' +
+            ? '当前账号 Gemini ≥ ' +
               autoSwitchThreshold +
-              '% (applies to new agy sessions)'
+              '%、登录失效，或读不到额度时，自动切至切号池最优备用号（对新开 agy 会话生效）'
+            : 'Auto-switch to the best pool account when Gemini >= ' +
+              autoSwitchThreshold +
+              '%, the login is dead, or quota cannot be read (applies to new agy sessions)'
           elBtnCheckReset.disabled = globalBusy || resetChecking
           elBtnCheckReset.textContent = resetChecking
             ? zh

@@ -4,7 +4,7 @@
   "execution": "trusted-worker",
   "id": "antigravity-usage",
   "name": "Antigravity Usage",
-  "version": "1.2.7",
+  "version": "1.2.8",
   "description": "Track Antigravity (agy CLI) 5-hour and weekly quota across multiple accounts in Orca's status bar and a Magpie-inspired sidebar panel with switch pools, one-click/auto switching, and ResetGemini global reset sync.",
   "author": {
     "name": "apple-ouyang",
