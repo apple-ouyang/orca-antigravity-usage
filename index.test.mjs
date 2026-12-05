@@ -1014,7 +1014,7 @@ test('public release manifest and subscription defaults contain no private paths
   const manifest = JSON.parse(readFileSync(join(PLUGIN_DIR, 'orca-plugin.json'), 'utf8'))
   assert.equal(manifest.manifestVersion, 2)
   assert.equal(manifest.id, 'antigravity-usage')
-  assert.equal(manifest.version, '1.2.6')
+  assert.equal(manifest.version, '1.2.7')
   assert.equal(manifest.publisher, undefined)
   assert.equal(manifest.license, 'MIT')
   assert.equal(manifest.icon, 'assets/icon.png')
@@ -1074,7 +1074,7 @@ test('sendOrcaE2eeRpc completes NaCl E2EE handshake, handles keepalive, and retu
   const { createRequire } = await import('node:module')
   const { decryptE2eeFrame, encryptE2eeFrame, invokeRemoteAntigravityAction } = await import('./remote-bridge.mjs')
   const req = createRequire(import.meta.url)
-  const nacl = req('./vendor/nacl-fast.min.cjs')
+  const nacl = req('./vendor/nacl-fast.js')
   const serverKp = nacl.box.keyPair()
   const serverPubB64 = Buffer.from(serverKp.publicKey).toString('base64')
   const expectedToken = 'pair-token-demo'

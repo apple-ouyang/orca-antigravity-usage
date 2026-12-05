@@ -5,7 +5,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 
 const require = createRequire(import.meta.url)
-const nacl = require('./vendor/nacl-fast.min.cjs')
+const nacl = require('./vendor/nacl-fast.js')
 
 export const DEFAULT_REMOTE_PLUGIN_KEYS = ['apple-ouyang.antigravity-usage', 'local.antigravity-usage']
 const DEFAULT_RPC_TIMEOUT_MS = 25_000
