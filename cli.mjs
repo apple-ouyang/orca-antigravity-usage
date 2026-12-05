@@ -27,6 +27,7 @@ import {
   sanitizeStoredCache
 } from './index.mjs'
 import { loadSubscriptionLedger } from './subscriptions.mjs'
+import { isTosDisabled } from './tos-disabled.mjs'
 
 export const PLUGIN_KEY = 'apple-ouyang.antigravity-usage'
 
@@ -386,7 +387,7 @@ async function switchUntilLoginWorks({ bundle, customDeps, view, target, nowMs, 
         toAccount
       }
     }
-    if (!isAuthUnusable(probe.error)) {
+    if (!isAuthUnusable(probe.error) && !isTosDisabled(probe.error)) {
       return {
         usable: false,
         switched: current.id !== startedId,

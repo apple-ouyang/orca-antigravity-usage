@@ -150,6 +150,22 @@
         outline-offset: 1px;
       }
       button:disabled { opacity: 0.5; cursor: default; }
+      button.is-loading:disabled { opacity: 1; }
+      button.is-loading {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+      }
+      button.is-loading::before {
+        content: "";
+        width: 10px;
+        height: 10px;
+        border: 1.5px solid color-mix(in srgb, currentColor 30%, transparent);
+        border-top-color: currentColor;
+        border-radius: 999px;
+        animation: agy-spin 0.7s linear infinite;
+        flex-shrink: 0;
+      }
       button.btn-xs {
         padding: 2px 8px;
         font-size: 11px;
@@ -361,6 +377,47 @@
       .account.is-active {
         border-color: color-mix(in srgb, var(--mp-accent) 42%, var(--mp-line));
       }
+      .account.is-login-dead,
+      .account.is-tos-disabled {
+        border-color: color-mix(in srgb, var(--mp-red) 55%, var(--mp-line));
+      }
+      .account.is-busy {
+        position: relative;
+        overflow: hidden;
+      }
+      .account.is-busy::after {
+        content: "";
+        position: absolute;
+        top: 0;
+        left: 0;
+        height: 2px;
+        width: 38%;
+        background: var(--mp-accent);
+        animation: agy-sweep 1s ease-in-out infinite;
+      }
+      .account-busy {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        font-size: 11px;
+        color: var(--mp-accent);
+      }
+      .spinner {
+        width: 12px;
+        height: 12px;
+        border: 1.5px solid color-mix(in srgb, var(--mp-accent) 28%, transparent);
+        border-top-color: var(--mp-accent);
+        border-radius: 999px;
+        animation: agy-spin 0.7s linear infinite;
+        flex-shrink: 0;
+      }
+      @keyframes agy-spin {
+        to { transform: rotate(360deg); }
+      }
+      @keyframes agy-sweep {
+        0% { transform: translateX(-120%); }
+        100% { transform: translateX(320%); }
+      }
       .account-head {
         display: flex;
         align-items: center;
@@ -406,6 +463,10 @@
         color: var(--mp-amber);
         word-break: break-word;
       }
+      .account-error.is-login-dead,
+      .account-error.is-tos-disabled {
+        color: var(--mp-red);
+      }
       .pill {
         flex-shrink: 0;
         font-size: 10px;
@@ -446,6 +507,11 @@
       .pill.best {
         color: var(--mp-green);
         background: var(--mp-green-soft);
+      }
+      .pill.login-dead,
+      .pill.tos-disabled {
+        color: var(--mp-red);
+        background: var(--mp-red-soft);
       }
       button.toggle-on {
         border-color: color-mix(in srgb, var(--mp-green) 38%, var(--mp-line));
@@ -631,6 +697,7 @@
 
         var busy = false
         var authBusy = false
+        var pendingSwitch = { ids: {}, followActive: false }
         var latest = null
         var liveUpdaters = []
         var renderedAuthSessionId = null
@@ -646,6 +713,27 @@
 
         function isZh() {
           return uiLang === 'zh-CN'
+        }
+
+        function isLoginDead(account) {
+          var err = account && account.lastError
+          if (!err) return false
+          if (err.kind === 'signed_out') return true
+          var msg = String(err.message || '')
+          return /invalid_grant|登录失效|无法登录|not logged into antigravity|not logged in|not signed in|not authenticated|authentication required/i.test(msg)
+        }
+
+        function isTosDisabled(account) {
+          var err = account && account.lastError
+          if (!err) return false
+          if (err.kind === 'tos_disabled') return true
+          return /disabled in this account for violation of Terms of Service|antigravity\.google\.com\/appeal|违反服务条款已停用/i.test(String(err.message || ''))
+        }
+
+        function clearPendingSwitch() {
+          pendingSwitch.ids = {}
+          pendingSwitch.followActive = false
+          if (latest) render(latest)
         }
 
         function applyStaticLocale() {
@@ -1088,7 +1176,8 @@
             elUpdated.title = ''
           }
 
-          var globalBusy = busy || syncing.running === true || switchingAccountId !== null
+          var localSwitching = pendingSwitch.followActive === true
+          var globalBusy = busy || syncing.running === true || switchingAccountId !== null || localSwitching
           var autoSwitchEnabled = state && state.autoSwitchEnabled === true
           var autoSwitchThreshold =
             state && typeof state.autoSwitchThresholdPercent === 'number' ? state.autoSwitchThresholdPercent : 98
@@ -1126,10 +1215,12 @@
             elResetBar.hidden = true
           }
 
+          var switchNextBusy = localSwitching || switchingAccountId !== null
           elRefresh.disabled = globalBusy
           elRefresh.textContent = busy ? (zh ? '刷新中…' : 'Refreshing…') : zh ? '刷新' : 'Refresh'
           elBtnSwitchNext.disabled = globalBusy || !recAccountId
-          elBtnSwitchNext.textContent = switchingAccountId
+          elBtnSwitchNext.classList.toggle('is-loading', switchNextBusy)
+          elBtnSwitchNext.textContent = switchNextBusy
             ? zh
               ? '切号中…'
               : 'Switching…'
@@ -1207,9 +1298,9 @@
             bannerMsg = actionNotice
           } else if (syncing.error) {
             bannerMsg = syncing.error
-          } else if (state && state.lastError && state.status !== 'ok') {
+          } else if (state && state.lastError && (state.status !== 'ok' || state.lastError.kind === 'tos_disabled')) {
             bannerMsg = state.lastError.message || (zh ? '额度读取失败' : 'Failed to read quota')
-            bannerDanger = state.lastError.kind === 'prompt'
+            bannerDanger = state.lastError.kind === 'prompt' || state.lastError.kind === 'tos_disabled'
           }
           if (bannerMsg) {
             elBanner.hidden = false
@@ -1225,8 +1316,20 @@
           if (accounts.length > 0) {
             for (var a = 0; a < accounts.length; a += 1) {
               ;(function (account) {
+                var tosOff = isTosDisabled(account)
+                var loginDead = !tosOff && isLoginDead(account)
+                var switchingThis =
+                  (switchingAccountId !== null && switchingAccountId === account.id) ||
+                  pendingSwitch.ids[account.id] === true ||
+                  (localSwitching && account.active)
+                var cardBusy = switchingThis || account.refreshing === true
                 var section = document.createElement('section')
-                section.className = 'account' + (account.active ? ' is-active' : '')
+                section.className =
+                  'account' +
+                  (account.active ? ' is-active' : '') +
+                  (loginDead ? ' is-login-dead' : '') +
+                  (tosOff ? ' is-tos-disabled' : '') +
+                  (cardBusy ? ' is-busy' : '')
 
                 var accountHead = document.createElement('div')
                 accountHead.className = 'account-head'
@@ -1239,12 +1342,24 @@
                 accountLabel.title = account.label || ''
                 accountIdBox.append(accountLabel)
 
+                if (tosOff) {
+                  var tosPill = document.createElement('span')
+                  tosPill.className = 'pill tos-disabled'
+                  tosPill.textContent = zh ? '已停用' : 'Disabled'
+                  accountIdBox.append(tosPill)
+                } else if (loginDead) {
+                  var deadPill = document.createElement('span')
+                  deadPill.className = 'pill login-dead'
+                  deadPill.textContent = zh ? '登录失效' : 'Signed out'
+                  accountIdBox.append(deadPill)
+                }
+
                 if (account.active) {
                   var activePill = document.createElement('span')
                   activePill.className = 'pill'
                   activePill.textContent = zh ? '当前' : 'Active'
                   accountIdBox.append(activePill)
-                } else if (account.recommendedSwitch) {
+                } else if (account.recommendedSwitch && !loginDead && !tosOff) {
                   var bestPill = document.createElement('span')
                   bestPill.className = 'pill best'
                   bestPill.textContent = zh ? '推荐' : 'Best'
@@ -1286,8 +1401,9 @@
                 if (account.active) {
                   var refreshActiveBtn = document.createElement('button')
                   refreshActiveBtn.type = 'button'
-                  refreshActiveBtn.className = 'btn-xs'
-                  refreshActiveBtn.textContent = busy || account.refreshing ? (zh ? '刷新中…' : 'Refreshing…') : zh ? '刷新' : 'Refresh'
+                  refreshActiveBtn.className = 'btn-xs' + (cardBusy ? ' is-loading' : '')
+                  refreshActiveBtn.textContent =
+                    busy || cardBusy ? (zh ? '刷新中…' : 'Refreshing…') : zh ? '刷新' : 'Refresh'
                   refreshActiveBtn.disabled = globalBusy || account.refreshing
                   refreshActiveBtn.addEventListener('click', function () {
                     void loadQuota('quota.refresh')
@@ -1309,22 +1425,24 @@
                   if (account.origin !== 'local') {
                     var switchBtn = document.createElement('button')
                     switchBtn.type = 'button'
-                    switchBtn.className = 'btn-xs btn-primary'
-                    switchBtn.textContent =
-                      switchingAccountId === account.id ? (zh ? '切换中…' : 'Switching…') : zh ? '切换' : 'Switch'
+                    switchBtn.className = 'btn-xs btn-primary' + (switchingThis ? ' is-loading' : '')
+                    switchBtn.textContent = switchingThis ? (zh ? '切换中…' : 'Switching…') : zh ? '切换' : 'Switch'
                     switchBtn.title = zh
                       ? '切换全局 Antigravity 账号（对新开 agy 会话生效）'
                       : 'Switch active Antigravity account (applies to new agy sessions)'
                     switchBtn.disabled = globalBusy || account.refreshing
                     switchBtn.addEventListener('click', function () {
-                      void runAction('account.select', { accountId: account.id }, 35000)
+                      pendingSwitch.ids[account.id] = true
+                      pendingSwitch.followActive = true
+                      if (latest) render(latest)
+                      void runAction('account.select', { accountId: account.id }, 35000).finally(clearPendingSwitch)
                     })
                     actionBox.append(switchBtn)
                   }
                   if (account.hasCredential) {
                     var refreshOneBtn = document.createElement('button')
                     refreshOneBtn.type = 'button'
-                    refreshOneBtn.className = 'btn-xs'
+                    refreshOneBtn.className = 'btn-xs' + (account.refreshing ? ' is-loading' : '')
                     refreshOneBtn.textContent = account.refreshing ? (zh ? '刷新中…' : 'Refreshing…') : zh ? '刷新' : 'Refresh'
                     refreshOneBtn.disabled = globalBusy || account.refreshing
                     refreshOneBtn.addEventListener('click', function () {
@@ -1361,6 +1479,24 @@
 
                 accountHead.append(accountIdBox, actionBox)
                 section.append(accountHead)
+
+                if (cardBusy) {
+                  var busyLine = document.createElement('div')
+                  busyLine.className = 'account-busy'
+                  var spinner = document.createElement('span')
+                  spinner.className = 'spinner'
+                  spinner.setAttribute('aria-hidden', 'true')
+                  var busyText = document.createElement('span')
+                  busyText.textContent = switchingThis
+                    ? zh
+                      ? '正在切换并刷新额度…'
+                      : 'Switching and refreshing quota…'
+                    : zh
+                      ? '正在刷新额度…'
+                      : 'Refreshing quota…'
+                  busyLine.append(spinner, busyText)
+                  section.append(busyLine)
+                }
 
                 var expiryInfo = formatExpiryInfo(account.expiresAt, account.expiryNote, nowMs)
                 var hasSubParts = Boolean(expiryInfo) || (!account.active && Boolean(account.updatedAt)) || !account.plan
@@ -1419,7 +1555,21 @@
                   section.append(subLine)
                 }
 
-                if (account.lastError && account.lastError.message) {
+                if (tosOff) {
+                  var tosLine = document.createElement('div')
+                  tosLine.className = 'account-error is-tos-disabled'
+                  tosLine.textContent = zh
+                    ? '服务条款已停用。一键切号和自动切号会跳过。额度数字仍是缓存。'
+                    : 'Terms of Service disabled. Switch Next and auto-switch skip it. Quota shown is cached.'
+                  section.append(tosLine)
+                } else if (loginDead) {
+                  var deadLine = document.createElement('div')
+                  deadLine.className = 'account-error is-login-dead'
+                  deadLine.textContent = zh
+                    ? '登录已失效。一键切号和自动切号会跳过。额度是旧缓存。'
+                    : 'Sign-in expired. Switch Next and auto-switch skip it. Quota shown is cached.'
+                  section.append(deadLine)
+                } else if (account.lastError && account.lastError.message) {
                   var errLine = document.createElement('div')
                   errLine.className = 'account-error'
                   errLine.textContent = account.lastError.message
@@ -1572,7 +1722,12 @@
         })
         elBtnSwitchNext.addEventListener('click', function () {
           elSyncConfirm.hidden = true
-          void runAction('account.switchNext', {}, 35000)
+          pendingSwitch.followActive = true
+          if (latest && typeof latest.recommendedSwitchAccountId === 'string') {
+            pendingSwitch.ids[latest.recommendedSwitchAccountId] = true
+          }
+          if (latest) render(latest)
+          void runAction('account.switchNext', {}, 35000).finally(clearPendingSwitch)
         })
         elBtnAutoSwitch.addEventListener('click', function () {
           var nextEnabled = !(latest && latest.autoSwitchEnabled === true)

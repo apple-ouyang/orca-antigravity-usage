@@ -217,6 +217,55 @@ test('classifies signed-out text and a model turn', () => {
   )
 })
 
+test('classifies a Terms of Service disable ahead of a model turn', () => {
+  const sentence =
+    'This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product.\n\nSubmit Appeal: https://antigravity.google.com/appeal'
+  assert.equal(parseAgyUsageOutput('', `error: ${sentence}`).kind, 'tos_disabled')
+  assert.equal(
+    parseAgyUsageOutput(JSON.stringify({ status: 'ERROR', num_turns: 1, response: '', error: sentence }), sentence).kind,
+    'tos_disabled'
+  )
+  assert.equal(parseAgyUsageOutput(JSON_FIXTURE).kind, 'ok')
+  assert.equal(isAuthUnusable({ kind: 'tos_disabled', message: '账号因违反服务条款已停用' }), false)
+  const bar = formatStatusBarState(
+    {
+      status: 'ok',
+      windows: parseAgyUsageOutput(JSON_FIXTURE).windows,
+      lastError: { kind: 'tos_disabled', message: '账号因违反服务条款已停用' }
+    },
+    80,
+    Date.parse('2026-12-05T02:50:00.000Z')
+  )
+  assert.equal(bar.text, 'Agy 已停用')
+  assert.equal(bar.tone, 'danger')
+  assert.ok(bar.tooltip.length < 256)
+  assert.doesNotMatch(bar.tooltip, /appeal|@/)
+})
+
+test('reads a Terms of Service log line as a local timestamp', async () => {
+  const { latestTosEventMs, findTosDisabledSince } = await import('./tos-disabled.mjs')
+  const line =
+    'E1205 10:43:09.146342 errorreport.go:282] transport error (PermissionDenied, HTTP 403): This service has been disabled in this account for violation of Terms of Service.'
+  const stamp = latestTosEventMs('acp-server-20261205_104303-5437.log', line)
+  const since = new Date(2026, 11, 5, 10, 42, 46).getTime()
+  assert.equal(stamp, new Date(2026, 11, 5, 10, 43, 9).getTime())
+  assert.ok(stamp > since)
+  const older = latestTosEventMs('acp-server-20261205_104303-5437.log', line.replace('10:43:09', '10:40:00'))
+  assert.ok(older < since)
+  const found = await findTosDisabledSince('/logs', since, {
+    readdir: async () => ['acp-server-20261205_104303-5437.log', 'notes.txt'],
+    stat: async () => ({ mtimeMs: stamp }),
+    readFile: async () => line
+  })
+  assert.equal(found, stamp)
+  const missed = await findTosDisabledSince('/logs', stamp + 1000, {
+    readdir: async () => ['acp-server-20261205_104303-5437.log'],
+    stat: async () => ({ mtimeMs: stamp }),
+    readFile: async () => line
+  })
+  assert.equal(missed, null)
+})
+
 test('status bar shows the five-hour used percents and local tooltip times', () => {
   const parsed = parseAgyUsageOutput(JSON_FIXTURE)
   const nowMs = Date.parse('2026-11-28T08:05:00.000Z')
@@ -481,6 +530,9 @@ test('panel html inline script parses cleanly and obeys Orca panel shell constra
   assert.match(html, /formatResetPassedCaption/)
   assert.match(html, /预计已在 /)
   assert.match(html, /account\.select/)
+  assert.match(html, /登录失效/)
+  assert.match(html, /已停用/)
+  assert.match(html, /agy-spin/)
   assert.match(html, /account\.setMeta/)
   assert.match(html, /formatExpiryInfo/)
   assert.match(html, /refreshActiveBtn/)
@@ -962,7 +1014,7 @@ test('public release manifest and subscription defaults contain no private paths
   const manifest = JSON.parse(readFileSync(join(PLUGIN_DIR, 'orca-plugin.json'), 'utf8'))
   assert.equal(manifest.manifestVersion, 2)
   assert.equal(manifest.id, 'antigravity-usage')
-  assert.equal(manifest.version, '1.2.4')
+  assert.equal(manifest.version, '1.2.6')
   assert.equal(manifest.publisher, undefined)
   assert.equal(manifest.license, 'MIT')
   assert.equal(manifest.icon, 'assets/icon.png')
@@ -1360,6 +1412,332 @@ test('weekly switch balance prefers 50/50 over 100 Gemini plus 20 Opus and ignor
   )
   assert.equal(tie.candidate.id, 'more-opus')
   assert.equal(tie.balancePct, 20)
+
+  const skippedDead = selectBestSwitchCandidate(
+    [
+      account('dead-full', [weekly('gemini-weekly', 'Gemini', 0), weekly('3p-weekly', 'Claude/GPT', 0)], {
+        lastError: { kind: 'signed_out', message: '登录失效' }
+      }),
+      account('live', [weekly('gemini-weekly', 'Gemini', 40), weekly('3p-weekly', 'Claude/GPT', 40)])
+    ],
+    { nowMs }
+  )
+  assert.equal(skippedDead.candidate.id, 'live')
+  assert.equal(skippedDead.eligibleCount, 1)
+
+  const skippedTos = selectBestSwitchCandidate(
+    [
+      account('banned-full', [weekly('gemini-weekly', 'Gemini', 0), weekly('3p-weekly', 'Claude/GPT', 0)], {
+        lastError: { kind: 'tos_disabled', message: '账号因违反服务条款已停用' }
+      }),
+      account('live', [weekly('gemini-weekly', 'Gemini', 40), weekly('3p-weekly', 'Claude/GPT', 40)])
+    ],
+    { nowMs }
+  )
+  assert.equal(skippedTos.candidate.id, 'live')
+  assert.equal(skippedTos.eligibleCount, 1)
+})
+
+test('signed-out account is listed immediately after the active account', async () => {
+  const { mergeAccountsWithCache } = await import('./index.mjs')
+  const weekly = (id, usedPct) => ({
+    id,
+    group: id.startsWith('3p') ? 'Claude/GPT' : 'Gemini',
+    window: 'weekly',
+    usedPct,
+    resetsAt: '2026-12-10T00:00:00.000Z'
+  })
+  const rows = mergeAccountsWithCache(
+    {
+      accounts: [
+        { id: 'live', label: 'live@example.com', active: true },
+        { id: 'fresh', label: 'fresh@example.com', active: false },
+        { id: 'dead', label: 'dead@example.com', active: false }
+      ]
+    },
+    [weekly('gemini-weekly', 10), weekly('3p-weekly', 10)],
+    {
+      nowMs: Date.parse('2026-12-04T12:00:00.000Z'),
+      activeStatus: 'ok',
+      activeUpdatedAt: '2026-12-04T12:00:00.000Z',
+      credentialIds: ['live', 'fresh', 'dead'],
+      cache: {
+        accounts: {
+          fresh: {
+            id: 'fresh',
+            updatedAt: '2026-12-04T12:00:00.000Z',
+            windows: [weekly('gemini-weekly', 1), weekly('3p-weekly', 1)]
+          },
+          dead: {
+            id: 'dead',
+            updatedAt: '2026-12-01T00:00:00.000Z',
+            windows: [weekly('gemini-weekly', 0), weekly('3p-weekly', 0)],
+            lastError: { kind: 'signed_out', message: '登录已失效' }
+          }
+        },
+        extraAccounts: [],
+        credentialAccountIds: ['live', 'fresh', 'dead'],
+        accountMeta: {},
+        switchPoolDisabledIds: []
+      }
+    }
+  )
+  assert.deepEqual(
+    rows.map((row) => row.id),
+    ['live', 'dead', 'fresh']
+  )
+})
+
+test('Terms-of-Service account is listed immediately after the active account', async () => {
+  const { mergeAccountsWithCache } = await import('./index.mjs')
+  const weekly = (id, usedPct) => ({
+    id,
+    group: id.startsWith('3p') ? 'Claude/GPT' : 'Gemini',
+    window: 'weekly',
+    usedPct,
+    resetsAt: '2026-12-10T00:00:00.000Z'
+  })
+  const rows = mergeAccountsWithCache(
+    {
+      accounts: [
+        { id: 'live', label: 'live@example.com', active: true },
+        { id: 'fresh', label: 'fresh@example.com', active: false },
+        { id: 'banned', label: 'banned@example.com', active: false }
+      ]
+    },
+    [weekly('gemini-weekly', 10), weekly('3p-weekly', 10)],
+    {
+      nowMs: Date.parse('2026-12-04T12:00:00.000Z'),
+      activeStatus: 'ok',
+      activeUpdatedAt: '2026-12-04T12:00:00.000Z',
+      credentialIds: ['live', 'fresh', 'banned'],
+      cache: {
+        accounts: {
+          fresh: {
+            id: 'fresh',
+            updatedAt: '2026-12-04T12:00:00.000Z',
+            windows: [weekly('gemini-weekly', 1), weekly('3p-weekly', 1)]
+          },
+          banned: {
+            id: 'banned',
+            updatedAt: '2026-12-01T00:00:00.000Z',
+            windows: [weekly('gemini-weekly', 0), weekly('3p-weekly', 0)],
+            lastError: { kind: 'tos_disabled', message: '账号因违反服务条款已停用' }
+          }
+        },
+        extraAccounts: [],
+        credentialAccountIds: ['live', 'fresh', 'banned'],
+        accountMeta: {},
+        switchPoolDisabledIds: []
+      }
+    }
+  )
+  assert.deepEqual(
+    rows.map((row) => row.id),
+    ['live', 'banned', 'fresh']
+  )
+  assert.equal(rows.find((row) => row.id === 'banned').recommendedSwitch, false)
+})
+
+test('active account keeps a Terms of Service mark after quota still reads', async () => {
+  const storage = new Map()
+  const notifications = []
+  const logs = []
+  const windows = [
+    {
+      id: 'gemini-weekly',
+      group: 'Gemini',
+      groupShort: 'Gm',
+      window: 'weekly',
+      windowLabel: '每周',
+      summary: true,
+      label: 'Gemini 每周',
+      usedPct: 2,
+      resetsAt: '2026-12-08T06:32:29Z'
+    },
+    {
+      id: '3p-weekly',
+      group: 'Claude/GPT',
+      groupShort: '3p',
+      window: 'weekly',
+      windowLabel: '每周',
+      summary: true,
+      label: 'Claude/GPT 每周',
+      usedPct: 14,
+      resetsAt: '2026-12-08T01:53:52Z'
+    }
+  ]
+  storage.set('quotaCacheV1', {
+    version: 1,
+    accounts: {
+      'acc-florian': {
+        id: 'acc-florian',
+        label: 'banned@example.com',
+        email: 'banned@example.com',
+        updatedAt: '2026-12-05T02:42:46.000Z',
+        windows
+      }
+    },
+    extraAccounts: [],
+    credentialAccountIds: ['acc-florian'],
+    accountMeta: {},
+    switchPoolDisabledIds: [],
+    autoSwitchOverride: false,
+    lastGlobalReset: null
+  })
+  let hit = Date.parse('2026-12-05T02:43:09.000Z')
+  const orca = {
+    log: (line) => logs.push(line),
+    host: {
+      call: async (method, params) => {
+        if (method === 'settings.get') {
+          return { settings: { autoSwitchEnabled: false, globalResetFeedEnabled: false } }
+        }
+        if (method === 'storage.get') return { value: storage.get(params.key) ?? null }
+        if (method === 'storage.set') {
+          storage.set(params.key, params.value)
+          return { ok: true }
+        }
+        if (method === 'notifications.show') {
+          notifications.push(params)
+          return { ok: true }
+        }
+        if (method === 'secrets.get') return { value: 'saved-token' }
+        return { ok: true }
+      }
+    },
+    panels: { post: () => {} }
+  }
+  const controller = createAgyQuotaController(orca, {
+    now: () => Date.parse('2026-12-05T03:00:00.000Z'),
+    fetchRoster: async () => ({
+      activeAccountId: 'acc-florian',
+      selectedAccountId: 'acc-florian',
+      accounts: [
+        { id: 'acc-florian', label: 'banned@example.com', email: 'banned@example.com', active: true, origin: 'orca' }
+      ]
+    }),
+    fetchQuota: async () => ({ windows }),
+    findServiceDisabled: async () => hit,
+    probeServiceDisabled: async () => false,
+    loadSubscriptionLedger: () => new Map(),
+    setInterval: () => 1,
+    clearInterval: () => {}
+  })
+  await controller.hydrateFromCache()
+  const first = await controller.refresh({ reason: 'poll' })
+  assert.equal(first.status, 'ok')
+  assert.equal(first.lastError.kind, 'tos_disabled')
+  assert.equal(first.lastError.message, '账号因违反服务条款已停用')
+  assert.equal(first.windows.length, 2)
+  assert.equal(first.accounts.find((account) => account.active).lastError.kind, 'tos_disabled')
+  assert.equal(notifications.length, 1)
+  assert.match(notifications[0].title, /已停用/)
+  assert.equal(logs.some((line) => line.includes('@')), false)
+  assert.match(logs.join('\n'), /service disabled \(tos, acc-flor/)
+  hit = null
+  const second = await controller.refresh({ reason: 'poll' })
+  assert.equal(second.lastError.kind, 'tos_disabled')
+  assert.equal(notifications.length, 1)
+  const cleared = await controller.refresh({ reason: 'panel-refresh' })
+  assert.equal(cleared.lastError, null)
+  assert.equal(cleared.status, 'ok')
+  controller.dispose()
+})
+
+test('switch hops off a Terms of Service account without calling it a dead login', async () => {
+  const storage = new Map()
+  const notifications = []
+  const logs = []
+  const switched = []
+  let activeId = 'acc-main'
+  const weekly = (id, group, usedPct) => ({
+    id,
+    group,
+    groupShort: group === 'Gemini' ? 'Gm' : '3p',
+    window: 'weekly',
+    windowLabel: '每周',
+    summary: true,
+    label: `${group} 每周`,
+    usedPct,
+    resetsAt: '2026-12-10T00:00:00.000Z'
+  })
+  storage.set('quotaCacheV1', {
+    version: 1,
+    accounts: {
+      'acc-good': {
+        id: 'acc-good',
+        label: 'good@example.com',
+        email: 'good@example.com',
+        updatedAt: '2026-12-05T01:00:00.000Z',
+        windows: [weekly('gemini-weekly', 'Gemini', 20), weekly('3p-weekly', 'Claude/GPT', 20)]
+      }
+    },
+    extraAccounts: [],
+    credentialAccountIds: [],
+    accountMeta: {},
+    switchPoolDisabledIds: [],
+    autoSwitchOverride: false,
+    lastGlobalReset: null
+  })
+  const orca = {
+    log: (line) => logs.push(line),
+    host: {
+      call: async (method, params) => {
+        if (method === 'settings.get') {
+          return { settings: { autoSwitchEnabled: false, globalResetFeedEnabled: false } }
+        }
+        if (method === 'storage.get') return { value: storage.get(params.key) ?? null }
+        if (method === 'storage.set') {
+          storage.set(params.key, params.value)
+          return { ok: true }
+        }
+        if (method === 'notifications.show') {
+          notifications.push(params)
+          return { ok: true }
+        }
+        return { ok: true }
+      }
+    },
+    panels: { post: () => {} }
+  }
+  const controller = createAgyQuotaController(orca, {
+    now: () => Date.parse('2026-12-05T03:00:00.000Z'),
+    fetchRoster: async () => ({
+      activeAccountId: activeId,
+      selectedAccountId: activeId,
+      accounts: [
+        { id: 'acc-main', label: 'main@example.com', email: 'main@example.com', active: activeId === 'acc-main', origin: 'orca' },
+        { id: 'acc-banned', label: 'banned@example.com', email: 'banned@example.com', active: activeId === 'acc-banned', origin: 'orca' },
+        { id: 'acc-good', label: 'good@example.com', email: 'good@example.com', active: activeId === 'acc-good', origin: 'orca' }
+      ]
+    }),
+    selectOrcaAccount: async (id) => {
+      switched.push(id)
+      activeId = id
+    },
+    fetchQuota: async () => {
+      if (activeId === 'acc-banned') {
+        const error = new Error('This service has been disabled in this account for violation of Terms of Service.')
+        error.kind = 'tos_disabled'
+        throw error
+      }
+      return { windows: [weekly('gemini-weekly', 'Gemini', 20), weekly('3p-weekly', 'Claude/GPT', 20)] }
+    },
+    loadSubscriptionLedger: () => new Map(),
+    setInterval: () => 1,
+    clearInterval: () => {}
+  })
+  await controller.hydrateFromCache()
+  const after = await controller.selectAccount('acc-banned')
+  assert.deepEqual(switched, ['acc-banned', 'acc-good'])
+  assert.equal(after.status, 'ok')
+  assert.equal(after.accounts.find((account) => account.active).id, 'acc-good')
+  assert.equal(after.accounts.find((account) => account.id === 'acc-banned').lastError.kind, 'tos_disabled')
+  assert.ok(notifications.some((note) => note.title.includes('已停用') && note.body.includes('正在切下一个')))
+  assert.equal(notifications.some((note) => note.title.includes('登录失效') || note.body.includes('无法登录')), false)
+  assert.equal(logs.some((line) => line.includes('@')), false)
+  controller.dispose()
 })
 
 test('switch pool exclusion, one-click switchNext, and auto-switch respect excluded accounts and global reset', async () => {

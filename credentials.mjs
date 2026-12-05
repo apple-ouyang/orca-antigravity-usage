@@ -282,8 +282,18 @@ async function readSandboxTokenIfValid(tmpHome) {
   }
 }
 
-/** Run `agy -p /usage` inside an isolated temp HOME with file-backed OAuth credentials. */
-export async function runAgyQuotaInSandbox({ bin, credentialContents, env, proxySource = 'env', exec = execFile }) {
+const USAGE_SANDBOX_ARGS = ['-p', '/usage', '--output-format', 'json', '--print-timeout', '20s']
+
+/** Run one agy command inside an isolated temp HOME with file-backed OAuth credentials. */
+export async function runAgyInSandbox({
+  bin,
+  credentialContents,
+  env,
+  args,
+  proxySource = 'env',
+  exec = execFile,
+  timeoutMs = SANDBOX_FETCH_TIMEOUT_MS
+}) {
   parseNativeCredential(credentialContents)
   const tmpHome = await prepareSandboxHome('agy-quota-', credentialContents)
   const sandboxEnv = buildSandboxEnv(env, tmpHome)
@@ -291,9 +301,9 @@ export async function runAgyQuotaInSandbox({ bin, credentialContents, env, proxy
     const output = await new Promise((resolve, reject) => {
       exec(
         bin,
-        ['-p', '/usage', '--output-format', 'json', '--print-timeout', '20s'],
+        args,
         {
-          timeout: SANDBOX_FETCH_TIMEOUT_MS,
+          timeout: timeoutMs,
           maxBuffer: MAX_OUTPUT_BYTES,
           cwd: tmpHome,
           env: sandboxEnv,
@@ -320,6 +330,11 @@ export async function runAgyQuotaInSandbox({ bin, credentialContents, env, proxy
   } finally {
     await rm(tmpHome, { recursive: true, force: true }).catch(() => {})
   }
+}
+
+/** Run `agy -p /usage` inside an isolated temp HOME with file-backed OAuth credentials. */
+export async function runAgyQuotaInSandbox(options) {
+  return runAgyInSandbox({ ...options, args: options.args ?? USAGE_SANDBOX_ARGS })
 }
 
 /** Interactive OAuth login manager running an isolated `agy` process without touching Keychain. */
