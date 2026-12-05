@@ -1232,20 +1232,20 @@
               ? '一键切到 ' +
                 (recLabel || '备用号') +
                 (recBalancePct !== null
-                  ? '（每周综合剩余 ' + recBalancePct + '%）'
+                  ? '（Gemini 剩余 ' + recBalancePct + '%）'
                   : recGeminiPct !== null
-                    ? '（Gemini 每周 ' + recGeminiPct + '% 已用）'
+                    ? '（Gemini 剩余 ' + Math.max(0, 100 - recGeminiPct) + '%）'
                     : '（未读取额度）')
               : 'Switch to ' +
                 (recLabel || 'next account') +
                 (recBalancePct !== null
-                  ? ' (weekly balance ' + recBalancePct + '% left)'
+                  ? ' (Gemini ' + recBalancePct + '% left)'
                   : recGeminiPct !== null
-                    ? ' (Gemini weekly ' + recGeminiPct + '% used)'
+                    ? ' (Gemini ' + Math.max(0, 100 - recGeminiPct) + '% left)'
                     : ' (quota unread)')
             : zh
-              ? '切号池中暂无可用备用账号'
-              : 'No eligible backup account in switch pool'
+              ? '切号池中暂无有 Gemini 额度的备用账号'
+              : 'No pooled account with remaining Gemini quota'
           elBtnAutoSwitch.disabled = globalBusy
           elBtnAutoSwitch.className = 'btn-xs' + (autoSwitchEnabled ? ' toggle-on' : '')
           elBtnAutoSwitch.textContent = autoSwitchEnabled
