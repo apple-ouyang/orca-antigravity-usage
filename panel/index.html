@@ -378,8 +378,12 @@
         border-color: color-mix(in srgb, var(--mp-accent) 42%, var(--mp-line));
       }
       .account.is-login-dead,
-      .account.is-tos-disabled {
+      .account.is-tos-disabled,
+      .account.is-account-blocked {
         border-color: color-mix(in srgb, var(--mp-red) 55%, var(--mp-line));
+      }
+      .account.is-official-error {
+        border-color: color-mix(in srgb, var(--mp-amber) 55%, var(--mp-line));
       }
       .account.is-busy {
         position: relative;
@@ -464,7 +468,8 @@
         word-break: break-word;
       }
       .account-error.is-login-dead,
-      .account-error.is-tos-disabled {
+      .account-error.is-tos-disabled,
+      .account-error.is-account-blocked {
         color: var(--mp-red);
       }
       .pill {
@@ -509,9 +514,14 @@
         background: var(--mp-green-soft);
       }
       .pill.login-dead,
-      .pill.tos-disabled {
+      .pill.tos-disabled,
+      .pill.account-blocked {
         color: var(--mp-red);
         background: var(--mp-red-soft);
+      }
+      .pill.official-error {
+        color: var(--mp-amber);
+        background: var(--mp-amber-soft);
       }
       button.toggle-on {
         border-color: color-mix(in srgb, var(--mp-green) 38%, var(--mp-line));
@@ -728,6 +738,26 @@
           if (!err) return false
           if (err.kind === 'tos_disabled') return true
           return /disabled in this account for violation of Terms of Service|antigravity\.google\.com\/appeal|违反服务条款已停用/i.test(String(err.message || ''))
+        }
+
+        function accountErrorBadge(account, zh) {
+          var err = account && account.lastError
+          if (!err) return null
+          var kind = String(err.kind || '')
+          var msg = String(err.message || '')
+          if (kind === 'region_unsupported' || /not currently available in your location|location is not eligible|Detected location:|地区不支持/i.test(msg)) {
+            return { severity: 'blocked', label: zh ? '地区不支持' : 'Region blocked' }
+          }
+          if (kind === 'verification_required' || /Verify your account to continue|VALIDATION_REQUIRED|需要验证账号/i.test(msg)) {
+            return { severity: 'blocked', label: zh ? '需验证' : 'Verify account' }
+          }
+          if (kind === 'account_ineligible' || /Account ineligible|not eligible for Antigravity/i.test(msg)) {
+            return { severity: 'blocked', label: zh ? '不可用' : 'Ineligible' }
+          }
+          if (kind === 'official_error') {
+            return { severity: 'official', label: zh ? '官方报错' : 'Official error' }
+          }
+          return null
         }
 
         function clearPendingSwitch() {
@@ -1320,6 +1350,9 @@
               ;(function (account) {
                 var tosOff = isTosDisabled(account)
                 var loginDead = !tosOff && isLoginDead(account)
+                var errBadge = !tosOff && !loginDead ? accountErrorBadge(account, zh) : null
+                var accountBlocked = errBadge && errBadge.severity === 'blocked'
+                var officialErr = errBadge && errBadge.severity === 'official'
                 var switchingThis =
                   (switchingAccountId !== null && switchingAccountId === account.id) ||
                   pendingSwitch.ids[account.id] === true ||
@@ -1331,6 +1364,8 @@
                   (account.active ? ' is-active' : '') +
                   (loginDead ? ' is-login-dead' : '') +
                   (tosOff ? ' is-tos-disabled' : '') +
+                  (accountBlocked ? ' is-account-blocked' : '') +
+                  (officialErr ? ' is-official-error' : '') +
                   (cardBusy ? ' is-busy' : '')
 
                 var accountHead = document.createElement('div')
@@ -1354,6 +1389,14 @@
                   deadPill.className = 'pill login-dead'
                   deadPill.textContent = zh ? '登录失效' : 'Signed out'
                   accountIdBox.append(deadPill)
+                } else if (errBadge) {
+                  var statusPill = document.createElement('span')
+                  statusPill.className = 'pill ' + (accountBlocked ? 'account-blocked' : 'official-error')
+                  statusPill.textContent = errBadge.label
+                  if (account.lastError && account.lastError.message) {
+                    statusPill.title = account.lastError.message
+                  }
+                  accountIdBox.append(statusPill)
                 }
 
                 if (account.active) {
@@ -1361,7 +1404,7 @@
                   activePill.className = 'pill'
                   activePill.textContent = zh ? '当前' : 'Active'
                   accountIdBox.append(activePill)
-                } else if (account.recommendedSwitch && !loginDead && !tosOff) {
+                } else if (account.recommendedSwitch && !loginDead && !tosOff && !errBadge) {
                   var bestPill = document.createElement('span')
                   bestPill.className = 'pill best'
                   bestPill.textContent = zh ? '推荐' : 'Best'
@@ -1573,8 +1616,9 @@
                   section.append(deadLine)
                 } else if (account.lastError && account.lastError.message) {
                   var errLine = document.createElement('div')
-                  errLine.className = 'account-error'
+                  errLine.className = 'account-error' + (accountBlocked ? ' is-account-blocked' : '')
                   errLine.textContent = account.lastError.message
+                  errLine.title = account.lastError.message
                   section.append(errLine)
                 }
 

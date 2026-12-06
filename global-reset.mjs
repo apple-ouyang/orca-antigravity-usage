@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process'
-import { isTosDisabled } from './tos-disabled.mjs'
+import { isAccountBlockingError, isTosDisabled } from './tos-disabled.mjs'
 
 export const DEFAULT_GLOBAL_RESET_FEED_URL = 'https://resetgemini.com/rss.xml'
 export const DEFAULT_AUTO_SWITCH_THRESHOLD_PERCENT = 98
@@ -7,6 +7,13 @@ export const DEFAULT_AUTO_SWITCH_COOLDOWN_MS = 5 * 60_000
 export const DEFAULT_RESET_FEED_POLL_MS = 15 * 60_000
 /** A weekly 0% older than this is unknown, not a full window. */
 export const SWITCH_READING_MAX_AGE_MS = 6 * 60 * 60 * 1000
+/** Rate-cap (5h) usage past this is held back behind accounts with room (Magpie LowShare). */
+export const GEMINI_RATE_CAP_LOW_SHARE = 90
+const WEEK_WINDOW_SPAN_MS = 7 * 24 * 60 * 60 * 1000
+const FIVE_HOUR_WINDOW_SPAN_MS = 5 * 60 * 60 * 1000
+const MIN_PACE_WINDOW_HOURS = 1
+const PACE_BAND_RATIO = 0.9
+const HOUR_MS = 60 * 60 * 1000
 const EARLIEST_VALID_RESET_MS = Date.UTC(2020, 0, 1)
 const RESET_FEED_TIMEOUT_MS = 12_000
 const RESET_FEED_MAX_BYTES = 256 * 1024
@@ -400,13 +407,25 @@ function readingIsFresh(updatedAtMs, nowMs) {
   return Number.isFinite(updatedAtMs) && updatedAtMs <= nowMs && nowMs - updatedAtMs <= SWITCH_READING_MAX_AGE_MS
 }
 
+function accountExpiryAtMs(account, nowMs) {
+  const expiresAt = typeof account?.expiresAt === 'string' ? account.expiresAt.trim() : ''
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(expiresAt)
+  if (!match) {
+    return null
+  }
+  const endOfDay = Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3]), 23, 59, 59)
+  return Number.isFinite(endOfDay) && endOfDay > nowMs ? endOfDay : null
+}
+
 /**
- * Evaluate a cached account's usable Gemini headroom for switching.
+ * Evaluate a cached account's usable Gemini headroom and Magpie-style Smart/Pace urgency.
  * Only Gemini windows (5h and weekly) count; Claude/GPT (3p) windows are ignored.
  * Usable remaining is the bottleneck across active Gemini windows: `100 - max(usedPct)`.
+ * `pacePerHour` is `budgetRemaining / max(hoursUntilDue, 1)` (following Magpie's `Allowance.Pace`),
+ * where `dueAtMs` is the earlier of the window reset (or full 7d/5h span when unstarted) and account expiry.
  * A weekly 0% older than 6 hours without a `globalResetAt` mark is treated as unknown.
  */
-export function geminiSwitchHeadroom(windows, nowMs = Date.now(), updatedAt = null) {
+export function geminiSwitchHeadroom(windows, nowMs = Date.now(), updatedAt = null, account = null) {
   const updatedAtMs =
     typeof updatedAt === 'number' ? updatedAt : typeof updatedAt === 'string' ? Date.parse(updatedAt) : Number.NaN
   const fresh = readingIsFresh(updatedAtMs, nowMs)
@@ -418,13 +437,22 @@ export function geminiSwitchHeadroom(windows, nowMs = Date.now(), updatedAt = nu
       maxUsedPct: null,
       remainingPct: 0,
       weeklyRemainingPct: null,
-      fiveHourRemainingPct: null
+      fiveHourRemainingPct: null,
+      fiveHourUsedPct: null,
+      weeklyResetAtMs: null,
+      fiveHourResetAtMs: null,
+      expiryAtMs: null,
+      dueAtMs: null,
+      pacePerHour: 0,
+      rateCapLow: false
     }
   }
 
   let maxUsedPct = null
   let weeklyUsedPct = null
   let fiveHourUsedPct = null
+  let weeklyResetAtMs = null
+  let fiveHourResetAtMs = null
   let hasUnknownWeekly = false
 
   for (const window of geminiWindows) {
@@ -434,7 +462,9 @@ export function geminiSwitchHeadroom(windows, nowMs = Date.now(), updatedAt = nu
     }
     const hasGlobalReset = typeof window?.globalResetAt === 'string' && window.globalResetAt.length > 0
     const resetTs = window?.resetsAt ? Date.parse(window.resetsAt) : Number.NaN
-    const resetPassed = Number.isFinite(resetTs) && resetTs >= Date.UTC(2000, 0, 1) && resetTs <= nowMs
+    const hasValidReset = Number.isFinite(resetTs) && resetTs >= Date.UTC(2000, 0, 1)
+    const resetPassed = hasValidReset && resetTs <= nowMs
+    const futureReset = hasValidReset && resetTs > nowMs ? resetTs : null
 
     if (window.window === 'weekly') {
       if (!fresh && !hasGlobalReset && eff === 0) {
@@ -443,12 +473,18 @@ export function geminiSwitchHeadroom(windows, nowMs = Date.now(), updatedAt = nu
       }
       weeklyUsedPct = weeklyUsedPct === null ? eff : Math.max(weeklyUsedPct, eff)
       maxUsedPct = maxUsedPct === null ? eff : Math.max(maxUsedPct, eff)
+      if (futureReset !== null && (weeklyResetAtMs === null || futureReset < weeklyResetAtMs)) {
+        weeklyResetAtMs = futureReset
+      }
       continue
     }
 
     if (fresh || hasGlobalReset || resetPassed || eff > 0) {
       if (window.window === '5h') {
         fiveHourUsedPct = fiveHourUsedPct === null ? eff : Math.max(fiveHourUsedPct, eff)
+        if (futureReset !== null && (fiveHourResetAtMs === null || futureReset < fiveHourResetAtMs)) {
+          fiveHourResetAtMs = futureReset
+        }
       }
       maxUsedPct = maxUsedPct === null ? eff : Math.max(maxUsedPct, eff)
     }
@@ -461,23 +497,64 @@ export function geminiSwitchHeadroom(windows, nowMs = Date.now(), updatedAt = nu
       maxUsedPct: null,
       remainingPct: 0,
       weeklyRemainingPct: null,
-      fiveHourRemainingPct: null
+      fiveHourRemainingPct: null,
+      fiveHourUsedPct: null,
+      weeklyResetAtMs: null,
+      fiveHourResetAtMs: null,
+      expiryAtMs: null,
+      dueAtMs: null,
+      pacePerHour: 0,
+      rateCapLow: false
     }
   }
+
+  const remainingPct = Math.min(100, Math.max(0, 100 - maxUsedPct))
+  const weeklyRemainingPct = weeklyUsedPct === null ? null : Math.min(100, Math.max(0, 100 - weeklyUsedPct))
+  const fiveHourRemainingPct = fiveHourUsedPct === null ? null : Math.min(100, Math.max(0, 100 - fiveHourUsedPct))
+  const expiryAtMs = accountExpiryAtMs(account, nowMs)
+
+  // Magpie Allowance.Pace: budget window (weekly) drives urgency; an unstarted window counts as a full 7d span,
+  // and an earlier subscription expiry cuts it short. Accounts with only a 5h window pace over 5h.
+  let dueAtMs
+  let budgetRemaining
+  if (weeklyRemainingPct !== null) {
+    budgetRemaining = weeklyRemainingPct
+    dueAtMs = weeklyResetAtMs ?? nowMs + WEEK_WINDOW_SPAN_MS
+  } else {
+    budgetRemaining = fiveHourRemainingPct ?? remainingPct
+    dueAtMs = fiveHourResetAtMs ?? nowMs + FIVE_HOUR_WINDOW_SPAN_MS
+  }
+  if (expiryAtMs !== null && expiryAtMs < dueAtMs) {
+    dueAtMs = expiryAtMs
+  }
+  const hoursUntilDue = Math.max(MIN_PACE_WINDOW_HOURS, (dueAtMs - nowMs) / HOUR_MS)
+  const pacePerHour = budgetRemaining / hoursUntilDue
 
   return {
     hasGemini: true,
     known: true,
     maxUsedPct,
-    remainingPct: Math.min(100, Math.max(0, 100 - maxUsedPct)),
-    weeklyRemainingPct: weeklyUsedPct === null ? null : Math.min(100, Math.max(0, 100 - weeklyUsedPct)),
-    fiveHourRemainingPct: fiveHourUsedPct === null ? null : Math.min(100, Math.max(0, 100 - fiveHourUsedPct))
+    remainingPct,
+    weeklyRemainingPct,
+    fiveHourRemainingPct,
+    fiveHourUsedPct,
+    weeklyResetAtMs,
+    fiveHourResetAtMs,
+    expiryAtMs,
+    dueAtMs,
+    pacePerHour,
+    rateCapLow: fiveHourUsedPct !== null && fiveHourUsedPct >= GEMINI_RATE_CAP_LOW_SHARE
   }
 }
 
-/** Sign-in failure, an empty quota read, or a Terms-of-Service block. Visible, but not a switch target. */
+/** Sign-in failure, an empty quota read, a Terms-of-Service block, region block, verification requirement, or official account error. Visible, but not a switch target. */
 export function isCachedSwitchBlocked(account) {
-  return isCachedLoginDead(account) || account?.lastError?.kind === 'no_quota' || isTosDisabled(account?.lastError)
+  return (
+    isCachedLoginDead(account) ||
+    account?.lastError?.kind === 'no_quota' ||
+    isTosDisabled(account?.lastError) ||
+    isAccountBlockingError(account?.lastError)
+  )
 }
 
 /** Saved sign-in failure. These accounts stay visible but are not switch targets until a later refresh clears the error. */
@@ -491,13 +568,27 @@ export function isCachedLoginDead(account) {
   )
 }
 
+function compareOptionalHourBucket(aMs, bMs) {
+  const aKnown = typeof aMs === 'number' && Number.isFinite(aMs)
+  const bKnown = typeof bMs === 'number' && Number.isFinite(bMs)
+  if (!aKnown && !bKnown) return 0
+  if (aKnown !== bKnown) return aKnown ? -1 : 1
+  const aHour = Math.floor(aMs / HOUR_MS)
+  const bHour = Math.floor(bMs / HOUR_MS)
+  return aHour - bHour
+}
+
 /**
- * Select the best eligible Orca Antigravity account from the switch pool.
- * Only Gemini quota (5h and weekly) is considered; Claude/GPT usage is ignored.
- * Accounts whose effective Gemini usage is at or above `maxUsedPct` (default 98%) or with 0% remaining are excluded.
- * Candidates are ranked by highest usable Gemini remaining (`100 - maxUsedPct`), then highest weekly Gemini remaining, then newest reading.
- * A weekly 0% older than 6 hours without a `globalResetAt` mark is unknown and does not count as a full window.
- * Excluded (`inSwitchPool === false`), local-only, active, expired, signed-out, no-quota, and Terms-of-Service disabled accounts are never selected.
+ * Select the best eligible Orca Antigravity account from the switch pool using Magpie's Smart/Pace model
+ * applied strictly to Gemini windows (Claude/GPT usage is ignored):
+ * 1. Exclude accounts at/above `maxUsedPct` (default 98%), 0% remaining, excluded, expired, or blocked.
+ * 2. Tier 0 (5h rate cap < 90%; weekly 90-97% stays Tier 0 per Magpie's WeekLow so expiring weekly budget is spent)
+ *    goes ahead of Tier 1 (5h rate cap 90-97%).
+ * 3. Inside Tier 0, group by Magpie's 10% pace bands (`remaining / max(hoursUntilDue, 1h)`): accounts with the most
+ *    Gemini quota at risk of expiring soonest go first. Within the same pace band (e.g. equal usage right after a reset),
+ *    prefer earliest weekly reset (truncated to the hour), then earliest 5h reset, then earliest plan expiry, then more
+ *    Gemini remaining, then newest reading.
+ * 4. Inside Tier 1, prefer highest usable Gemini remaining.
  */
 export function selectBestSwitchCandidate(accounts = [], options = {}) {
   const nowMs = typeof options.nowMs === 'number' && Number.isFinite(options.nowMs) ? options.nowMs : Date.now()
@@ -526,12 +617,19 @@ export function selectBestSwitchCandidate(accounts = [], options = {}) {
     if (isAccountExpired(account, nowMs) || isCachedSwitchBlocked(account)) {
       continue
     }
-    const headroom = geminiSwitchHeadroom(account.windows, nowMs, account.updatedAt)
+    const headroom = geminiSwitchHeadroom(account.windows, nowMs, account.updatedAt, account)
     if (headroom.known) {
       if (headroom.remainingPct > 0 && headroom.maxUsedPct < maxUsedPct) {
         scored.push({
           account,
           hasQuota: true,
+          tier: headroom.rateCapLow ? 1 : 0,
+          pacePerHour: headroom.pacePerHour,
+          paceBand: 0,
+          weeklyResetAtMs: headroom.weeklyResetAtMs,
+          fiveHourResetAtMs: headroom.fiveHourResetAtMs,
+          expiryAtMs: headroom.expiryAtMs,
+          dueAtMs: headroom.dueAtMs,
           geminiRemaining: headroom.remainingPct,
           weeklyRemaining: headroom.weeklyRemainingPct ?? headroom.remainingPct,
           geminiUsedPct: headroom.maxUsedPct,
@@ -542,6 +640,13 @@ export function selectBestSwitchCandidate(accounts = [], options = {}) {
       scored.push({
         account,
         hasQuota: false,
+        tier: 2,
+        pacePerHour: -1,
+        paceBand: Number.MAX_SAFE_INTEGER,
+        weeklyResetAtMs: null,
+        fiveHourResetAtMs: null,
+        expiryAtMs: null,
+        dueAtMs: null,
         geminiRemaining: -1,
         weeklyRemaining: -1,
         geminiUsedPct: null,
@@ -550,15 +655,53 @@ export function selectBestSwitchCandidate(accounts = [], options = {}) {
     }
   }
 
+  // Assign Magpie's 10% pace bands over Tier 0 candidates from highest pace down (consistent strict weak order).
+  const tier0 = scored.filter((item) => item.hasQuota && item.tier === 0)
+  tier0.sort((a, b) => b.pacePerHour - a.pacePerHour)
+  let bandTop = 0
+  let currentBand = 0
+  for (let i = 0; i < tier0.length; i += 1) {
+    const p = tier0[i].pacePerHour
+    if (i === 0) {
+      bandTop = p
+      currentBand = 0
+    } else if (p < PACE_BAND_RATIO * bandTop) {
+      bandTop = p
+      currentBand += 1
+    }
+    tier0[i].paceBand = currentBand
+  }
+
   scored.sort((a, b) => {
     if (a.hasQuota !== b.hasQuota) return Number(b.hasQuota) - Number(a.hasQuota)
+    if (a.tier !== b.tier) return a.tier - b.tier
+    if (a.tier === 0) {
+      if (a.paceBand !== b.paceBand) return a.paceBand - b.paceBand
+      const weeklyCmp = compareOptionalHourBucket(a.weeklyResetAtMs, b.weeklyResetAtMs)
+      if (weeklyCmp !== 0) return weeklyCmp
+      const fiveHourCmp = compareOptionalHourBucket(a.fiveHourResetAtMs, b.fiveHourResetAtMs)
+      if (fiveHourCmp !== 0) return fiveHourCmp
+      const expiryCmp = compareOptionalHourBucket(a.expiryAtMs, b.expiryAtMs)
+      if (expiryCmp !== 0) return expiryCmp
+      if (a.geminiRemaining !== b.geminiRemaining) return b.geminiRemaining - a.geminiRemaining
+      if (a.weeklyRemaining !== b.weeklyRemaining) return b.weeklyRemaining - a.weeklyRemaining
+      return b.updatedTs - a.updatedTs
+    }
     if (a.geminiRemaining !== b.geminiRemaining) return b.geminiRemaining - a.geminiRemaining
     if (a.weeklyRemaining !== b.weeklyRemaining) return b.weeklyRemaining - a.weeklyRemaining
     return b.updatedTs - a.updatedTs
   })
 
   if (scored.length === 0) {
-    return { candidate: null, eligibleCount: 0, geminiUsedPct: null, geminiRemainingPct: null, balancePct: null }
+    return {
+      candidate: null,
+      eligibleCount: 0,
+      geminiUsedPct: null,
+      geminiRemainingPct: null,
+      balancePct: null,
+      pacePerHour: null,
+      dueAt: null
+    }
   }
   const top = scored[0]
   const remaining = top.hasQuota ? top.geminiRemaining : null
@@ -567,6 +710,8 @@ export function selectBestSwitchCandidate(accounts = [], options = {}) {
     eligibleCount: scored.length,
     geminiUsedPct: top.geminiUsedPct,
     geminiRemainingPct: remaining,
-    balancePct: remaining
+    balancePct: remaining,
+    pacePerHour: top.hasQuota ? Number(top.pacePerHour.toFixed(3)) : null,
+    dueAt: top.hasQuota && Number.isFinite(top.dueAtMs) ? new Date(top.dueAtMs).toISOString() : null
   }
 }

@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto'
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { agyCliLogDir, findOfficialErrorSince } from './tos-disabled.mjs'
 
 export const MAX_CREDENTIAL_BYTES = 64 * 1024
 export const KEYCHAIN_SERVICE = 'gemini'
@@ -313,7 +314,7 @@ export async function runAgyInSandbox({
         (error, stdout, stderr) => {
           const out = stdout ?? ''
           const errText = stderr ?? ''
-          if (error && out.trim().length === 0) {
+          if (error && out.trim().length === 0 && (error.killed || error.code === 'ENOENT' || errText.trim().length === 0)) {
             const wrapped = new Error(error.killed ? 'agy timed out' : error.message)
             wrapped.kind = error.killed ? 'timeout' : 'spawn'
             wrapped.proxySource = proxySource
@@ -326,7 +327,8 @@ export async function runAgyInSandbox({
     })
     const after = await readSandboxTokenIfValid(tmpHome)
     const refreshedCredential = after && after.contents !== credentialContents ? after.contents : null
-    return { ...output, refreshedCredential }
+    const logDiagnostic = await findOfficialErrorSince(agyCliLogDir(tmpHome), null, { filePrefix: null }).catch(() => null)
+    return { ...output, refreshedCredential, logDiagnostic }
   } finally {
     await rm(tmpHome, { recursive: true, force: true }).catch(() => {})
   }

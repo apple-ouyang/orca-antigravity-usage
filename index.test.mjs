@@ -1014,7 +1014,7 @@ test('public release manifest and subscription defaults contain no private paths
   const manifest = JSON.parse(readFileSync(join(PLUGIN_DIR, 'orca-plugin.json'), 'utf8'))
   assert.equal(manifest.manifestVersion, 2)
   assert.equal(manifest.id, 'antigravity-usage')
-  assert.equal(manifest.version, '1.2.9')
+  assert.equal(manifest.version, '1.2.10')
   assert.equal(manifest.publisher, undefined)
   assert.equal(manifest.license, 'MIT')
   assert.equal(manifest.icon, 'assets/icon.png')
@@ -3862,4 +3862,317 @@ test('anti-ping-pong expires after 30 minutes so a 5h-recovered account with hig
   assert.deepEqual(switched, ['acc-b', 'acc-a'])
   assert.equal(after.accounts.find((a) => a.active).id, 'acc-a')
   controller.dispose()
+})
+
+test('classifies region-unsupported, verification-required, account-ineligible, and surfaces raw official errors from output or CLI logs', async () => {
+  const { classifyOfficialAgyError, findOfficialErrorSince } = await import('./tos-disabled.mjs')
+  const { parseAgyUsageOutput, readAgyQuota } = await import('./index.mjs')
+  const { selectBestSwitchCandidate } = await import('./global-reset.mjs')
+  const { mkdtempSync, rmSync, writeFileSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+
+  const regionOut = parseAgyUsageOutput(
+    '',
+    'Account ineligible: Your current account is not eligible for Antigravity, because it is not currently available in your location.'
+  )
+  assert.equal(regionOut.kind, 'region_unsupported')
+  assert.match(regionOut.message, /地区不支持/)
+  assert.match(regionOut.message, /not currently available in your location/i)
+
+  const cnOut = classifyOfficialAgyError(
+    'AICode request for fetch_config failed (failed to make AI Code FetchConfig request: PERMISSION_DENIED (code 403): Your location is not eligible for this service at this time. Detected location: CN.); falling back to CCPA'
+  )
+  assert.equal(cnOut.kind, 'region_unsupported')
+  assert.match(cnOut.message, /Detected location: CN/)
+
+  const verifyOut = parseAgyUsageOutput(
+    '',
+    'transport error (PermissionDenied, HTTP 403): Verify your account to continue.: PERMISSION_DENIED (code 403): Verify your account to continue.'
+  )
+  assert.equal(verifyOut.kind, 'verification_required')
+  assert.match(verifyOut.message, /需要验证账号/)
+  assert.match(verifyOut.message, /Verify your account to continue/)
+
+  const ineligibleOut = parseAgyUsageOutput('', 'Account ineligible: Your organization admin has not enabled Antigravity.')
+  assert.equal(ineligibleOut.kind, 'account_ineligible')
+  assert.match(ineligibleOut.message, /organization admin has not enabled Antigravity/)
+
+  const unknownOfficial = parseAgyUsageOutput(
+    JSON.stringify({ status: 'ERROR', error: { message: 'FAILED_PRECONDITION (code 400): Custom upstream policy block' } }),
+    ''
+  )
+  assert.equal(unknownOfficial.kind, 'official_error')
+  assert.match(unknownOfficial.message, /Custom upstream policy block/)
+
+  const redacted = classifyOfficialAgyError('Error: request rejected for Bearer ya29.secret_token_value_1234567890')
+  assert.equal(redacted.kind, 'official_error')
+  assert.equal(redacted.message.includes('ya29.secret_token'), false)
+
+  // Empty stdout/stderr falls back to the agy CLI log written during this invocation.
+  const logDir = mkdtempSync(join(tmpdir(), 'agy-official-log-'))
+  try {
+    const logTime = new Date(2026, 11, 5, 15, 18, 8).getTime()
+    writeFileSync(
+      join(logDir, 'cli-20261205_151800.log'),
+      [
+        'I1205 15:18:01.000000 100 server_oauth.go:100] Starting check',
+        'W1205 15:18:08.875852 589 server_oauth.go:133] Account ineligible: Your current account is not eligible for Antigravity, because it is not currently available in your location.'
+      ].join('\n')
+    )
+    const found = await findOfficialErrorSince(logDir, logTime - 5_000)
+    assert.equal(found.kind, 'region_unsupported')
+    assert.match(found.message, /not currently available in your location/)
+
+    await assert.rejects(
+      () =>
+        readAgyQuota({
+          bin: '/fake/agy',
+          run: async () => ({ stdout: '', stderr: '' }),
+          logDir,
+          now: () => logTime - 1_000
+        }),
+      (err) => err.kind === 'region_unsupported' && /not currently available in your location/.test(err.message)
+    )
+  } finally {
+    rmSync(logDir, { recursive: true, force: true })
+  }
+
+  // Blocked official error accounts are skipped by candidate selection.
+  const nowMs = Date.parse('2026-12-05T16:00:00.000Z')
+  const best = selectBestSwitchCandidate(
+    [
+      {
+        id: 'region-blocked',
+        origin: 'orca',
+        active: false,
+        inSwitchPool: true,
+        updatedAt: '2026-12-05T15:50:00.000Z',
+        lastError: { kind: 'region_unsupported', message: '地区不支持：not available in your location' },
+        windows: [{ id: 'gemini-weekly', group: 'Gemini', window: 'weekly', usedPct: 0, resetsAt: '2026-12-10T00:00:00.000Z' }]
+      },
+      {
+        id: 'verify-needed',
+        origin: 'orca',
+        active: false,
+        inSwitchPool: true,
+        updatedAt: '2026-12-05T15:50:00.000Z',
+        lastError: { kind: 'verification_required', message: '需要验证账号：Verify your account to continue.' },
+        windows: [{ id: 'gemini-weekly', group: 'Gemini', window: 'weekly', usedPct: 0, resetsAt: '2026-12-10T00:00:00.000Z' }]
+      },
+      {
+        id: 'healthy',
+        origin: 'orca',
+        active: false,
+        inSwitchPool: true,
+        updatedAt: '2026-12-05T15:50:00.000Z',
+        windows: [{ id: 'gemini-weekly', group: 'Gemini', window: 'weekly', usedPct: 35, resetsAt: '2026-12-10T00:00:00.000Z' }]
+      }
+    ],
+    { nowMs }
+  )
+  assert.equal(best.candidate.id, 'healthy')
+  assert.equal(best.eligibleCount, 1)
+})
+
+test('region-unsupported error on active account is saved verbatim and auto-switches to the next healthy Gemini account', async () => {
+  const { createAgyQuotaController } = await import('./index.mjs')
+  const storage = new Map()
+  const notifications = []
+  const switched = []
+  let activeId = 'acc-cn'
+  const nowMs = Date.parse('2026-12-05T16:00:00.000Z')
+  const w = (id, group, window, usedPct) => ({
+    id,
+    group,
+    groupShort: group === 'Gemini' ? 'Gm' : '3p',
+    window,
+    windowLabel: window === '5h' ? '5 小时' : '每周',
+    summary: window === '5h',
+    label: `${group} ${window === '5h' ? '5 小时' : '每周'}`,
+    usedPct,
+    resetsAt: '2026-12-10T00:00:00.000Z'
+  })
+
+  storage.set('quotaCacheV1', {
+    version: 1,
+    accounts: {
+      'acc-us': {
+        id: 'acc-us',
+        label: 'us@example.com',
+        email: 'us@example.com',
+        updatedAt: '2026-12-05T15:30:00.000Z',
+        windows: [w('gemini-weekly', 'Gemini', 'weekly', 25)]
+      }
+    },
+    extraAccounts: [],
+    credentialAccountIds: [],
+    accountMeta: {},
+    switchPoolDisabledIds: [],
+    autoSwitchOverride: true,
+    lastGlobalReset: null
+  })
+
+  const orca = {
+    log: () => {},
+    host: {
+      call: async (method, params) => {
+        if (method === 'settings.get') {
+          return { settings: { autoSwitchEnabled: true, autoSwitchThresholdPercent: 98, globalResetFeedEnabled: false } }
+        }
+        if (method === 'storage.get') return { value: storage.get(params.key) ?? null }
+        if (method === 'storage.set') {
+          storage.set(params.key, params.value)
+          return { ok: true }
+        }
+        if (method === 'notifications.show') {
+          notifications.push(params)
+          return { ok: true }
+        }
+        return { ok: true }
+      }
+    },
+    panels: { post: () => {} }
+  }
+
+  const controller = createAgyQuotaController(orca, {
+    now: () => nowMs,
+    hasLocalAgy: async () => true,
+    listPairedServers: () => [],
+    fetchRoster: async () => ({
+      activeAccountId: activeId,
+      selectedAccountId: activeId,
+      accounts: [
+        { id: 'acc-cn', label: 'cn@example.com', email: 'cn@example.com', active: activeId === 'acc-cn', origin: 'orca' },
+        { id: 'acc-us', label: 'us@example.com', email: 'us@example.com', active: activeId === 'acc-us', origin: 'orca' }
+      ]
+    }),
+    selectOrcaAccount: async (id) => {
+      switched.push(id)
+      activeId = id
+    },
+    fetchQuota: async () => {
+      if (activeId === 'acc-cn') {
+        const err = new Error(
+          '地区不支持：Your current account is not eligible for Antigravity, because it is not currently available in your location.'
+        )
+        err.kind = 'region_unsupported'
+        throw err
+      }
+      return { windows: [w('gemini-weekly', 'Gemini', 'weekly', 25)] }
+    },
+    loadSubscriptionLedger: () => new Map(),
+    setInterval: () => 1,
+    clearInterval: () => {}
+  })
+
+  await controller.hydrateFromCache()
+  const after = await controller.refresh({ reason: 'poll' })
+  assert.deepEqual(switched, ['acc-us'])
+  assert.equal(after.accounts.find((a) => a.active).id, 'acc-us')
+  const cnRow = after.accounts.find((a) => a.id === 'acc-cn')
+  assert.equal(cnRow.lastError.kind, 'region_unsupported')
+  assert.match(cnRow.lastError.message, /not currently available in your location/)
+  assert.ok(notifications.some((n) => n.title.includes('自动切号') && n.body.includes('地区不支持')))
+  controller.dispose()
+})
+
+test('Magpie Smart/Pace selection prioritizes sooner reset or expiry when usage is similar, guards 5h>=90%, and keeps expiring weekly<98%', async () => {
+  const { selectBestSwitchCandidate } = await import('./global-reset.mjs')
+  const nowMs = Date.parse('2026-12-06T03:00:00.000Z')
+  const makeAccount = (id, windows, extra = {}) => ({
+    id,
+    origin: 'orca',
+    active: false,
+    inSwitchPool: true,
+    updatedAt: '2026-12-06T02:30:00.000Z',
+    windows,
+    ...extra
+  })
+
+  // 1. Similar Gemini usage (e.g. after reset): prefer the account resetting soonest (2d before 6d before unstarted 7d).
+  const byReset = selectBestSwitchCandidate(
+    [
+      makeAccount('unstarted', [
+        { id: 'gemini-weekly', group: 'Gemini', window: 'weekly', usedPct: 0, resetsAt: null, globalResetAt: '2026-12-05T22:00:00.000Z' }
+      ]),
+      makeAccount('six-days', [
+        { id: 'gemini-weekly', group: 'Gemini', window: 'weekly', usedPct: 0, resetsAt: '2026-12-12T03:00:00.000Z' }
+      ]),
+      makeAccount('two-days', [
+        { id: 'gemini-weekly', group: 'Gemini', window: 'weekly', usedPct: 5, resetsAt: '2026-12-08T03:00:00.000Z' }
+      ])
+    ],
+    { nowMs }
+  )
+  assert.equal(byReset.candidate.id, 'two-days')
+
+  // 2. All freshly global-reset (same 0% usage, no reset clock yet): prefer earliest subscription expiry.
+  const byExpiry = selectBestSwitchCandidate(
+    [
+      makeAccount(
+        'exp-late',
+        [{ id: 'gemini-weekly', group: 'Gemini', window: 'weekly', usedPct: 0, resetsAt: null, globalResetAt: '2026-12-05T22:00:00.000Z' }],
+        { expiresAt: '2026-12-28' }
+      ),
+      makeAccount(
+        'exp-soon',
+        [{ id: 'gemini-weekly', group: 'Gemini', window: 'weekly', usedPct: 0, resetsAt: null, globalResetAt: '2026-12-05T22:00:00.000Z' }],
+        { expiresAt: '2026-12-20' }
+      ),
+      makeAccount(
+        'exp-mid',
+        [{ id: 'gemini-weekly', group: 'Gemini', window: 'weekly', usedPct: 0, resetsAt: null, globalResetAt: '2026-12-05T22:00:00.000Z' }],
+        { expiresAt: '2026-12-24' }
+      )
+    ],
+    { nowMs }
+  )
+  assert.equal(byExpiry.candidate.id, 'exp-soon')
+
+  // 3. Magpie Pace trade-off: 90% left expiring in 2h (45%/h) beats 3% left expiring in 1h (3%/h).
+  const paceTradeoff = selectBestSwitchCandidate(
+    [
+      makeAccount('tiny-tail', [
+        { id: 'gemini-weekly', group: 'Gemini', window: 'weekly', usedPct: 97, resetsAt: '2026-12-06T04:00:00.000Z' }
+      ]),
+      makeAccount('big-expiring', [
+        { id: 'gemini-weekly', group: 'Gemini', window: 'weekly', usedPct: 10, resetsAt: '2026-12-06T05:00:00.000Z' }
+      ])
+    ],
+    { nowMs }
+  )
+  assert.equal(paceTradeoff.candidate.id, 'big-expiring')
+
+  // 4. Magpie LowShare (90%): 5h at 92% is held back in Tier 1 behind a healthy Tier 0 account,
+  //    whereas weekly at 92% (WeekLow) stays in Tier 0 to finish before reset.
+  const rateCapGuard = selectBestSwitchCandidate(
+    [
+      makeAccount('five-hour-tight', [
+        { id: 'gemini-5h', group: 'Gemini', window: '5h', usedPct: 92, resetsAt: '2026-12-06T06:00:00.000Z' },
+        { id: 'gemini-weekly', group: 'Gemini', window: 'weekly', usedPct: 10, resetsAt: '2026-12-07T03:00:00.000Z' }
+      ]),
+      makeAccount('healthy-room', [
+        { id: 'gemini-5h', group: 'Gemini', window: '5h', usedPct: 20, resetsAt: '2026-12-06T07:00:00.000Z' },
+        { id: 'gemini-weekly', group: 'Gemini', window: 'weekly', usedPct: 40, resetsAt: '2026-12-10T03:00:00.000Z' }
+      ])
+    ],
+    { nowMs }
+  )
+  assert.equal(rateCapGuard.candidate.id, 'healthy-room')
+
+  const weekLowKept = selectBestSwitchCandidate(
+    [
+      makeAccount('week-expiring-soon', [
+        { id: 'gemini-5h', group: 'Gemini', window: '5h', usedPct: 0, resetsAt: '2026-12-06T07:00:00.000Z' },
+        { id: 'gemini-weekly', group: 'Gemini', window: 'weekly', usedPct: 92, resetsAt: '2026-12-06T05:00:00.000Z' }
+      ]),
+      makeAccount('week-far', [
+        { id: 'gemini-5h', group: 'Gemini', window: '5h', usedPct: 0, resetsAt: '2026-12-06T07:00:00.000Z' },
+        { id: 'gemini-weekly', group: 'Gemini', window: 'weekly', usedPct: 20, resetsAt: '2026-12-12T03:00:00.000Z' }
+      ])
+    ],
+    { nowMs }
+  )
+  assert.equal(weekLowKept.candidate.id, 'week-expiring-soon')
 })
