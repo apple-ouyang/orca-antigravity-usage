@@ -32,7 +32,10 @@ import {
 import {
   TOS_DISABLED_MESSAGE,
   agyCliLogDir,
+  classifyOfficialAgyError,
+  findOfficialErrorSince,
   findTosDisabledSince,
+  isAccountBlockingError,
   isTosDisabled,
   isTosDisabledText
 } from './tos-disabled.mjs'
@@ -265,8 +268,22 @@ export function parseAgyUsageOutput(stdout, stderr = '') {
   if (SIGNED_OUT_PATTERN.test(`${out}\n${err}`)) {
     return { kind: 'signed_out' }
   }
+  const classified = classifyOfficialAgyError(`${out}\n${err}`)
+  if (
+    classified &&
+    (classified.kind === 'region_unsupported' ||
+      classified.kind === 'verification_required' ||
+      classified.kind === 'account_ineligible')
+  ) {
+    return { kind: classified.kind, message: classified.message }
+  }
   if (envelope && typeof envelope.num_turns === 'number' && envelope.num_turns > 0) {
     return { kind: 'prompt' }
+  }
+  const fallbackOfficial =
+    classified ?? classifyOfficialAgyError(err.trim().length > 0 ? err : out, { allowFallbackText: err.trim().length > 0 })
+  if (fallbackOfficial) {
+    return { kind: fallbackOfficial.kind, message: fallbackOfficial.message }
   }
   return { kind: 'empty' }
 }
@@ -513,7 +530,7 @@ export function sanitizeStoredCache(raw) {
       const updatedAt = typeof entry.updatedAt === 'string' && Number.isFinite(Date.parse(entry.updatedAt)) ? entry.updatedAt : null
       const lastError =
         entry.lastError && typeof entry.lastError === 'object' && typeof entry.lastError.message === 'string'
-          ? { kind: typeof entry.lastError.kind === 'string' ? entry.lastError.kind : 'fetch_error', message: entry.lastError.message.slice(0, 240) }
+          ? { kind: typeof entry.lastError.kind === 'string' ? entry.lastError.kind : 'fetch_error', message: entry.lastError.message.slice(0, 320) }
           : null
       accounts[id] = {
         id,
@@ -935,7 +952,7 @@ function defaultRun(bin, context = {}) {
       (error, stdout, stderr) => {
         const out = stdout ?? ''
         const errText = stderr ?? ''
-        if (error && out.trim().length === 0) {
+        if (error && out.trim().length === 0 && (error.killed || error.code === 'ENOENT' || errText.trim().length === 0)) {
           const wrapped = new Error(error.killed ? 'agy timed out' : error.message)
           wrapped.kind = error.killed ? 'timeout' : 'spawn'
           wrapped.proxySource = prepared.proxySource
@@ -948,7 +965,7 @@ function defaultRun(bin, context = {}) {
   })
 }
 
-function interpretParsedQuota(parsed) {
+function interpretParsedQuota(parsed, logDiagnostic = null) {
   if (parsed.kind === 'ok') {
     return { windows: parsed.windows }
   }
@@ -967,6 +984,21 @@ function interpretParsedQuota(parsed) {
     error.kind = 'tos_disabled'
     throw error
   }
+  if (
+    parsed.kind === 'region_unsupported' ||
+    parsed.kind === 'verification_required' ||
+    parsed.kind === 'account_ineligible' ||
+    parsed.kind === 'official_error'
+  ) {
+    const error = new Error(parsed.message || 'agy reported an account error.')
+    error.kind = parsed.kind
+    throw error
+  }
+  if (logDiagnostic && typeof logDiagnostic.kind === 'string' && typeof logDiagnostic.message === 'string') {
+    const error = new Error(logDiagnostic.message)
+    error.kind = logDiagnostic.kind
+    throw error
+  }
   const error = new Error('agy did not report quota.')
   error.kind = 'no_quota'
   throw error
@@ -980,10 +1012,16 @@ export async function readAgyQuota(options = {}) {
     throw error
   }
   const run = options.run ?? defaultRun
+  const startedAtMs = typeof options.now === 'function' ? options.now() : Date.now()
   const prepared = envForAgy(options.env ?? process.env, options)
   const result = await run(bin, { env: prepared.env, proxySource: prepared.proxySource, stdio: AGY_STDIO })
   const parsed = parseAgyUsageOutput(result.stdout, result.stderr)
-  return interpretParsedQuota(parsed)
+  let logDiagnostic = result.logDiagnostic ?? null
+  if (parsed.kind === 'empty' && !logDiagnostic && (options.logDir || !options.run)) {
+    const logDir = options.logDir ?? agyCliLogDir(options.home ?? prepared.env.HOME)
+    logDiagnostic = await findOfficialErrorSince(logDir, startedAtMs - 2_000, { filePrefix: 'cli-' }).catch(() => null)
+  }
+  return interpretParsedQuota(parsed, logDiagnostic)
 }
 
 export async function readAgyQuotaWithCredential(credentialContents, options = {}) {
@@ -1002,7 +1040,7 @@ export async function readAgyQuotaWithCredential(credentialContents, options = {
     proxySource: prepared.proxySource
   })
   const parsed = parseAgyUsageOutput(result.stdout, result.stderr)
-  const quota = interpretParsedQuota(parsed)
+  const quota = interpretParsedQuota(parsed, result.logDiagnostic ?? null)
   return { windows: quota.windows, refreshedCredential: result.refreshedCredential ?? null }
 }
 
@@ -1208,8 +1246,24 @@ export function formatStatusBarState(
               ? 'Agy 停读'
               : kind === 'account_drift'
                 ? 'Agy 串号防误读'
-                : 'Agy 失败'
-      const tone = kind === 'signed_out' || kind === 'no_binary' ? 'neutral' : kind === 'prompt' ? 'danger' : 'warning'
+                : kind === 'region_unsupported'
+                  ? 'Agy 地区受限'
+                  : kind === 'verification_required'
+                    ? 'Agy 需验证'
+                    : kind === 'account_ineligible'
+                      ? 'Agy 不可用'
+                      : kind === 'official_error'
+                        ? 'Agy 报错'
+                        : 'Agy 失败'
+      const tone =
+        kind === 'signed_out' || kind === 'no_binary'
+          ? 'neutral'
+          : kind === 'prompt' ||
+              kind === 'region_unsupported' ||
+              kind === 'verification_required' ||
+              kind === 'account_ineligible'
+            ? 'danger'
+            : 'warning'
       return {
         id: STATUS_BAR_ITEM_ID,
         icon: 'gauge',
@@ -2297,11 +2351,12 @@ export function createAgyQuotaController(orca, options = {}) {
           : error instanceof Error
             ? error.message
             : 'agy quota read failed'
-      if ((kind === 'signed_out' || kind === 'no_quota') && signedOutAccount?.id) {
+      const blockingError = isAccountBlockingError({ kind, message: failureMessage })
+      if ((kind === 'signed_out' || kind === 'no_quota' || blockingError) && signedOutAccount?.id) {
         updateCachedAccountError(
           signedOutAccount,
           kind,
-          kind === 'no_quota' ? '读不到额度' : failureMessage.slice(0, 240)
+          kind === 'no_quota' ? '读不到额度' : failureMessage.slice(0, 320)
         )
         await persistCache()
       }
@@ -2317,7 +2372,7 @@ export function createAgyQuotaController(orca, options = {}) {
         !disposed &&
         reason !== 'account-switch' &&
         reason !== 'auto-switch' &&
-        (kind === 'signed_out' || kind === 'no_quota' || kind === 'account_drift' || isCachedLoginDead(activeRow))
+        (kind === 'signed_out' || kind === 'no_quota' || kind === 'account_drift' || blockingError || isCachedLoginDead(activeRow))
       ) {
         await maybeAutoSwitch(reason).catch(() => {})
       }
@@ -2839,7 +2894,10 @@ export function createAgyQuotaController(orca, options = {}) {
     const refreshed = await runRefresh(opts.reason ?? 'account-switch')
     const landedError = refreshed?.lastError
     const landedUnusable =
-      isAuthUnusable(landedError) || isTosDisabled(landedError) || landedError?.kind === 'no_quota'
+      isAuthUnusable(landedError) ||
+      isTosDisabled(landedError) ||
+      isAccountBlockingError(landedError) ||
+      landedError?.kind === 'no_quota'
     const landedThreshold = clampInt(opts.maxUsedPct, config.autoSwitchThresholdPercent, 1, 100)
     const landedGemini =
       opts.requireGeminiQuota === true && refreshed?.status === 'ok' && Array.isArray(refreshed.windows)
@@ -2875,10 +2933,26 @@ export function createAgyQuotaController(orca, options = {}) {
         ? opts.exhaustedGeminiPct
         : null
     const tos = exhaustedGeminiPct === null && isTosDisabled(state.lastError)
+    const blockingOfficial = exhaustedGeminiPct === null && !tos && isAccountBlockingError(state.lastError)
     const noQuota = exhaustedGeminiPct === null && state.lastError?.kind === 'no_quota'
-    const kind = exhaustedGeminiPct !== null ? 'gemini_exhausted' : tos ? 'tos_disabled' : noQuota ? 'no_quota' : 'signed_out'
+    const kind =
+      exhaustedGeminiPct !== null
+        ? 'gemini_exhausted'
+        : tos
+          ? 'tos_disabled'
+          : blockingOfficial
+            ? state.lastError?.kind || 'official_error'
+            : noQuota
+              ? 'no_quota'
+              : 'signed_out'
     if (exhaustedGeminiPct === null) {
-      const message = tos ? '账号因违反服务条款已停用，已跳过' : noQuota ? '读不到额度，已跳过' : '登录失效，已跳过'
+      const message = tos
+        ? '账号因违反服务条款已停用，已跳过'
+        : blockingOfficial
+          ? (state.lastError?.message || '官方接口报错，已跳过').slice(0, 320)
+          : noQuota
+            ? '读不到额度，已跳过'
+            : '登录失效，已跳过'
       updateCachedAccountError(failedTarget, kind, message)
       await persistCache()
       rebuildAccounts()
@@ -2888,28 +2962,40 @@ export function createAgyQuotaController(orca, options = {}) {
         ? `[agy-usage-status] switched account Gemini exhausted (${failedTarget.id.slice(0, 8)}, ${exhaustedGeminiPct}%), trying next`
         : `[agy-usage-status] switched account unusable (${failedTarget.id.slice(0, 8)}, ${kind}), trying next`
     )
+    const blockingTitle =
+      kind === 'region_unsupported'
+        ? 'Antigravity 账号地区不支持'
+        : kind === 'verification_required'
+          ? 'Antigravity 账号需要验证'
+          : kind === 'account_ineligible'
+            ? 'Antigravity 账号不可用'
+            : 'Antigravity 账号官方报错'
     await notifyAccountSwitch(
       exhaustedGeminiPct !== null
         ? 'Antigravity 目标账号 Gemini 额度已用完'
         : tos
           ? 'Antigravity 账号已停用'
-          : 'Antigravity 账号登录失效',
+          : blockingOfficial
+            ? blockingTitle
+            : 'Antigravity 账号登录失效',
       exhaustedGeminiPct !== null
         ? `${failedTarget.label} 的 Gemini 额度已用 ${exhaustedGeminiPct}%，正在切下一个`
         : tos
           ? `${failedTarget.label} 因违反服务条款已停用，正在切下一个`
-          : `${failedTarget.label} 无法登录，正在切下一个`
+          : blockingOfficial
+            ? `${failedTarget.label}（${(state.lastError?.message || kind).slice(0, 140)}），正在切下一个`
+            : `${failedTarget.label} 无法登录，正在切下一个`
     )
     if (hop >= MAX_UNUSABLE_SWITCH_HOPS) {
       await notifyAccountSwitch(
         exhaustedGeminiPct !== null
           ? 'Antigravity 没有剩余 Gemini 额度的备用号'
-          : tos
+          : tos || blockingOfficial
             ? 'Antigravity 没有可用的备用号'
             : 'Antigravity 没有可登录的备用号',
         exhaustedGeminiPct !== null
           ? '连续多个账号 Gemini 额度已用完，已停止自动切号'
-          : tos
+          : tos || blockingOfficial
             ? '连续多个账号不可用，已停止自动切号'
             : '连续多个账号无法登录，已停止自动切号'
       )
@@ -2927,14 +3013,16 @@ export function createAgyQuotaController(orca, options = {}) {
       await notifyAccountSwitch(
         exhaustedGeminiPct !== null
           ? 'Antigravity 没有剩余 Gemini 额度的备用号'
-          : tos
+          : tos || blockingOfficial
             ? 'Antigravity 没有可用的备用号'
             : 'Antigravity 没有可登录的备用号',
         exhaustedGeminiPct !== null
           ? `${failedTarget.label} 的 Gemini 额度已用 ${exhaustedGeminiPct}%，切号池里没有剩余 Gemini 额度的备用号`
           : tos
             ? `${failedTarget.label} 因违反服务条款已停用，切号池里没有下一个`
-            : `${failedTarget.label} 无法登录，切号池里没有下一个`
+            : blockingOfficial
+              ? `${failedTarget.label}（${(state.lastError?.message || kind).slice(0, 140)}），切号池里没有下一个`
+              : `${failedTarget.label} 无法登录，切号池里没有下一个`
       )
       return getPublicState()
     }
@@ -3120,13 +3208,23 @@ export function createAgyQuotaController(orca, options = {}) {
     const accounts = rebuildAccounts()
     const active = accounts.find((account) => account.active) ?? null
     const failureKind = state.lastError?.kind ?? null
+    const triggerErrorMessage = typeof state.lastError?.message === 'string' ? state.lastError.message : null
     const loginDead = isCachedLoginDead(active) || failureKind === 'signed_out'
+    const blockingOfficial = isAccountBlockingError(state.lastError)
     const noQuota = failureKind === 'no_quota'
     const hasCachedWindows = Array.isArray(active?.windows) && active.windows.length > 0
     // Keychain drift with a saved reading stays put: an old agy process can overwrite the
     // keychain while the selected account is still healthy. Drift with no reading cannot.
     const unreadable = failureKind === 'account_drift' && !hasCachedWindows
-    const forcedReason = loginDead ? 'signed-out' : noQuota ? 'no-quota' : unreadable ? 'unreadable' : null
+    const forcedReason = loginDead
+      ? 'signed-out'
+      : blockingOfficial
+        ? failureKind || 'official-error'
+        : noQuota
+          ? 'no-quota'
+          : unreadable
+            ? 'unreadable'
+            : null
     let triggerUsedPct = null
     if (!forcedReason) {
       if (state.status !== 'ok' || !Array.isArray(state.windows) || state.windows.length === 0) {
@@ -3181,7 +3279,9 @@ export function createAgyQuotaController(orca, options = {}) {
           ? 'no_quota'
           : forcedReason === 'unreadable'
             ? 'unreadable'
-            : `${triggerUsedPct}%`
+            : forcedReason
+              ? forcedReason
+              : `${triggerUsedPct}%`
     orca.log(
       `[agy-usage-status] auto-switching account (${best.candidate.id.slice(0, 8)}, trigger=${triggerLabel})`
     )
@@ -3199,9 +3299,11 @@ export function createAgyQuotaController(orca, options = {}) {
       if (landed.id === best.candidate.id) {
         const switchBody = loginDead
           ? `当前账号登录失效，已切换至 ${landed.label}（对新开 agy 会话生效）`
-          : forcedReason
-            ? `当前账号读不到额度，已切换至 ${landed.label}（对新开 agy 会话生效）`
-            : `当前账号 Gemini 已用 ${triggerUsedPct}%，已切换至 ${landed.label}（对新开 agy 会话生效）`
+          : blockingOfficial
+            ? `当前账号受限（${(triggerErrorMessage || forcedReason).slice(0, 120)}），已切换至 ${landed.label}（对新开 agy 会话生效）`
+            : forcedReason
+              ? `当前账号读不到额度，已切换至 ${landed.label}（对新开 agy 会话生效）`
+              : `当前账号 Gemini 已用 ${triggerUsedPct}%，已切换至 ${landed.label}（对新开 agy 会话生效）`
         await notifyAccountSwitch('Antigravity 已自动切号', switchBody)
       }
     }

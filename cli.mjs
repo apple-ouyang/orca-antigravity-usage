@@ -28,7 +28,7 @@ import {
   sanitizeStoredCache
 } from './index.mjs'
 import { loadSubscriptionLedger } from './subscriptions.mjs'
-import { isTosDisabled } from './tos-disabled.mjs'
+import { isAccountBlockingError, isTosDisabled } from './tos-disabled.mjs'
 
 export const PLUGIN_KEY = 'apple-ouyang.antigravity-usage'
 
@@ -452,21 +452,27 @@ async function switchUntilLoginWorks({
       current = best.candidate
       continue
     }
-    if ((isAuthUnusable(probe.error) || isTosDisabled(probe.error)) && !confirmedOtherAccount(rosterAfter, current.id)) {
+    const probeBlocking = isAuthUnusable(probe.error) || isTosDisabled(probe.error) || isAccountBlockingError(probe.error)
+    if (probeBlocking && !confirmedOtherAccount(rosterAfter, current.id)) {
       const prev = bundle.cache.accounts?.[current.id] ?? {}
+      const errKind = isTosDisabled(probe.error)
+        ? 'tos_disabled'
+        : isAccountBlockingError(probe.error)
+          ? probe.error?.kind || probe.error?.code || 'official_error'
+          : 'signed_out'
       bundle.cache.accounts[current.id] = {
         ...prev,
         id: current.id,
         label: current.label ?? prev.label ?? current.email ?? current.id,
         email: current.email ?? prev.email ?? null,
         lastError: {
-          kind: isTosDisabled(probe.error) ? 'tos_disabled' : 'signed_out',
-          message: (probe.error instanceof Error ? probe.error.message : '登录失效').slice(0, 240)
+          kind: errKind,
+          message: (probe.error instanceof Error ? probe.error.message : '登录失效').slice(0, 320)
         }
       }
       await writeJsonAtomic(bundle.storagePath, { ...bundle.rawStorage, [STORAGE_CACHE_KEY]: bundle.cache })
     }
-    if (!isAuthUnusable(probe.error) && !isTosDisabled(probe.error)) {
+    if (!probeBlocking) {
       return {
         usable: false,
         switched: current.id !== startedId,
@@ -559,7 +565,9 @@ export async function runAgyQuotaCli(argv, deps = {}) {
             ...sanitizeAccountForOutput(view.best.candidate, nowMs),
             eligibleCount: view.best.eligibleCount,
             geminiUsedPct: view.best.geminiUsedPct,
-            geminiRemainingPct: view.best.geminiRemainingPct
+            geminiRemainingPct: view.best.geminiRemainingPct,
+            pacePerHour: view.best.pacePerHour,
+            dueAt: view.best.dueAt
           }
         : null,
       eligibleCount: view.best.eligibleCount,
