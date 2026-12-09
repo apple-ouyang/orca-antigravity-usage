@@ -577,7 +577,9 @@ export function sanitizeStoredCache(raw) {
   const switchPoolDisabledIds = Array.isArray(raw.switchPoolDisabledIds)
     ? [...new Set(raw.switchPoolDisabledIds.filter((id) => typeof id === 'string' && id.trim().length > 0))]
     : []
-  const autoSwitchOverride = typeof raw.autoSwitchOverride === 'boolean' ? raw.autoSwitchOverride : null
+  // Persisted auto-switch is controlled solely by plugin settings (autoSwitchEnabled, default false).
+  // Ignore any legacy autoSwitchOverride saved by older versions so upgrades never stay stuck enabled.
+  const autoSwitchOverride = null
   const lastGlobalReset = sanitizeLastGlobalReset(raw.lastGlobalReset)
   const serviceWatchSince =
     typeof raw.serviceWatchSince === 'string' && Number.isFinite(Date.parse(raw.serviceWatchSince)) ? raw.serviceWatchSince : null
@@ -1488,7 +1490,10 @@ export function createAgyQuotaController(orca, options = {}) {
   }
 
   async function persistCache() {
-    await hostCallSafe('storage.set', { key: STORAGE_CACHE_KEY, value: cache })
+    await hostCallSafe('storage.set', {
+      key: STORAGE_CACHE_KEY,
+      value: { ...cache, autoSwitchOverride: null }
+    })
   }
 
   async function loadRemotePref() {
@@ -2413,7 +2418,7 @@ export function createAgyQuotaController(orca, options = {}) {
     }
     const credential = await loadCredential(accountId)
     if (!credential) {
-      updateCachedAccountError(target, 'no_credential', '未保存令牌，请点「授权」或「一键同步」')
+      updateCachedAccountError(target, 'no_credential', '未保存令牌，请点顶部「同步账号」')
       await persistCache()
       rebuildAccounts()
       postStateToPanels()
@@ -2422,14 +2427,14 @@ export function createAgyQuotaController(orca, options = {}) {
     try {
       const parsedCred = parseNativeCredential(credential)
       if (credentialConflictsWithAccount(parsedCred, target)) {
-        updateCachedAccountError(target, 'identity_mismatch', '保存的令牌与该账号身份不一致，请点「一键同步」重新捕获')
+        updateCachedAccountError(target, 'identity_mismatch', '保存的令牌与该账号身份不一致，请点顶部「同步账号」重新捕获')
         await persistCache()
         rebuildAccounts()
         postStateToPanels()
         return getPublicState()
       }
     } catch {
-      updateCachedAccountError(target, 'invalid_credential', '保存的令牌格式无效，请重新授权或捕获')
+      updateCachedAccountError(target, 'invalid_credential', '保存的令牌格式无效，请点顶部「同步账号」重新捕获')
       await persistCache()
       rebuildAccounts()
       postStateToPanels()
@@ -2465,7 +2470,7 @@ export function createAgyQuotaController(orca, options = {}) {
       const kind = typeof error === 'object' && error !== null && typeof error.kind === 'string' ? error.kind : 'fetch_error'
       const message =
         kind === 'signed_out'
-          ? '保存的令牌已失效，请重新授权或捕获'
+          ? '保存的令牌已失效，请重新登录或同步账号'
           : kind === 'tos_disabled'
             ? TOS_DISABLED_MESSAGE
             : error instanceof Error
@@ -2905,7 +2910,8 @@ export function createAgyQuotaController(orca, options = {}) {
         : null
     const landedQuotaExhausted =
       landedGemini !== null && landedGemini.hasGemini && landedGemini.maxUsedPct >= landedThreshold
-    if (opts.skipUsableCheck === true || (!landedUnusable && !landedQuotaExhausted)) {
+    const shouldAutoAdvance = opts.autoAdvance === true && opts.skipUsableCheck !== true
+    if (!shouldAutoAdvance || (!landedUnusable && !landedQuotaExhausted)) {
       if ((opts.hop ?? 0) > 0 && refreshed?.status === 'ok') {
         await notifyAccountSwitch(`Antigravity 已切到可用账号`, `当前为 ${target.label}`)
       }
@@ -3028,6 +3034,7 @@ export function createAgyQuotaController(orca, options = {}) {
     }
     return selectAccount(best.candidate.id, {
       ...opts,
+      autoAdvance: true,
       exhaustedGeminiPct: null,
       maxUsedPct: nextMaxUsedPct,
       hop,
@@ -3111,6 +3118,7 @@ export function createAgyQuotaController(orca, options = {}) {
       throw makeSafeError('no_switch_candidate', '切号池中暂无有 Gemini 额度的备用账号（请检查切号池或刷新额度）')
     }
     return selectAccount(best.candidate.id, {
+      autoAdvance: true,
       maxUsedPct: config.autoSwitchThresholdPercent,
       allowUnread: opts.allowUnread !== false,
       requireGeminiQuota: true
@@ -3287,6 +3295,7 @@ export function createAgyQuotaController(orca, options = {}) {
     )
     const result = await selectAccount(best.candidate.id, {
       reason: 'auto-switch',
+      autoAdvance: true,
       maxUsedPct: config.autoSwitchThresholdPercent,
       allowUnread: false,
       requireGeminiQuota: true,
@@ -3443,6 +3452,7 @@ export function createAgyQuotaController(orca, options = {}) {
     const prevMode = remoteModeState.mode
     const prevServerId = remoteModeState.activeServer?.id ?? null
     await loadConfig()
+    cache.autoSwitchOverride = null
     await resolveDataSource()
     if (remoteModeState.mode !== prevMode || (remoteModeState.activeServer?.id ?? null) !== prevServerId) {
       await refresh({ reason: 'source-switch' })

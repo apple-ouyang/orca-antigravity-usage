@@ -525,8 +525,8 @@ test('panel html inline script parses cleanly and obeys Orca panel shell constra
   assert.match(html, /formatLocalTime/)
   assert.match(html, /EARLIEST_RESET_MS/)
   assert.match(html, /未读取/)
-  assert.match(html, /一键同步/)
-  assert.match(html, /登录授权/)
+  assert.match(html, /检测全部/)
+  assert.match(html, /同步账号/)
   assert.match(html, /formatResetPassedCaption/)
   assert.match(html, /预计已在 /)
   assert.match(html, /account\.select/)
@@ -536,6 +536,13 @@ test('panel html inline script parses cleanly and obeys Orca panel shell constra
   assert.match(html, /account\.setMeta/)
   assert.match(html, /formatExpiryInfo/)
   assert.match(html, /refreshActiveBtn/)
+  assert.match(html, /auto-switch-chip/)
+  // Streamlined UI: auto-switch toggle, Switch Next, Check Reset, standalone Sign In, and per-card plan prompts removed
+  assert.doesNotMatch(html, /btn-switch-next/)
+  assert.doesNotMatch(html, /btn-auto-switch/)
+  assert.doesNotMatch(html, /btn-check-reset/)
+  assert.doesNotMatch(html, /btn-auth-add/)
+  assert.doesNotMatch(html, /标套餐\/到期/)
   assert.doesNotMatch(html, /'解绑'/)
   assert.doesNotMatch(html, /data-plan="Ultra 家庭组"/)
   // No redundant "已授权" pill next to account names
@@ -1014,7 +1021,9 @@ test('public release manifest and subscription defaults contain no private paths
   const manifest = JSON.parse(readFileSync(join(PLUGIN_DIR, 'orca-plugin.json'), 'utf8'))
   assert.equal(manifest.manifestVersion, 2)
   assert.equal(manifest.id, 'antigravity-usage')
-  assert.equal(manifest.version, '1.2.10')
+  assert.equal(manifest.version, '1.3.0')
+  const autoSwitchSetting = manifest.contributes.settings.find((item) => item.key === 'autoSwitchEnabled')
+  assert.equal(autoSwitchSetting?.default, false)
   assert.equal(manifest.publisher, undefined)
   assert.equal(manifest.license, 'MIT')
   assert.equal(manifest.icon, 'assets/icon.png')
@@ -1859,7 +1868,7 @@ test('switch hops off a Terms of Service account without calling it a dead login
     clearInterval: () => {}
   })
   await controller.hydrateFromCache()
-  const after = await controller.selectAccount('acc-banned')
+  const after = await controller.selectAccount('acc-banned', { autoAdvance: true })
   assert.deepEqual(switched, ['acc-banned', 'acc-good'])
   assert.equal(after.status, 'ok')
   assert.equal(after.accounts.find((account) => account.active).id, 'acc-good')
@@ -1867,6 +1876,181 @@ test('switch hops off a Terms of Service account without calling it a dead login
   assert.ok(notifications.some((note) => note.title.includes('已停用') && note.body.includes('正在切下一个')))
   assert.equal(notifications.some((note) => note.title.includes('登录失效') || note.body.includes('无法登录')), false)
   assert.equal(logs.some((line) => line.includes('@')), false)
+  controller.dispose()
+})
+
+test('manual selectAccount stays on the chosen account without auto-hopping even when it is unusable', async () => {
+  const { createAgyQuotaController } = await import('./index.mjs')
+  const storage = new Map()
+  const switched = []
+  let activeId = 'acc-main'
+  const weekly = (id, group, usedPct) => ({
+    id,
+    group,
+    groupShort: group === 'Gemini' ? 'Gm' : '3p',
+    window: 'weekly',
+    usedPct,
+    resetsAt: '2026-12-10T00:00:00.000Z'
+  })
+  storage.set('quotaCacheV1', {
+    version: 1,
+    accounts: {
+      'acc-good': {
+        id: 'acc-good',
+        label: 'good@example.com',
+        email: 'good@example.com',
+        updatedAt: '2026-12-05T01:00:00.000Z',
+        windows: [weekly('gemini-weekly', 'Gemini', 20), weekly('3p-weekly', 'Claude/GPT', 20)]
+      }
+    },
+    extraAccounts: [],
+    credentialAccountIds: [],
+    accountMeta: {},
+    switchPoolDisabledIds: [],
+    autoSwitchOverride: true,
+    lastGlobalReset: null
+  })
+  const orca = {
+    log: () => {},
+    host: {
+      call: async (method, params) => {
+        if (method === 'settings.get') {
+          return { settings: { autoSwitchEnabled: false, globalResetFeedEnabled: false } }
+        }
+        if (method === 'storage.get') return { value: storage.get(params.key) ?? null }
+        if (method === 'storage.set') {
+          storage.set(params.key, params.value)
+          return { ok: true }
+        }
+        return { ok: true }
+      }
+    },
+    panels: { post: () => {} }
+  }
+  const controller = createAgyQuotaController(orca, {
+    now: () => Date.parse('2026-12-05T03:00:00.000Z'),
+    fetchRoster: async () => ({
+      activeAccountId: activeId,
+      selectedAccountId: activeId,
+      accounts: [
+        { id: 'acc-main', label: 'main@example.com', email: 'main@example.com', active: activeId === 'acc-main', origin: 'orca' },
+        { id: 'acc-banned', label: 'banned@example.com', email: 'banned@example.com', active: activeId === 'acc-banned', origin: 'orca' },
+        { id: 'acc-good', label: 'good@example.com', email: 'good@example.com', active: activeId === 'acc-good', origin: 'orca' }
+      ]
+    }),
+    selectOrcaAccount: async (id) => {
+      switched.push(id)
+      activeId = id
+    },
+    fetchQuota: async () => {
+      if (activeId === 'acc-banned') {
+        const error = new Error('This service has been disabled in this account for violation of Terms of Service.')
+        error.kind = 'tos_disabled'
+        throw error
+      }
+      return { windows: [weekly('gemini-weekly', 'Gemini', 20)] }
+    },
+    loadSubscriptionLedger: () => new Map(),
+    setInterval: () => 1,
+    clearInterval: () => {}
+  })
+  await controller.loadConfig()
+  await controller.hydrateFromCache()
+  // Legacy cached autoSwitchOverride: true is ignored so settings.autoSwitchEnabled: false is respected.
+  assert.equal(controller.getPublicState().autoSwitchEnabled, false)
+  const after = await controller.selectAccount('acc-banned')
+  assert.deepEqual(switched, ['acc-banned'])
+  assert.equal(after.accounts.find((account) => account.active).id, 'acc-banned')
+  assert.equal(after.accounts.find((account) => account.id === 'acc-banned').lastError.kind, 'tos_disabled')
+  controller.dispose()
+})
+
+test('auto-switch stays off by default even with legacy cache override, and follows settings changes immediately', async () => {
+  const { createAgyQuotaController } = await import('./index.mjs')
+  const storage = new Map()
+  const switched = []
+  let activeId = 'acc-main'
+  let settingEnabled = false
+  const geminiWindow = (usedPct) => ({
+    id: 'gemini-5h',
+    group: 'Gemini',
+    groupShort: 'Gm',
+    window: '5h',
+    windowLabel: '5 小时',
+    summary: true,
+    label: 'Gemini 5 小时',
+    usedPct,
+    resetsAt: '2026-12-06T00:00:00.000Z'
+  })
+  storage.set('quotaCacheV1', {
+    version: 1,
+    accounts: {
+      'acc-good': {
+        id: 'acc-good',
+        label: 'good@example.com',
+        email: 'good@example.com',
+        updatedAt: '2026-12-05T02:00:00.000Z',
+        windows: [geminiWindow(10)]
+      }
+    },
+    extraAccounts: [],
+    credentialAccountIds: [],
+    accountMeta: {},
+    switchPoolDisabledIds: [],
+    autoSwitchOverride: true,
+    lastGlobalReset: null
+  })
+  const orca = {
+    log: () => {},
+    host: {
+      call: async (method, params) => {
+        if (method === 'settings.get') {
+          return { settings: { autoSwitchEnabled: settingEnabled, autoSwitchThresholdPercent: 98, globalResetFeedEnabled: false } }
+        }
+        if (method === 'storage.get') return { value: storage.get(params.key) ?? null }
+        if (method === 'storage.set') {
+          storage.set(params.key, params.value)
+          return { ok: true }
+        }
+        return { ok: true }
+      }
+    },
+    panels: { post: () => {} }
+  }
+  const controller = createAgyQuotaController(orca, {
+    now: () => Date.parse('2026-12-05T03:00:00.000Z'),
+    hasLocalAgy: async () => true,
+    listPairedServers: () => [],
+    fetchRoster: async () => ({
+      activeAccountId: activeId,
+      selectedAccountId: activeId,
+      accounts: [
+        { id: 'acc-main', label: 'main@example.com', email: 'main@example.com', active: activeId === 'acc-main', origin: 'orca' },
+        { id: 'acc-good', label: 'good@example.com', email: 'good@example.com', active: activeId === 'acc-good', origin: 'orca' }
+      ]
+    }),
+    selectOrcaAccount: async (id) => {
+      switched.push(id)
+      activeId = id
+    },
+    fetchQuota: async () => ({ windows: [geminiWindow(activeId === 'acc-main' ? 100 : 10)] }),
+    loadSubscriptionLedger: () => new Map(),
+    setInterval: () => 1,
+    clearInterval: () => {}
+  })
+  await controller.loadConfig()
+  await controller.hydrateFromCache()
+  // Even with 100% Gemini usage and legacy autoSwitchOverride: true, auto-switch stays OFF.
+  await controller.refresh({ reason: 'poll' })
+  assert.deepEqual(switched, [])
+  assert.equal(controller.getPublicState().autoSwitchEnabled, false)
+
+  // Opting in via Settings enables auto-switch on the next poll.
+  settingEnabled = true
+  await controller.handleSettingsChanged()
+  assert.equal(controller.getPublicState().autoSwitchEnabled, true)
+  await controller.refresh({ reason: 'poll' })
+  assert.deepEqual(switched, ['acc-good'])
   controller.dispose()
 })
 
