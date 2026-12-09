@@ -83,8 +83,13 @@
       .toolbar {
         display: flex;
         flex-wrap: wrap;
+        align-items: center;
         gap: 6px;
         margin-bottom: 10px;
+      }
+      .toolbar-spacer {
+        flex: 1;
+        min-width: 0;
       }
       .source-bar {
         display: flex;
@@ -221,7 +226,7 @@
         border-color: color-mix(in srgb, var(--mp-accent) 32%, var(--mp-line));
         background: var(--mp-accent-soft);
       }
-      .banner[hidden], .drawer[hidden], .confirm-box[hidden] { display: none; }
+      .banner[hidden], .drawer[hidden], .confirm-box[hidden], .pill[hidden] { display: none; }
       .confirm-box, .drawer {
         margin-bottom: 10px;
         padding: 10px 12px;
@@ -232,7 +237,7 @@
         flex-direction: column;
         gap: 8px;
       }
-      .confirm-text, .drawer-note {
+      .confirm-text {
         font-size: 11.5px;
         color: var(--mp-muted);
       }
@@ -272,10 +277,6 @@
         padding: 5px 8px;
         font-size: 12px;
         font-family: inherit;
-      }
-      .drawer-url {
-        font-size: 11px;
-        color: var(--mp-muted);
       }
       .drawer-error {
         font-size: 11px;
@@ -432,7 +433,8 @@
       .account-id {
         display: flex;
         align-items: center;
-        gap: 6px;
+        flex-wrap: wrap;
+        gap: 5px;
         min-width: 0;
         flex: 1;
       }
@@ -444,6 +446,7 @@
         overflow: hidden;
         text-overflow: ellipsis;
         white-space: nowrap;
+        max-width: 100%;
       }
       .account-actions {
         display: flex;
@@ -507,11 +510,11 @@
       }
       .pill.pool-on:hover, .pill.pool-off:hover {
         opacity: 1;
-        filter: brightness(0.97);
       }
-      .pill.best {
+      .pill.auto-on {
         color: var(--mp-green);
         background: var(--mp-green-soft);
+        border: 1px solid color-mix(in srgb, var(--mp-green) 28%, transparent);
       }
       .pill.login-dead,
       .pill.tos-disabled,
@@ -522,32 +525,6 @@
       .pill.official-error {
         color: var(--mp-amber);
         background: var(--mp-amber-soft);
-      }
-      button.toggle-on {
-        border-color: color-mix(in srgb, var(--mp-green) 38%, var(--mp-line));
-        background: var(--mp-green-soft);
-        color: var(--mp-green);
-      }
-      .reset-bar {
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        gap: 8px;
-        margin-bottom: 8px;
-        padding: 5px 8px;
-        border-radius: 8px;
-        border: 1px solid color-mix(in srgb, var(--mp-green) 26%, var(--mp-line));
-        background: var(--mp-card-2);
-        font-size: 11px;
-        color: var(--mp-muted);
-        font-variant-numeric: tabular-nums;
-      }
-      .reset-bar[hidden] { display: none; }
-      .reset-bar-text {
-        min-width: 0;
-        overflow: hidden;
-        text-overflow: ellipsis;
-        white-space: nowrap;
       }
       .unread {
         padding-top: 6px;
@@ -582,22 +559,16 @@
       <select id="source-select" class="source-select" aria-label="Data source"></select>
     </div>
 
-    <div id="reset-bar" class="reset-bar" hidden>
-      <span id="reset-bar-text" class="reset-bar-text"></span>
-    </div>
-
     <div id="toolbar" class="toolbar">
-      <button id="btn-switch-next" type="button" class="btn-xs btn-primary">Switch Next</button>
-      <button id="btn-auto-switch" type="button" class="btn-xs">Auto: OFF</button>
-      <button id="btn-check-reset" type="button" class="btn-xs">Check Reset</button>
-      <button id="btn-refresh-all" type="button" class="btn-xs">Refresh All</button>
-      <button id="btn-sync-orca" type="button" class="btn-xs">Sync Orca</button>
-      <button id="btn-auth-add" type="button" class="btn-xs">Sign In</button>
+      <button id="btn-refresh-all" type="button" class="btn-xs btn-primary">Check All</button>
+      <button id="btn-sync-orca" type="button" class="btn-xs">Sync Accounts</button>
+      <span class="toolbar-spacer"></span>
+      <span id="auto-switch-chip" class="pill auto-on" hidden>Auto-switch ON</span>
     </div>
 
     <div id="sync-confirm" class="confirm-box" hidden>
       <div id="sync-confirm-text" class="confirm-text">
-        Temporarily switches saved Orca Antigravity accounts to capture tokens, restores your active account, then refreshes all accounts in isolated sandboxes. Avoid starting new agy sessions during sync.
+        Temporarily switches saved Orca Antigravity accounts to capture tokens, restores your active account, then checks all accounts in isolated sandboxes. Avoid starting new agy sessions during sync.
       </div>
       <div class="confirm-actions">
         <button id="btn-sync-go" type="button" class="btn-xs btn-primary">Start Sync</button>
@@ -607,24 +578,6 @@
 
     <div id="sync-banner" class="banner info" hidden>
       <div id="sync-banner-text"></div>
-    </div>
-
-    <div id="auth-drawer" class="drawer" hidden>
-      <div class="drawer-head">
-        <span id="auth-title" class="drawer-title">Sign In Account</span>
-        <button id="btn-auth-cancel" type="button" class="btn-xs btn-ghost">Cancel</button>
-      </div>
-      <div id="auth-note" class="drawer-note">Complete Google sign-in in your browser, then paste the callback URL or authorization code below. Your current active account will not be changed.</div>
-      <div class="drawer-actions">
-        <button id="btn-auth-open" type="button" class="btn-xs btn-primary">Open Browser</button>
-        <button id="btn-auth-copy" type="button" class="btn-xs">Copy Link</button>
-      </div>
-      <input id="auth-url-box" class="drawer-url" type="text" readonly aria-label="Google sign-in link" />
-      <div class="input-row">
-        <input id="auth-code" type="text" placeholder="Paste callback URL or code…" autocomplete="off" />
-        <button id="btn-auth-submit" type="button" class="btn-xs btn-primary">Submit</button>
-      </div>
-      <div id="auth-error" class="drawer-error" hidden></div>
     </div>
 
     <div id="meta-drawer" class="drawer" hidden>
@@ -666,30 +619,15 @@
         var elSourceDot = document.getElementById('source-dot')
         var elSourceLabel = document.getElementById('source-label')
         var elSourceSelect = document.getElementById('source-select')
-        var elResetBar = document.getElementById('reset-bar')
-        var elResetBarText = document.getElementById('reset-bar-text')
-        var elBtnSwitchNext = document.getElementById('btn-switch-next')
-        var elBtnAutoSwitch = document.getElementById('btn-auto-switch')
-        var elBtnCheckReset = document.getElementById('btn-check-reset')
         var elBtnRefreshAll = document.getElementById('btn-refresh-all')
         var elBtnSyncOrca = document.getElementById('btn-sync-orca')
-        var elBtnAuthAdd = document.getElementById('btn-auth-add')
+        var elAutoSwitchChip = document.getElementById('auto-switch-chip')
         var elSyncConfirm = document.getElementById('sync-confirm')
         var elSyncConfirmText = document.getElementById('sync-confirm-text')
         var elBtnSyncGo = document.getElementById('btn-sync-go')
         var elBtnSyncCancel = document.getElementById('btn-sync-cancel')
         var elSyncBanner = document.getElementById('sync-banner')
         var elSyncBannerText = document.getElementById('sync-banner-text')
-        var elAuthDrawer = document.getElementById('auth-drawer')
-        var elAuthTitle = document.getElementById('auth-title')
-        var elAuthNote = document.getElementById('auth-note')
-        var elBtnAuthCancel = document.getElementById('btn-auth-cancel')
-        var elBtnAuthOpen = document.getElementById('btn-auth-open')
-        var elBtnAuthCopy = document.getElementById('btn-auth-copy')
-        var elAuthUrlBox = document.getElementById('auth-url-box')
-        var elAuthCode = document.getElementById('auth-code')
-        var elBtnAuthSubmit = document.getElementById('btn-auth-submit')
-        var elAuthError = document.getElementById('auth-error')
         var elMetaDrawer = document.getElementById('meta-drawer')
         var elMetaTitle = document.getElementById('meta-title')
         var elMetaPresets = document.getElementById('meta-presets')
@@ -706,11 +644,9 @@
         var elMeta = document.getElementById('meta')
 
         var busy = false
-        var authBusy = false
         var pendingSwitch = { ids: {}, followActive: false }
         var latest = null
         var liveUpdaters = []
-        var renderedAuthSessionId = null
         var editingMetaAccountId = null
         var actionNotice = null
         var uiLang = 'en'
@@ -769,26 +705,15 @@
         function applyStaticLocale() {
           var zh = isZh()
           document.documentElement.lang = zh ? 'zh-CN' : 'en'
+          document.title = zh ? 'Antigravity 额度' : 'Antigravity Usage'
           elPanelTitle.textContent = zh ? 'Antigravity 额度' : 'Antigravity Usage'
-          elBtnSwitchNext.textContent = zh ? '一键切号' : 'Switch Next'
-          elBtnCheckReset.textContent = zh ? '检查重置' : 'Check Reset'
-          elBtnRefreshAll.textContent = zh ? '刷新全部' : 'Refresh All'
-          elBtnSyncOrca.textContent = zh ? '一键同步' : 'Sync Orca'
-          elBtnAuthAdd.textContent = zh ? '登录授权' : 'Sign In'
+          elBtnRefreshAll.textContent = zh ? '检测全部' : 'Check All'
+          elBtnSyncOrca.textContent = zh ? '同步账号' : 'Sync Accounts'
           elSyncConfirmText.textContent = zh
-            ? '将依次短暂切换 Orca 已保存的 Antigravity 账号捕获令牌，完成后自动切回原当前号，再通过隔离沙箱读取全部额度。同步期间请勿新开 agy 会话。'
-            : 'Temporarily switches saved Orca Antigravity accounts to capture tokens, restores your active account, then refreshes all accounts in isolated sandboxes. Avoid starting new agy sessions during sync.'
+            ? '将依次短暂切换 Orca 已保存的 Antigravity 账号捕获令牌，完成后自动切回原当前号，再通过隔离沙箱检测全部账号状态与额度。同步期间请勿新开 agy 会话。'
+            : 'Temporarily switches saved Orca Antigravity accounts to capture tokens, restores your active account, then checks all accounts in isolated sandboxes. Avoid starting new agy sessions during sync.'
           elBtnSyncGo.textContent = zh ? '开始同步' : 'Start Sync'
           elBtnSyncCancel.textContent = zh ? '取消' : 'Cancel'
-          elBtnAuthCancel.textContent = zh ? '取消' : 'Cancel'
-          elAuthNote.textContent = zh
-            ? '在浏览器完成 Google 登录，把跳转后的完整回调链接或授权码粘贴到下方，不会改动当前登录账号。'
-            : 'Complete Google sign-in in your browser, then paste the callback URL or authorization code below. Your current active account will not be changed.'
-          elBtnAuthOpen.textContent = zh ? '打开浏览器登录' : 'Open Browser'
-          if (elBtnAuthCopy.textContent !== '已复制' && elBtnAuthCopy.textContent !== 'Copied') {
-            elBtnAuthCopy.textContent = zh ? '复制链接' : 'Copy Link'
-          }
-          elAuthCode.placeholder = zh ? '粘贴回调链接或授权码…' : 'Paste callback URL or code…'
           elBtnMetaCancel.textContent = zh ? '取消' : 'Cancel'
           elPresetUltraFamily.textContent = zh ? 'Ultra 20x（家庭组）' : 'Ultra 20x (Family)'
           elPresetUltraFamily.dataset.plan = zh ? 'Ultra 20x（家庭组）' : 'Ultra 20x (Family)'
@@ -1066,16 +991,6 @@
           return response ? response.output : null
         }
 
-        function setAuthError(msg) {
-          if (msg) {
-            elAuthError.hidden = false
-            elAuthError.textContent = msg
-          } else {
-            elAuthError.hidden = true
-            elAuthError.textContent = ''
-          }
-        }
-
         function setMetaError(msg) {
           if (msg) {
             elMetaError.hidden = false
@@ -1102,33 +1017,6 @@
           editingMetaAccountId = null
           setMetaError(null)
           elMetaDrawer.hidden = true
-        }
-
-        function syncAuthDrawer(authSession) {
-          if (!authSession || !authSession.authUrl) {
-            elAuthDrawer.hidden = true
-            renderedAuthSessionId = null
-            setAuthError(null)
-            return
-          }
-          elAuthDrawer.hidden = false
-          if (renderedAuthSessionId !== authSession.sessionId) {
-            renderedAuthSessionId = authSession.sessionId
-            elAuthTitle.textContent = authSession.targetLabel
-              ? isZh()
-                ? '为 ' + authSession.targetLabel + ' 授权'
-                : 'Sign in for ' + authSession.targetLabel
-              : isZh()
-                ? '独立登录授权'
-                : 'Sign In Account'
-            elAuthUrlBox.value = authSession.authUrl
-            elAuthCode.value = ''
-            setAuthError(null)
-          }
-          elBtnAuthSubmit.disabled = authBusy
-          elBtnAuthSubmit.textContent = authBusy ? (isZh() ? '验证中…' : 'Verifying…') : isZh() ? '提交' : 'Submit'
-          elBtnAuthOpen.disabled = authBusy
-          elBtnAuthCancel.disabled = authBusy
         }
 
         function render(state) {
@@ -1185,7 +1073,6 @@
           } else {
             elSourceBar.hidden = true
           }
-          elBtnAuthAdd.hidden = isRemoteMode
 
           if (state && state.updatedAt) {
             var updatedIso = state.updatedAt
@@ -1195,7 +1082,7 @@
               var localUpdated = formatLocalTime(updatedIso, currentMs)
               var parts = [(zh ? '更新于 ' : 'Updated ') + (ago || '--')]
               if (localUpdated) parts.push(localUpdated)
-              if (isStaleState) parts.push(zh ? '缓存数据' : 'cached')
+              if (isStaleState) parts.push(zh ? '缓存' : 'cached')
               setTextIfChanged(elUpdated, parts.join(' · '))
             }
             syncHeaderUpdated(nowMs)
@@ -1211,109 +1098,53 @@
           var autoSwitchEnabled = state && state.autoSwitchEnabled === true
           var autoSwitchThreshold =
             state && typeof state.autoSwitchThresholdPercent === 'number' ? state.autoSwitchThresholdPercent : 98
-          var recAccountId = state && typeof state.recommendedSwitchAccountId === 'string' ? state.recommendedSwitchAccountId : null
-          var recLabel = state && typeof state.recommendedSwitchLabel === 'string' ? state.recommendedSwitchLabel : null
-          var recGeminiPct =
-            state && typeof state.recommendedSwitchGeminiUsedPct === 'number'
-              ? state.recommendedSwitchGeminiUsedPct
-              : null
-          var recBalancePct =
-            state && typeof state.recommendedSwitchBalancePct === 'number' ? state.recommendedSwitchBalancePct : null
-          var resetChecking = state && state.resetChecking === true
-          var lastGlobalReset = state && state.lastGlobalReset ? state.lastGlobalReset : null
 
-          if (lastGlobalReset && lastGlobalReset.pubDate) {
-            elResetBar.hidden = false
-            var resetLocal = formatLocalTime(lastGlobalReset.pubDate, nowMs) || lastGlobalReset.pubDate
-            var resetScopeLabel =
-              lastGlobalReset.scope === 'paid' ? (zh ? '付费套餐' : 'paid plans') : zh ? '全套餐' : 'all plans'
-            var affectedNote =
-              typeof lastGlobalReset.affectedCount === 'number' && lastGlobalReset.affectedCount > 0
-                ? zh
-                  ? ' · 已清空 ' + lastGlobalReset.affectedCount + ' 个号 Gemini'
-                  : ' · cleared Gemini on ' + lastGlobalReset.affectedCount
-                : ''
-            elResetBarText.textContent =
-              (zh ? '全局 Gemini 重置：' : 'Global Gemini reset: ') +
-              resetLocal +
-              '（' +
-              resetScopeLabel +
-              '）' +
-              affectedNote
-            elResetBarText.title = (lastGlobalReset.title || '') + ' · ' + formatLocalFull(lastGlobalReset.pubDate)
-          } else {
-            elResetBar.hidden = true
+          var uncapturedOrcaCount = 0
+          for (var u = 0; u < accounts.length; u += 1) {
+            if (accounts[u].origin !== 'local' && !accounts[u].hasCredential) {
+              uncapturedOrcaCount += 1
+            }
           }
 
-          var switchNextBusy = localSwitching || switchingAccountId !== null
           elRefresh.disabled = globalBusy
           elRefresh.textContent = busy ? (zh ? '刷新中…' : 'Refreshing…') : zh ? '刷新' : 'Refresh'
-          elBtnSwitchNext.disabled = globalBusy || !recAccountId
-          elBtnSwitchNext.classList.toggle('is-loading', switchNextBusy)
-          elBtnSwitchNext.textContent = switchNextBusy
-            ? zh
-              ? '切号中…'
-              : 'Switching…'
-            : zh
-              ? '一键切号'
-              : 'Switch Next'
-          elBtnSwitchNext.title = recAccountId
-            ? zh
-              ? '一键切到 ' +
-                (recLabel || '备用号') +
-                (recBalancePct !== null
-                  ? '（Gemini 剩余 ' + recBalancePct + '%）'
-                  : recGeminiPct !== null
-                    ? '（Gemini 剩余 ' + Math.max(0, 100 - recGeminiPct) + '%）'
-                    : '（未读取额度）')
-              : 'Switch to ' +
-                (recLabel || 'next account') +
-                (recBalancePct !== null
-                  ? ' (Gemini ' + recBalancePct + '% left)'
-                  : recGeminiPct !== null
-                    ? ' (Gemini ' + Math.max(0, 100 - recGeminiPct) + '% left)'
-                    : ' (quota unread)')
-            : zh
-              ? '切号池中暂无有 Gemini 额度的备用账号'
-              : 'No pooled account with remaining Gemini quota'
-          elBtnAutoSwitch.disabled = globalBusy
-          elBtnAutoSwitch.className = 'btn-xs' + (autoSwitchEnabled ? ' toggle-on' : '')
-          elBtnAutoSwitch.textContent = autoSwitchEnabled
-            ? zh
-              ? '自动切号：开'
-              : 'Auto: ON'
-            : zh
-              ? '自动切号：关'
-              : 'Auto: OFF'
-          elBtnAutoSwitch.title = zh
-            ? '当前账号 Gemini ≥ ' +
-              autoSwitchThreshold +
-              '%、登录失效，或读不到额度时，自动切至切号池最优备用号（对新开 agy 会话生效）'
-            : 'Auto-switch to the best pool account when Gemini >= ' +
-              autoSwitchThreshold +
-              '%, the login is dead, or quota cannot be read (applies to new agy sessions)'
-          elBtnCheckReset.disabled = globalBusy || resetChecking
-          elBtnCheckReset.textContent = resetChecking
-            ? zh
-              ? '检查中…'
-              : 'Checking…'
-            : zh
-              ? '检查重置'
-              : 'Check Reset'
-          elBtnCheckReset.title = zh
-            ? '拉取 ResetGemini 全局重置记录；若有新重置，自动清空较旧缓存的 Gemini 额度（Claude/GPT 不动）'
-            : 'Check ResetGemini feed and locally clear older cached Gemini usage on global resets (Claude/GPT untouched)'
+
+          var refreshAllPrimary = uncapturedOrcaCount === 0 && authorizedCount > 0
           elBtnRefreshAll.disabled = globalBusy || authorizedCount === 0
+          elBtnRefreshAll.className = 'btn-xs' + (refreshAllPrimary ? ' btn-primary' : '') + (syncing.running && syncing.kind === 'refresh-all' ? ' is-loading' : '')
           elBtnRefreshAll.title =
             authorizedCount === 0
               ? zh
-                ? '先捕获或授权至少 1 个账号令牌'
-                : 'Capture or authorize at least 1 account first'
+                ? '请先点击「同步账号」捕获令牌'
+                : 'Click Sync Accounts first to capture tokens'
               : zh
-                ? '通过沙箱刷新全部已授权账号'
-                : 'Refresh all authorized accounts in isolated sandboxes'
+                ? '通过隔离沙箱检测全部已同步账号状态与额度（不切换当前号）'
+                : 'Check status and quota of all synced accounts in isolated sandboxes'
+
           elBtnSyncOrca.disabled = globalBusy || accounts.length === 0
-          elBtnAuthAdd.disabled = globalBusy || authBusy
+          elBtnSyncOrca.className =
+            'btn-xs' +
+            (uncapturedOrcaCount > 0 ? ' btn-primary' : '') +
+            (syncing.running && syncing.kind === 'sync-orca' ? ' is-loading' : '')
+          elBtnSyncOrca.textContent =
+            uncapturedOrcaCount > 0
+              ? (zh ? '同步账号 (' : 'Sync Accounts (') + uncapturedOrcaCount + ')'
+              : zh
+                ? '同步账号'
+                : 'Sync Accounts'
+          elBtnSyncOrca.title = zh
+            ? '为未同步的 Orca 账号捕获令牌并检测全部状态'
+            : 'Capture tokens for saved Orca accounts and check all accounts'
+
+          if (autoSwitchEnabled) {
+            elAutoSwitchChip.hidden = false
+            elAutoSwitchChip.textContent = zh ? '自动切号已开' : 'Auto-switch ON'
+            elAutoSwitchChip.title = zh
+              ? '已在插件设置中开启自动切号（阈值 ' + autoSwitchThreshold + '%）。可在 Settings → Plugins → Antigravity Usage 关闭。'
+              : 'Auto-switch is enabled in plugin settings (threshold ' + autoSwitchThreshold + '%). Disable it in Settings → Plugins → Antigravity Usage.'
+          } else {
+            elAutoSwitchChip.hidden = true
+          }
 
           if (syncing.running && syncing.message) {
             elSyncBanner.hidden = false
@@ -1321,8 +1152,6 @@
           } else {
             elSyncBanner.hidden = true
           }
-
-          syncAuthDrawer(state ? state.authSession : null)
 
           var bannerMsg = null
           var bannerDanger = false
@@ -1344,7 +1173,7 @@
           }
 
           elRows.replaceChildren()
-          var unread = 0
+          var issueCount = 0
           if (accounts.length > 0) {
             for (var a = 0; a < accounts.length; a += 1) {
               ;(function (account) {
@@ -1353,6 +1182,9 @@
                 var errBadge = !tosOff && !loginDead ? accountErrorBadge(account, zh) : null
                 var accountBlocked = errBadge && errBadge.severity === 'blocked'
                 var officialErr = errBadge && errBadge.severity === 'official'
+                if (tosOff || loginDead || errBadge || (account.lastError && account.lastError.message)) {
+                  issueCount += 1
+                }
                 var switchingThis =
                   (switchingAccountId !== null && switchingAccountId === account.id) ||
                   pendingSwitch.ids[account.id] === true ||
@@ -1404,13 +1236,9 @@
                   activePill.className = 'pill'
                   activePill.textContent = zh ? '当前' : 'Active'
                   accountIdBox.append(activePill)
-                } else if (account.recommendedSwitch && !loginDead && !tosOff && !errBadge) {
-                  var bestPill = document.createElement('span')
-                  bestPill.className = 'pill best'
-                  bestPill.textContent = zh ? '推荐' : 'Best'
-                  accountIdBox.append(bestPill)
                 }
-                if (account.origin !== 'local') {
+
+                if (autoSwitchEnabled && account.origin !== 'local') {
                   var inPool = account.inSwitchPool !== false
                   var poolBtn = document.createElement('button')
                   poolBtn.type = 'button'
@@ -1418,17 +1246,18 @@
                   poolBtn.textContent = inPool ? (zh ? '切号池' : 'In Pool') : zh ? '未入池' : 'Excluded'
                   poolBtn.title = inPool
                     ? zh
-                      ? '已接入一键切号与自动切号池（点击移出，例如暂时不可用的家庭组号）'
-                      : 'Included in one-click and auto-switch pool (click to exclude)'
+                      ? '已加入自动切号池（点击移出）'
+                      : 'Included in auto-switch pool (click to exclude)'
                     : zh
-                      ? '已移出切号池，一键切号与自动切号会跳过此号（点击重新加入）'
-                      : 'Excluded from one-click and auto-switch pool (click to include)'
+                      ? '已移出自动切号池（点击加入）'
+                      : 'Excluded from auto-switch pool (click to include)'
                   poolBtn.disabled = globalBusy
                   poolBtn.addEventListener('click', function () {
                     void runAction('account.setSwitchPool', { accountId: account.id, enabled: !inPool })
                   })
                   accountIdBox.append(poolBtn)
                 }
+
                 if (account.plan) {
                   var planBtn = document.createElement('button')
                   planBtn.type = 'button'
@@ -1473,8 +1302,8 @@
                     switchBtn.className = 'btn-xs btn-primary' + (switchingThis ? ' is-loading' : '')
                     switchBtn.textContent = switchingThis ? (zh ? '切换中…' : 'Switching…') : zh ? '切换' : 'Switch'
                     switchBtn.title = zh
-                      ? '切换全局 Antigravity 账号（对新开 agy 会话生效）'
-                      : 'Switch active Antigravity account (applies to new agy sessions)'
+                      ? '手动切换到该 Antigravity 账号（对新开 agy 会话生效）'
+                      : 'Manually switch active Antigravity account (applies to new agy sessions)'
                     switchBtn.disabled = globalBusy || account.refreshing
                     switchBtn.addEventListener('click', function () {
                       pendingSwitch.ids[account.id] = true
@@ -1488,7 +1317,7 @@
                     var refreshOneBtn = document.createElement('button')
                     refreshOneBtn.type = 'button'
                     refreshOneBtn.className = 'btn-xs' + (account.refreshing ? ' is-loading' : '')
-                    refreshOneBtn.textContent = account.refreshing ? (zh ? '刷新中…' : 'Refreshing…') : zh ? '刷新' : 'Refresh'
+                    refreshOneBtn.textContent = account.refreshing ? (zh ? '检测中…' : 'Checking…') : zh ? '刷新' : 'Refresh'
                     refreshOneBtn.disabled = globalBusy || account.refreshing
                     refreshOneBtn.addEventListener('click', function () {
                       void runAction('quota.refreshAccount', { accountId: account.id }, 35000)
@@ -1509,16 +1338,6 @@
                       })
                       actionBox.append(removeLocalBtn)
                     }
-                  } else {
-                    var authBtn = document.createElement('button')
-                    authBtn.type = 'button'
-                    authBtn.className = 'btn-xs'
-                    authBtn.textContent = zh ? '授权' : 'Authorize'
-                    authBtn.disabled = globalBusy || authBusy
-                    authBtn.addEventListener('click', function () {
-                      void startAuthFlow(account.id)
-                    })
-                    actionBox.append(authBtn)
                   }
                 }
 
@@ -1534,17 +1353,17 @@
                   var busyText = document.createElement('span')
                   busyText.textContent = switchingThis
                     ? zh
-                      ? '正在切换并刷新额度…'
-                      : 'Switching and refreshing quota…'
+                      ? '正在切换并检测状态…'
+                      : 'Switching and checking status…'
                     : zh
-                      ? '正在刷新额度…'
-                      : 'Refreshing quota…'
+                      ? '正在检测状态与额度…'
+                      : 'Checking status and quota…'
                   busyLine.append(spinner, busyText)
                   section.append(busyLine)
                 }
 
                 var expiryInfo = formatExpiryInfo(account.expiresAt, account.expiryNote, nowMs)
-                var hasSubParts = Boolean(expiryInfo) || (!account.active && Boolean(account.updatedAt)) || !account.plan
+                var hasSubParts = Boolean(expiryInfo) || (!account.active && Boolean(account.updatedAt))
                 if (hasSubParts) {
                   var subLine = document.createElement('div')
                   subLine.className = 'account-sub'
@@ -1564,25 +1383,13 @@
                     syncAccountExpiry(nowMs)
                     liveUpdaters.push(syncAccountExpiry)
                     subLine.append(expBtn)
-                  } else {
-                    var addMetaBtn = document.createElement('button')
-                    addMetaBtn.type = 'button'
-                    addMetaBtn.className = 'btn-link'
-                    addMetaBtn.textContent = account.plan
-                      ? zh
-                        ? '标到期日'
-                        : 'Set expiry'
-                      : zh
-                        ? '标套餐/到期'
-                        : 'Set plan / expiry'
-                    addMetaBtn.addEventListener('click', function () {
-                      openMetaEditor(account)
-                    })
-                    subLine.append(addMetaBtn)
                   }
                   if (!account.active && account.updatedAt) {
-                    var sep = document.createElement('span')
-                    sep.textContent = '·'
+                    if (expiryInfo) {
+                      var sep = document.createElement('span')
+                      sep.textContent = '·'
+                      subLine.append(sep)
+                    }
                     var cacheSpan = document.createElement('span')
                     cacheSpan.title = formatLocalFull(account.updatedAt)
                     var syncAccountUpdated = function (currentMs) {
@@ -1590,12 +1397,12 @@
                       var accLocal = formatLocalTime(account.updatedAt, currentMs)
                       setTextIfChanged(
                         cacheSpan,
-                        (zh ? '更新于 ' : 'Updated ') + (accAgo || '--') + (accLocal ? ' ' + accLocal : '')
+                        (zh ? '检测于 ' : 'Checked ') + (accAgo || '--') + (accLocal ? ' ' + accLocal : '')
                       )
                     }
                     syncAccountUpdated(nowMs)
                     liveUpdaters.push(syncAccountUpdated)
-                    subLine.append(sep, cacheSpan)
+                    subLine.append(cacheSpan)
                   }
                   section.append(subLine)
                 }
@@ -1604,15 +1411,15 @@
                   var tosLine = document.createElement('div')
                   tosLine.className = 'account-error is-tos-disabled'
                   tosLine.textContent = zh
-                    ? '服务条款已停用。一键切号和自动切号会跳过。额度数字仍是缓存。'
-                    : 'Terms of Service disabled. Switch Next and auto-switch skip it. Quota shown is cached.'
+                    ? '服务条款已停用（下方为缓存额度）'
+                    : 'Terms of Service disabled (cached quota shown).'
                   section.append(tosLine)
                 } else if (loginDead) {
                   var deadLine = document.createElement('div')
                   deadLine.className = 'account-error is-login-dead'
                   deadLine.textContent = zh
-                    ? '登录已失效。一键切号和自动切号会跳过。额度是旧缓存。'
-                    : 'Sign-in expired. Switch Next and auto-switch skip it. Quota shown is cached.'
+                    ? '登录已失效，需重新登录（下方为缓存额度）'
+                    : 'Sign-in expired (cached quota shown).'
                   section.append(deadLine)
                 } else if (account.lastError && account.lastError.message) {
                   var errLine = document.createElement('div')
@@ -1626,19 +1433,18 @@
                 if (account.refreshing && accountWindows.length === 0) {
                   var loadingNote = document.createElement('div')
                   loadingNote.className = 'unread'
-                  loadingNote.textContent = zh ? '正在读取额度…' : 'Reading quota…'
+                  loadingNote.textContent = zh ? '正在检测额度…' : 'Checking quota…'
                   section.append(loadingNote)
                 } else if (accountWindows.length === 0) {
-                  unread += 1
                   var note = document.createElement('div')
                   note.className = 'unread'
                   note.textContent = account.hasCredential
                     ? zh
-                      ? '点击「刷新」读取额度'
-                      : 'Click Refresh to read quota'
+                      ? '未读取 · 点击「刷新」检测状态与额度'
+                      : 'Not loaded · click Refresh to check'
                     : zh
-                      ? '未读取 · 点「授权」或顶部「一键同步」'
-                      : 'Not loaded · click Authorize or Sync Orca'
+                      ? '未读取 · 点击顶部「同步账号」检测'
+                      : 'Not loaded · click Sync Accounts above'
                   section.append(note)
                 } else {
                   var accountRows = document.createElement('div')
@@ -1662,28 +1468,23 @@
 
           function syncFooterMeta(currentMs) {
             var metaParts = []
+            if (accounts.length > 0) {
+              metaParts.push((zh ? '已检测 ' : 'Checked ') + cachedCount + '/' + accounts.length)
+            }
+            if (issueCount > 0) {
+              metaParts.push(zh ? '异常 ' + issueCount : issueCount + (issueCount === 1 ? ' issue' : ' issues'))
+            }
             if (state && state.promptLatched) {
               metaParts.push(zh ? '自动刷新已暂停' : 'Auto-refresh paused')
             } else {
-              metaParts.push(zh ? '每 ' + poll + ' 分钟自动刷新当前号' : 'Active auto-refresh every ' + poll + 'm')
+              metaParts.push(zh ? '每 ' + poll + ' 分钟刷新当前' : 'Active poll ' + poll + 'm')
               if (state && state.nextRefreshAt) {
                 var nextTs = Date.parse(state.nextRefreshAt)
-                if (Number.isFinite(nextTs)) {
-                  var nextLabel =
-                    nextTs <= currentMs
-                      ? zh
-                        ? '即将刷新'
-                        : 'Refreshing soon'
-                      : (zh ? '下次约 ' : 'Next ~') + formatLocalTime(state.nextRefreshAt, currentMs)
-                  metaParts.push(nextLabel)
+                if (Number.isFinite(nextTs) && nextTs > currentMs) {
+                  metaParts.push((zh ? '下次 ' : 'Next ') + formatLocalTime(state.nextRefreshAt, currentMs))
                 }
               }
             }
-            metaParts.push(zh ? '警戒 ' + warn + '% 已用' : 'Warn >= ' + warn + '%')
-            if (accounts.length > 1) {
-              metaParts.push((zh ? '已读取 ' : 'Loaded ') + cachedCount + '/' + accounts.length)
-            }
-            if (unread > 0) metaParts.push(zh ? '另有 ' + unread + ' 个账号未读取' : unread + ' unread')
             setTextIfChanged(elMeta, metaParts.join(' · '))
           }
           syncFooterMeta(nowMs)
@@ -1718,69 +1519,8 @@
           }
         }
 
-        async function startAuthFlow(accountId) {
-          if (authBusy) return
-          authBusy = true
-          actionNotice = null
-          setAuthError(null)
-          elSyncConfirm.hidden = true
-          closeMetaEditor()
-          if (latest) render(latest)
-          try {
-            var next = await requestWorker('auth.start', accountId ? { accountId: accountId } : {}, 25000)
-            if (next) render(next)
-          } catch (error) {
-            actionNotice = error && error.message ? error.message : String(error)
-            if (latest) render(latest)
-          } finally {
-            authBusy = false
-            if (latest) render(latest)
-          }
-        }
-
-        async function submitAuthFlow() {
-          if (authBusy || !latest || !latest.authSession) return
-          var code = elAuthCode.value.trim()
-          if (!code) {
-            setAuthError('请先粘贴回调链接或授权码')
-            return
-          }
-          authBusy = true
-          setAuthError(null)
-          if (latest) render(latest)
-          try {
-            var next = await requestWorker(
-              'auth.submit',
-              { sessionId: latest.authSession.sessionId, code: code },
-              45000
-            )
-            if (next) render(next)
-          } catch (error) {
-            setAuthError(error && error.message ? error.message : String(error))
-          } finally {
-            authBusy = false
-            if (latest) render(latest)
-          }
-        }
-
         elRefresh.addEventListener('click', function () {
           void loadQuota('quota.refresh')
-        })
-        elBtnSwitchNext.addEventListener('click', function () {
-          elSyncConfirm.hidden = true
-          pendingSwitch.followActive = true
-          if (latest && typeof latest.recommendedSwitchAccountId === 'string') {
-            pendingSwitch.ids[latest.recommendedSwitchAccountId] = true
-          }
-          if (latest) render(latest)
-          void runAction('account.switchNext', {}, 35000).finally(clearPendingSwitch)
-        })
-        elBtnAutoSwitch.addEventListener('click', function () {
-          var nextEnabled = !(latest && latest.autoSwitchEnabled === true)
-          void runAction('autoSwitch.setEnabled', { enabled: nextEnabled }, 35000)
-        })
-        elBtnCheckReset.addEventListener('click', function () {
-          void runAction('reset.check', { force: true }, 20000)
         })
         elSourceSelect.addEventListener('change', function () {
           void runAction('source.select', { target: elSourceSelect.value }, 30000)
@@ -1798,48 +1538,6 @@
         elBtnSyncGo.addEventListener('click', function () {
           elSyncConfirm.hidden = true
           void runAction('accounts.syncAllFromOrca', {})
-        })
-        elBtnAuthAdd.addEventListener('click', function () {
-          void startAuthFlow(null)
-        })
-        elBtnAuthCancel.addEventListener('click', function () {
-          var sid = latest && latest.authSession ? latest.authSession.sessionId : null
-          void runAction('auth.cancel', { sessionId: sid })
-        })
-        elBtnAuthOpen.addEventListener('click', function () {
-          void requestWorker('auth.openUrl', {}, 8000).catch(function (error) {
-            setAuthError(error && error.message ? error.message : '无法打开浏览器，请手动复制链接')
-          })
-        })
-        elBtnAuthCopy.addEventListener('click', function () {
-          var url = elAuthUrlBox.value
-          if (!url) return
-          if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-            navigator.clipboard.writeText(url).then(
-              function () {
-                elBtnAuthCopy.textContent = isZh() ? '已复制' : 'Copied'
-                setTimeout(function () {
-                  elBtnAuthCopy.textContent = isZh() ? '复制链接' : 'Copy Link'
-                }, 1500)
-              },
-              function () {
-                elAuthUrlBox.focus()
-                elAuthUrlBox.select()
-              }
-            )
-          } else {
-            elAuthUrlBox.focus()
-            elAuthUrlBox.select()
-          }
-        })
-        elBtnAuthSubmit.addEventListener('click', function () {
-          void submitAuthFlow()
-        })
-        elAuthCode.addEventListener('keydown', function (event) {
-          if (event.key === 'Enter') {
-            event.preventDefault()
-            void submitAuthFlow()
-          }
         })
 
         elMetaPresets.addEventListener('click', function (event) {

@@ -4,8 +4,8 @@
   "execution": "trusted-worker",
   "id": "antigravity-usage",
   "name": "Antigravity Usage",
-  "version": "1.2.10",
-  "description": "Track Antigravity (agy CLI) 5-hour and weekly quota across multiple accounts in Orca's status bar and a Magpie-inspired sidebar panel with switch pools, one-click/auto switching, and ResetGemini global reset sync.",
+  "version": "1.3.0",
+  "description": "Monitor Antigravity (agy CLI) quota and account health across all accounts in Orca with manual account switching and optional opt-in auto-switch.",
   "author": {
     "name": "apple-ouyang",
     "url": "https://github.com/apple-ouyang"
@@ -108,8 +108,8 @@
       },
       {
         "key": "autoSwitchEnabled",
-        "title": "Auto-switch when Gemini quota is exhausted",
-        "description": "Automatically switch the default Antigravity account for new agy launches to the best eligible account in your switch pool once the active account's Gemini usage reaches the auto-switch threshold. Can also be toggled in the sidebar panel.",
+        "title": "Auto-switch when Gemini quota is exhausted (optional)",
+        "description": "Off by default because Orca supports native Antigravity auto-switching. Enable only if you want this plugin to automatically switch the default agy account when Gemini usage reaches the threshold.",
         "type": "boolean",
         "default": false
       },
