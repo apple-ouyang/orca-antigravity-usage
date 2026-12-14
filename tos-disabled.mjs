@@ -33,12 +33,27 @@ export const ACCOUNT_BLOCKING_ERROR_KINDS = new Set([
   'official_error'
 ])
 
-/** Persistent account/service blocks that a plain `/usage` quota read cannot clear. */
+/** Account/service blocks that can be detected from agy logs and remembered across idle cache reads. */
 export const PERSISTENT_BLOCK_ERROR_KINDS = new Set([
   'tos_disabled',
   'region_unsupported',
   'account_ineligible'
 ])
+
+/**
+ * Blocks that a plain `/usage` quota read cannot clear because `/usage` still returns 200
+ * while generation requests are rejected. `region_unsupported` and `account_ineligible` ARE
+ * checked during `agy -p /usage` (`eligibility check`), so a successful `/usage` clears them.
+ */
+export const PROBE_REQUIRED_BLOCK_ERROR_KINDS = new Set(['tos_disabled'])
+
+const NON_FATAL_AICODE_FALLBACK_PATTERN =
+  /\baicode_fallback\.go:\d+\]|\baicode_scope\.go:\d+\]|;\s*falling back to [A-Za-z0-9_-]+\s*$|hiding AICode-backed flags on CCPA fallback|Failed to make AI Code FetchLicenses request|AICode request for (?:fetch_config|fetch_licenses) failed\b[\s\S]*falling back to/i
+
+/** True when a log line or diagnostic is a non-fatal AICode shadow/CCPA fallback warning. */
+export function isNonFatalAiCodeFallbackText(text) {
+  return NON_FATAL_AICODE_FALLBACK_PATTERN.test(String(text ?? ''))
+}
 
 const LOG_AUTH_EMAIL_PATTERN =
   /(?:applyAuthResult:\s*email=|authenticated successfully as\s+)([A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,})/i
@@ -159,6 +174,9 @@ export function classifyOfficialAgyError(text, options = {}) {
       rawMessage: sanitizeOfficialErrorText(extractOfficialDetailFromText(blob) ?? blob)
     }
   }
+  if (isNonFatalAiCodeFallbackText(blob)) {
+    return null
+  }
   if (REGION_UNSUPPORTED_PATTERN.test(blob)) {
     const detail = extractOfficialDetailFromText(blob) ?? sanitizeOfficialErrorText(blob)
     return {
@@ -228,7 +246,7 @@ export function isAccountBlockingError(error) {
   )
 }
 
-/** True when a cached or live error represents a persistent account/service block that `/usage` alone cannot clear. */
+/** True when a cached or live error represents an account/service block detected from agy logs or official errors. */
 export function isPersistentAccountBlock(error) {
   if (!error || typeof error !== 'object') {
     return false
@@ -243,6 +261,18 @@ export function isPersistentAccountBlock(error) {
     REGION_UNSUPPORTED_PATTERN.test(message) ||
     ACCOUNT_INELIGIBLE_PATTERN.test(message)
   )
+}
+
+/** True only when a block cannot be disproved by a successful `/usage` read and requires a prompt probe to clear. */
+export function requiresProbeToClearBlock(error) {
+  if (!error || typeof error !== 'object') {
+    return false
+  }
+  const kind = typeof error.kind === 'string' ? error.kind : typeof error.code === 'string' ? error.code : ''
+  if (PROBE_REQUIRED_BLOCK_ERROR_KINDS.has(kind)) {
+    return true
+  }
+  return isTosDisabled(error)
 }
 
 /** Extract the authenticated Google account email from an agy CLI/ACP log if present. */
@@ -333,6 +363,10 @@ export function latestOfficialErrorFromLog(fileName, text, options = {}) {
     }
     // Skip routine LLM safety monitor telemetry unless it carries a real account/API block.
     if (/runner\.go:\d+\]\s*Monitor\b/.test(line) && !TOS_DISABLED_PATTERN.test(line) && !VERIFICATION_REQUIRED_PATTERN.test(line)) {
+      continue
+    }
+    // Skip non-fatal AICode shadow/CCPA fallback warnings (account continues working normally via CCPA).
+    if (isNonFatalAiCodeFallbackText(line)) {
       continue
     }
     const stamp = lineTimestampMs(line, year)

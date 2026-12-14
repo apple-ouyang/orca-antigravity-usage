@@ -266,14 +266,21 @@ function updateCacheWithLiveReading(cache, roster, liveResult, nowMs) {
   if (!activeId || inspectRosterDrift(roster).drifted) return false
   const prev = cache.accounts[activeId] ?? {}
   const activeMeta = (roster.accounts ?? []).find((a) => a.id === activeId) ?? {}
+  const nowIso = new Date(nowMs).toISOString()
   cache.accounts[activeId] = {
     id: activeId,
     label: activeMeta.label ?? prev.label ?? activeMeta.email ?? activeId,
     email: activeMeta.email ?? prev.email ?? null,
     subject: activeMeta.subject ?? prev.subject ?? null,
     windows: liveResult.windows,
-    updatedAt: new Date(nowMs).toISOString(),
+    updatedAt: nowIso,
     lastError: null
+  }
+  if (prev.lastError) {
+    cache.blockClearedAtByAccountId = {
+      ...(cache.blockClearedAtByAccountId ?? {}),
+      [activeId]: nowIso
+    }
   }
   return true
 }
