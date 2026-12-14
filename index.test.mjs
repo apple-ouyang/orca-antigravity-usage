@@ -1021,9 +1021,12 @@ test('public release manifest and subscription defaults contain no private paths
   const manifest = JSON.parse(readFileSync(join(PLUGIN_DIR, 'orca-plugin.json'), 'utf8'))
   assert.equal(manifest.manifestVersion, 2)
   assert.equal(manifest.id, 'antigravity-usage')
-  assert.equal(manifest.version, '1.3.0')
+  assert.equal(manifest.version, '1.4.0')
   const autoSwitchSetting = manifest.contributes.settings.find((item) => item.key === 'autoSwitchEnabled')
   assert.equal(autoSwitchSetting?.default, false)
+  const strategySetting = manifest.contributes.settings.find((item) => item.key === 'autoSwitchStrategy')
+  assert.equal(strategySetting?.default, 'gemini')
+  assert.deepEqual(strategySetting?.enum, ['gemini', 'opus', 'either'])
   assert.equal(manifest.publisher, undefined)
   assert.equal(manifest.license, 'MIT')
   assert.equal(manifest.icon, 'assets/icon.png')
@@ -4359,4 +4362,326 @@ test('Magpie Smart/Pace selection prioritizes sooner reset or expiry when usage 
     { nowMs }
   )
   assert.equal(weekLowKept.candidate.id, 'week-expiring-soon')
+})
+
+test('remembers region_unsupported from agy logs by email, keeps it across /usage reads, and never switches to that account', async () => {
+  const { createAgyQuotaController } = await import('./index.mjs')
+  const { findPersistentAccountBlocksSince } = await import('./tos-disabled.mjs')
+  const { mkdtempSync, rmSync, writeFileSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+
+  // 1. Log scanner attributes region_unsupported to the exact email in the same log file.
+  const logDir = mkdtempSync(join(tmpdir(), 'agy-region-block-log-'))
+  try {
+    writeFileSync(
+      join(logDir, 'cli-20261214_105537.log'),
+      [
+        'I1214 10:55:37.872139       1 server_oauth.go:314] applyAuthResult: email=blocked@example.com, authMethod=consumer, quotaProject=',
+        'W1214 10:55:40.829752     583 server_oauth.go:198] Account ineligible: Your current account is not eligible for Antigravity, because it is not currently available in your location.',
+        'E1214 10:55:40.865698       1 printmode.go:332] Print mode: eligibility check failed: Eligibility check failed: Your current account is not eligible for Antigravity, because it is not currently available in your location.'
+      ].join('\n')
+    )
+    const scanned = await findPersistentAccountBlocksSince(logDir, new Date(2026, 11, 14, 10, 0, 0).getTime())
+    assert.equal(scanned.byEmail.has('blocked@example.com'), true)
+    assert.equal(scanned.byEmail.get('blocked@example.com').kind, 'region_unsupported')
+  } finally {
+    rmSync(logDir, { recursive: true, force: true })
+  }
+
+  // 2. Controller remembers region_unsupported on blocked@example.com even when /usage succeeds and never switches to it.
+  const storage = new Map()
+  const switched = []
+  let activeId = 'acc-main'
+  const nowMs = Date.parse('2026-12-14T04:30:00.000Z')
+  const w = (id, group, window, usedPct, resetsAt) => ({
+    id,
+    group,
+    groupShort: group === 'Gemini' ? 'Gm' : '3p',
+    window,
+    windowLabel: window === '5h' ? '5 小时' : '每周',
+    summary: window === '5h',
+    label: `${group} ${window === '5h' ? '5 小时' : '每周'}`,
+    usedPct,
+    resetsAt
+  })
+
+  storage.set('quotaCacheV1', {
+    version: 1,
+    accounts: {
+      'acc-blocked': {
+        id: 'acc-blocked',
+        label: 'blocked@example.com',
+        email: 'blocked@example.com',
+        updatedAt: '2026-12-14T04:24:00.000Z',
+        windows: [
+          w('gemini-5h', 'Gemini', '5h', 0, '2026-12-14T09:00:00.000Z'),
+          w('gemini-weekly', 'Gemini', 'weekly', 0, '2026-12-20T00:00:00.000Z')
+        ],
+        lastError: null
+      },
+      'acc-healthy': {
+        id: 'acc-healthy',
+        label: 'healthy@example.com',
+        email: 'healthy@example.com',
+        updatedAt: '2026-12-14T04:20:00.000Z',
+        windows: [
+          w('gemini-5h', 'Gemini', '5h', 40, '2026-12-14T09:00:00.000Z'),
+          w('gemini-weekly', 'Gemini', 'weekly', 50, '2026-12-20T00:00:00.000Z')
+        ],
+        lastError: null
+      }
+    },
+    switchPoolDisabledIds: []
+  })
+
+  const orca = {
+    log() {},
+    panels: { post() {} },
+    host: {
+      async call(method, params) {
+        if (method === 'settings.get') {
+          return { settings: { autoSwitchEnabled: true, autoSwitchThresholdPercent: 98, globalResetFeedEnabled: false } }
+        }
+        if (method === 'storage.get') return { value: storage.get(params.key) ?? null }
+        if (method === 'storage.set') {
+          storage.set(params.key, structuredClone(params.value))
+          return { ok: true }
+        }
+        if (method === 'secrets.get') {
+          return {
+            value: JSON.stringify({
+              auth_method: 'consumer',
+              id_token_email: 'blocked@example.com',
+              token: { access_token: 'ya29.mock-token', refresh_token: '1//mock-refresh-token' }
+            })
+          }
+        }
+        return { ok: true }
+      }
+    }
+  }
+
+  let probeVerdict = { kind: 'region_unsupported', message: '地区不支持：not currently available in your location' }
+  const controller = createAgyQuotaController(orca, {
+    now: () => nowMs,
+    fetchRoster: async () => ({
+      activeAccountId: activeId,
+      selectedAccountId: activeId,
+      accounts: [
+        { id: 'acc-main', label: 'main@example.com', email: 'main@example.com', active: activeId === 'acc-main', origin: 'orca' },
+        { id: 'acc-blocked', label: 'blocked@example.com', email: 'blocked@example.com', active: activeId === 'acc-blocked', origin: 'orca' },
+        { id: 'acc-healthy', label: 'healthy@example.com', email: 'healthy@example.com', active: activeId === 'acc-healthy', origin: 'orca' }
+      ]
+    }),
+    fetchQuota: async () => {
+      if (activeId === 'acc-main') {
+        return {
+          windows: [
+            w('gemini-5h', 'Gemini', '5h', 100, '2026-12-14T09:00:00.000Z'),
+            w('gemini-weekly', 'Gemini', 'weekly', 100, '2026-12-20T00:00:00.000Z')
+          ]
+        }
+      }
+      return {
+        windows: [
+          w('gemini-5h', 'Gemini', '5h', 40, '2026-12-14T09:00:00.000Z'),
+          w('gemini-weekly', 'Gemini', 'weekly', 50, '2026-12-20T00:00:00.000Z')
+        ]
+      }
+    },
+    fetchQuotaWithCredential: async () => ({
+      windows: [
+        w('gemini-5h', 'Gemini', '5h', 0, '2026-12-14T09:00:00.000Z'),
+        w('gemini-weekly', 'Gemini', 'weekly', 0, '2026-12-20T00:00:00.000Z')
+      ]
+    }),
+    findPersistentAccountBlocks: async () => ({
+      byEmail: new Map([
+        [
+          'blocked@example.com',
+          {
+            kind: 'region_unsupported',
+            message: '地区不支持：not currently available in your location',
+            timestampMs: nowMs - 60_000
+          }
+        ]
+      ]),
+      unattributed: null
+    }),
+    probeServiceDisabled: async () => probeVerdict,
+    selectOrcaAccount: async (id) => {
+      switched.push(id)
+      activeId = id
+    }
+  })
+
+  try {
+    await controller.loadConfig()
+    await controller.hydrateFromCache()
+    await controller.refresh({ reason: 'poll' })
+    // Even though acc-blocked had 0% Gemini usage, it was marked region_unsupported from the log and skipped in favor of acc-healthy.
+    assert.deepEqual(switched, ['acc-healthy'])
+    const blockedRow = controller.getPublicState().accounts.find((a) => a.id === 'acc-blocked')
+    assert.equal(blockedRow?.lastError?.kind, 'region_unsupported')
+
+    // A sandbox /usage refresh on acc-blocked does NOT erase region_unsupported while probe still reports region_unsupported.
+    await controller.refreshAccount('acc-blocked')
+    assert.equal(
+      controller.getPublicState().accounts.find((a) => a.id === 'acc-blocked')?.lastError?.kind,
+      'region_unsupported'
+    )
+
+    // Once the probe genuinely passes (false), the persistent block clears and blockClearedAt prevents old logs from re-blocking it.
+    probeVerdict = false
+    await controller.refreshAccount('acc-blocked')
+    assert.equal(controller.getPublicState().accounts.find((a) => a.id === 'acc-blocked')?.lastError, null)
+  } finally {
+    controller.dispose()
+  }
+})
+
+test('autoSwitchStrategy defaults to gemini and supports switching to opus or either via dropdown action', async () => {
+  const { createAgyQuotaController } = await import('./index.mjs')
+  const { selectBestSwitchCandidate } = await import('./global-reset.mjs')
+  const storage = new Map()
+  const switched = []
+  let activeId = 'acc-a'
+  const nowMs = Date.parse('2026-12-14T04:30:00.000Z')
+  const w = (id, group, window, usedPct, resetsAt) => ({
+    id,
+    group,
+    groupShort: group === 'Gemini' ? 'Gm' : '3p',
+    window,
+    windowLabel: window === '5h' ? '5 小时' : '每周',
+    summary: window === '5h',
+    label: `${group} ${window === '5h' ? '5 小时' : '每周'}`,
+    usedPct,
+    resetsAt
+  })
+
+  storage.set('quotaCacheV1', {
+    version: 1,
+    accounts: {
+      'acc-b': {
+        id: 'acc-b',
+        label: 'b@example.com',
+        email: 'b@example.com',
+        updatedAt: '2026-12-14T04:20:00.000Z',
+        windows: [
+          w('gemini-weekly', 'Gemini', 'weekly', 10, '2026-12-20T00:00:00.000Z'),
+          w('3p-weekly', 'Claude/GPT', 'weekly', 100, '2026-12-20T00:00:00.000Z')
+        ]
+      },
+      'acc-c': {
+        id: 'acc-c',
+        label: 'c@example.com',
+        email: 'c@example.com',
+        updatedAt: '2026-12-14T04:20:00.000Z',
+        windows: [
+          w('gemini-weekly', 'Gemini', 'weekly', 80, '2026-12-20T00:00:00.000Z'),
+          w('3p-weekly', 'Claude/GPT', 'weekly', 20, '2026-12-20T00:00:00.000Z')
+        ]
+      }
+    },
+    switchPoolDisabledIds: []
+  })
+
+  const orca = {
+    log() {},
+    panels: { post() {} },
+    host: {
+      async call(method, params) {
+        if (method === 'settings.get') {
+          return { settings: { autoSwitchEnabled: true, autoSwitchThresholdPercent: 98, globalResetFeedEnabled: false } }
+        }
+        if (method === 'storage.get') return { value: storage.get(params.key) ?? null }
+        if (method === 'storage.set') {
+          storage.set(params.key, structuredClone(params.value))
+          return { ok: true }
+        }
+        return { ok: true }
+      }
+    }
+  }
+
+  const controller = createAgyQuotaController(orca, {
+    now: () => nowMs,
+    fetchRoster: async () => ({
+      activeAccountId: activeId,
+      selectedAccountId: activeId,
+      accounts: [
+        { id: 'acc-a', label: 'a@example.com', email: 'a@example.com', active: activeId === 'acc-a', origin: 'orca' },
+        { id: 'acc-b', label: 'b@example.com', email: 'b@example.com', active: activeId === 'acc-b', origin: 'orca' },
+        { id: 'acc-c', label: 'c@example.com', email: 'c@example.com', active: activeId === 'acc-c', origin: 'orca' }
+      ]
+    }),
+    fetchQuota: async () => {
+      if (activeId === 'acc-a') {
+        return {
+          windows: [
+            w('gemini-weekly', 'Gemini', 'weekly', 15, '2026-12-20T00:00:00.000Z'),
+            w('3p-weekly', 'Claude/GPT', 'weekly', 100, '2026-12-20T00:00:00.000Z')
+          ]
+        }
+      }
+      return {
+        windows: [
+          w('gemini-weekly', 'Gemini', 'weekly', 80, '2026-12-20T00:00:00.000Z'),
+          w('3p-weekly', 'Claude/GPT', 'weekly', 20, '2026-12-20T00:00:00.000Z')
+        ]
+      }
+    },
+    selectOrcaAccount: async (id) => {
+      switched.push(id)
+      activeId = id
+    }
+  })
+
+  try {
+    await controller.loadConfig()
+    await controller.hydrateFromCache()
+    assert.equal(controller.getPublicState().autoSwitchStrategy, 'gemini')
+
+    // Under default 'gemini' strategy, Opus 100% does NOT trigger auto-switch because Gemini is 15%.
+    await controller.refresh({ reason: 'poll' })
+    assert.deepEqual(switched, [])
+
+    // Switching strategy to 'opus' via dropdown immediately triggers auto-switch to acc-c (skipping acc-b whose Opus is 100%).
+    await controller.setAutoSwitchStrategy({ strategy: 'opus' })
+    assert.equal(controller.getPublicState().autoSwitchStrategy, 'opus')
+    assert.deepEqual(switched, ['acc-c'])
+
+    // Verify 'either' strategy picks candidate with headroom on both Gemini and Opus.
+    const eitherPick = selectBestSwitchCandidate(
+      [
+        {
+          id: 'only-gemini',
+          origin: 'orca',
+          active: false,
+          inSwitchPool: true,
+          updatedAt: '2026-12-14T04:20:00.000Z',
+          windows: [
+            w('gemini-weekly', 'Gemini', 'weekly', 5, '2026-12-20T00:00:00.000Z'),
+            w('3p-weekly', 'Claude/GPT', 'weekly', 100, '2026-12-20T00:00:00.000Z')
+          ]
+        },
+        {
+          id: 'both-ok',
+          origin: 'orca',
+          active: false,
+          inSwitchPool: true,
+          updatedAt: '2026-12-14T04:20:00.000Z',
+          windows: [
+            w('gemini-weekly', 'Gemini', 'weekly', 50, '2026-12-20T00:00:00.000Z'),
+            w('3p-weekly', 'Claude/GPT', 'weekly', 40, '2026-12-20T00:00:00.000Z')
+          ]
+        }
+      ],
+      { nowMs, strategy: 'either' }
+    )
+    assert.equal(eitherPick.candidate?.id, 'both-ok')
+  } finally {
+    controller.dispose()
+  }
 })

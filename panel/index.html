@@ -122,7 +122,7 @@
         flex-shrink: 0;
       }
       .source-dot.remote { background: var(--mp-green); }
-      .source-select {
+      .source-select, .strategy-select {
         border: 1px solid var(--mp-line);
         background: var(--mp-pill);
         color: var(--mp-fg);
@@ -131,6 +131,14 @@
         font-size: 11px;
         font-family: inherit;
         max-width: 150px;
+      }
+      .strategy-select {
+        max-width: 132px;
+        cursor: pointer;
+      }
+      .strategy-select:disabled {
+        opacity: 0.55;
+        cursor: default;
       }
       button {
         appearance: none;
@@ -563,6 +571,11 @@
       <button id="btn-refresh-all" type="button" class="btn-xs btn-primary">Check All</button>
       <button id="btn-sync-orca" type="button" class="btn-xs">Sync Accounts</button>
       <span class="toolbar-spacer"></span>
+      <select id="strategy-select" class="strategy-select" aria-label="Auto-switch strategy" hidden>
+        <option value="gemini">Gemini only</option>
+        <option value="opus">Opus exhausted</option>
+        <option value="either">Gemini / Opus</option>
+      </select>
       <span id="auto-switch-chip" class="pill auto-on" hidden>Auto-switch ON</span>
     </div>
 
@@ -621,6 +634,7 @@
         var elSourceSelect = document.getElementById('source-select')
         var elBtnRefreshAll = document.getElementById('btn-refresh-all')
         var elBtnSyncOrca = document.getElementById('btn-sync-orca')
+        var elStrategySelect = document.getElementById('strategy-select')
         var elAutoSwitchChip = document.getElementById('auto-switch-chip')
         var elSyncConfirm = document.getElementById('sync-confirm')
         var elSyncConfirmText = document.getElementById('sync-confirm-text')
@@ -1096,6 +1110,10 @@
           var localSwitching = pendingSwitch.followActive === true
           var globalBusy = busy || syncing.running === true || switchingAccountId !== null || localSwitching
           var autoSwitchEnabled = state && state.autoSwitchEnabled === true
+          var autoSwitchStrategy =
+            state && (state.autoSwitchStrategy === 'opus' || state.autoSwitchStrategy === 'either')
+              ? state.autoSwitchStrategy
+              : 'gemini'
           var autoSwitchThreshold =
             state && typeof state.autoSwitchThresholdPercent === 'number' ? state.autoSwitchThresholdPercent : 98
 
@@ -1136,14 +1154,44 @@
             ? '为未同步的 Orca 账号捕获令牌并检测全部状态'
             : 'Capture tokens for saved Orca accounts and check all accounts'
 
+          var strategyLabels = zh
+            ? { gemini: '策略：仅 Gemini', opus: '策略：Opus 耗尽', either: '策略：Gemini/Opus' }
+            : { gemini: 'Gemini only', opus: 'Opus exhausted', either: 'Gemini or Opus' }
+          if (elStrategySelect && elStrategySelect.options) {
+            for (var sIdx = 0; sIdx < elStrategySelect.options.length; sIdx += 1) {
+              var opt = elStrategySelect.options[sIdx]
+              if (opt && strategyLabels[opt.value]) {
+                opt.textContent = strategyLabels[opt.value]
+              }
+            }
+          }
           if (autoSwitchEnabled) {
             elAutoSwitchChip.hidden = false
             elAutoSwitchChip.textContent = zh ? '自动切号已开' : 'Auto-switch ON'
             elAutoSwitchChip.title = zh
-              ? '已在插件设置中开启自动切号（阈值 ' + autoSwitchThreshold + '%）。可在 Settings → Plugins → Antigravity Usage 关闭。'
-              : 'Auto-switch is enabled in plugin settings (threshold ' + autoSwitchThreshold + '%). Disable it in Settings → Plugins → Antigravity Usage.'
+              ? '已在插件设置中开启自动切号（' +
+                strategyLabels[autoSwitchStrategy] +
+                '，阈值 ' +
+                autoSwitchThreshold +
+                '%）。可在 Settings → Plugins → Antigravity Usage 关闭。'
+              : 'Auto-switch is enabled (' +
+                strategyLabels[autoSwitchStrategy] +
+                ', threshold ' +
+                autoSwitchThreshold +
+                '%). Disable it in Settings → Plugins → Antigravity Usage.'
+            if (elStrategySelect) {
+              elStrategySelect.hidden = false
+              elStrategySelect.disabled = globalBusy
+              elStrategySelect.value = autoSwitchStrategy
+              elStrategySelect.title = zh
+                ? '自动切号策略：默认仅看 Gemini 额度；也可切换为 Opus (Claude/GPT) 额度耗尽时切号。'
+                : 'Auto-switch strategy: defaults to Gemini quota only; can also switch when Opus (Claude/GPT) quota is exhausted.'
+            }
           } else {
             elAutoSwitchChip.hidden = true
+            if (elStrategySelect) {
+              elStrategySelect.hidden = true
+            }
           }
 
           if (syncing.running && syncing.message) {
@@ -1155,13 +1203,19 @@
 
           var bannerMsg = null
           var bannerDanger = false
+          var persistentBannerKind =
+            state &&
+            state.lastError &&
+            (state.lastError.kind === 'tos_disabled' ||
+              state.lastError.kind === 'region_unsupported' ||
+              state.lastError.kind === 'account_ineligible')
           if (actionNotice) {
             bannerMsg = actionNotice
           } else if (syncing.error) {
             bannerMsg = syncing.error
-          } else if (state && state.lastError && (state.status !== 'ok' || state.lastError.kind === 'tos_disabled')) {
+          } else if (state && state.lastError && (state.status !== 'ok' || persistentBannerKind)) {
             bannerMsg = state.lastError.message || (zh ? '额度读取失败' : 'Failed to read quota')
-            bannerDanger = state.lastError.kind === 'prompt' || state.lastError.kind === 'tos_disabled'
+            bannerDanger = state.lastError.kind === 'prompt' || persistentBannerKind
           }
           if (bannerMsg) {
             elBanner.hidden = false
@@ -1525,6 +1579,11 @@
         elSourceSelect.addEventListener('change', function () {
           void runAction('source.select', { target: elSourceSelect.value }, 30000)
         })
+        if (elStrategySelect) {
+          elStrategySelect.addEventListener('change', function () {
+            void runAction('autoSwitch.setStrategy', { strategy: elStrategySelect.value }, 25000)
+          })
+        }
         elBtnRefreshAll.addEventListener('click', function () {
           elSyncConfirm.hidden = true
           void runAction('quota.refreshAll')

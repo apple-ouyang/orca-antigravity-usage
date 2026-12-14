@@ -33,6 +33,16 @@ export const ACCOUNT_BLOCKING_ERROR_KINDS = new Set([
   'official_error'
 ])
 
+/** Persistent account/service blocks that a plain `/usage` quota read cannot clear. */
+export const PERSISTENT_BLOCK_ERROR_KINDS = new Set([
+  'tos_disabled',
+  'region_unsupported',
+  'account_ineligible'
+])
+
+const LOG_AUTH_EMAIL_PATTERN =
+  /(?:applyAuthResult:\s*email=|authenticated successfully as\s+)([A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,})/i
+
 /** Strip glog framing, duplicated RPC tails, and sensitive paths/emails/tokens before displaying. */
 export function sanitizeOfficialErrorText(text, maxLen = MAX_OFFICIAL_MESSAGE_LEN) {
   let clean = String(text ?? '')
@@ -216,6 +226,29 @@ export function isAccountBlockingError(error) {
     VERIFICATION_REQUIRED_PATTERN.test(message) ||
     ACCOUNT_INELIGIBLE_PATTERN.test(message)
   )
+}
+
+/** True when a cached or live error represents a persistent account/service block that `/usage` alone cannot clear. */
+export function isPersistentAccountBlock(error) {
+  if (!error || typeof error !== 'object') {
+    return false
+  }
+  const kind = typeof error.kind === 'string' ? error.kind : typeof error.code === 'string' ? error.code : ''
+  if (PERSISTENT_BLOCK_ERROR_KINDS.has(kind)) {
+    return true
+  }
+  const message = typeof error.message === 'string' ? error.message : ''
+  return (
+    TOS_DISABLED_PATTERN.test(message) ||
+    REGION_UNSUPPORTED_PATTERN.test(message) ||
+    ACCOUNT_INELIGIBLE_PATTERN.test(message)
+  )
+}
+
+/** Extract the authenticated Google account email from an agy CLI/ACP log if present. */
+export function extractEmailFromAgyLog(text) {
+  const match = LOG_AUTH_EMAIL_PATTERN.exec(String(text ?? ''))
+  return match ? match[1].trim().toLowerCase() : null
 }
 
 /** agy prints this when Generate is denied. Quota `/usage` can still succeed. */
@@ -457,4 +490,89 @@ export async function findTosDisabledSince(dir, sinceMs, options = {}) {
     }
   }
   return latest
+}
+
+/**
+ * Scan recent agy CLI/ACP logs at or after `sinceMs` for persistent account blocks
+ * (`tos_disabled`, `region_unsupported`, `account_ineligible`) and attribute each hit
+ * to the authenticated email recorded in that log file when available.
+ */
+export async function findPersistentAccountBlocksSince(dir, sinceMs, options = {}) {
+  const empty = { byEmail: new Map(), unattributed: null }
+  if (typeof dir !== 'string' || dir.length === 0 || !Number.isFinite(sinceMs)) {
+    return empty
+  }
+  const listDir = options.readdir ?? readdir
+  const readText = options.readFile ?? readFile
+  const statFile = options.stat ?? stat
+  const maxFiles =
+    typeof options.maxFiles === 'number' && Number.isFinite(options.maxFiles) && options.maxFiles > 0
+      ? Math.floor(options.maxFiles)
+      : 160
+  let names
+  try {
+    names = await listDir(dir)
+  } catch {
+    return empty
+  }
+  const logNames = names.filter((name) => typeof name === 'string' && name.endsWith('.log'))
+  // Stat candidate logs, skip anything older than sinceMs, and scan newest files first.
+  const recentFiles = []
+  for (const name of logNames) {
+    const filePath = join(dir, name)
+    try {
+      const info = await statFile(filePath)
+      const mtimeMs = typeof info?.mtimeMs === 'number' ? info.mtimeMs : 0
+      if (mtimeMs > 0 && mtimeMs < sinceMs - 120_000) {
+        continue
+      }
+      recentFiles.push({ name, filePath, mtimeMs })
+    } catch {
+      // Ignore unreadable log entries.
+    }
+  }
+  recentFiles.sort((a, b) => b.mtimeMs - a.mtimeMs || b.name.localeCompare(a.name))
+  const toScan = recentFiles.slice(0, maxFiles)
+
+  const priority = {
+    tos_disabled: 5,
+    region_unsupported: 4,
+    account_ineligible: 3
+  }
+  const byEmail = new Map()
+  let unattributed = null
+
+  function pickHigher(prev, next) {
+    if (!prev) return next
+    const prevScore = priority[prev.kind] ?? 0
+    const nextScore = priority[next.kind] ?? 0
+    if (nextScore > prevScore) return next
+    if (nextScore < prevScore) return prev
+    return (next.timestampMs ?? 0) >= (prev.timestampMs ?? 0) ? next : prev
+  }
+
+  for (const file of toScan) {
+    try {
+      let text = await readText(file.filePath, 'utf8')
+      if (typeof text !== 'string') {
+        text = String(text ?? '')
+      }
+      if (text.length > MAX_LOG_BYTES) {
+        text = text.slice(-MAX_LOG_BYTES)
+      }
+      const found = latestOfficialErrorFromLog(file.name, text, { sinceMs })
+      if (!found || !isPersistentAccountBlock(found)) {
+        continue
+      }
+      const email = extractEmailFromAgyLog(text)
+      if (email) {
+        byEmail.set(email, pickHigher(byEmail.get(email) ?? null, found))
+      } else {
+        unattributed = pickHigher(unattributed, found)
+      }
+    } catch {
+      // Ignore unreadable log files.
+    }
+  }
+  return { byEmail, unattributed }
 }
