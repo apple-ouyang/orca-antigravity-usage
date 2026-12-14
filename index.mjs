@@ -16,17 +16,20 @@ import { isAmbiguousUltraPlan, loadSubscriptionLedger, sanitizeAccountMeta } fro
 import { invokeRemoteAntigravityAction, listPairedOrcaServers, resolveTargetServer } from './remote-bridge.mjs'
 import {
   DEFAULT_AUTO_SWITCH_COOLDOWN_MS,
+  DEFAULT_AUTO_SWITCH_STRATEGY,
   DEFAULT_AUTO_SWITCH_THRESHOLD_PERCENT,
   DEFAULT_GLOBAL_RESET_FEED_URL,
   DEFAULT_RESET_FEED_POLL_MS,
   applyGlobalGeminiResetToCache,
   clearGeminiWindowsForGlobalReset,
   computeGeminiUsageSummary,
+  computeStrategyUsageSummary,
   fetchResetFeedText,
   isSafeResetFeedUrl,
   latestResetEventFromRss,
   isCachedLoginDead,
   isCachedSwitchBlocked,
+  normalizeAutoSwitchStrategy,
   selectBestSwitchCandidate
 } from './global-reset.mjs'
 import {
@@ -34,8 +37,10 @@ import {
   agyCliLogDir,
   classifyOfficialAgyError,
   findOfficialErrorSince,
+  findPersistentAccountBlocksSince,
   findTosDisabledSince,
   isAccountBlockingError,
+  isPersistentAccountBlock,
   isTosDisabled,
   isTosDisabledText
 } from './tos-disabled.mjs'
@@ -512,10 +517,12 @@ export function sanitizeStoredCache(raw) {
     accountMeta: {},
     switchPoolDisabledIds: [],
     autoSwitchOverride: null,
+    autoSwitchStrategyOverride: null,
     lastGlobalReset: null,
     serviceWatchSince: null,
     tosNotifiedFor: null,
-    quotaNotifiedAccountIds: []
+    quotaNotifiedAccountIds: [],
+    blockClearedAtByAccountId: {}
   }
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return empty
@@ -580,6 +587,10 @@ export function sanitizeStoredCache(raw) {
   // Persisted auto-switch is controlled solely by plugin settings (autoSwitchEnabled, default false).
   // Ignore any legacy autoSwitchOverride saved by older versions so upgrades never stay stuck enabled.
   const autoSwitchOverride = null
+  const autoSwitchStrategyOverride =
+    typeof raw.autoSwitchStrategyOverride === 'string' && raw.autoSwitchStrategyOverride.trim()
+      ? normalizeAutoSwitchStrategy(raw.autoSwitchStrategyOverride)
+      : null
   const lastGlobalReset = sanitizeLastGlobalReset(raw.lastGlobalReset)
   const serviceWatchSince =
     typeof raw.serviceWatchSince === 'string' && Number.isFinite(Date.parse(raw.serviceWatchSince)) ? raw.serviceWatchSince : null
@@ -588,6 +599,14 @@ export function sanitizeStoredCache(raw) {
   const quotaNotifiedAccountIds = Array.isArray(raw.quotaNotifiedAccountIds)
     ? [...new Set(raw.quotaNotifiedAccountIds.filter((id) => typeof id === 'string' && id.trim().length > 0).map((id) => id.trim().slice(0, 80)))]
     : []
+  const blockClearedAtByAccountId = {}
+  if (raw.blockClearedAtByAccountId && typeof raw.blockClearedAtByAccountId === 'object' && !Array.isArray(raw.blockClearedAtByAccountId)) {
+    for (const [id, iso] of Object.entries(raw.blockClearedAtByAccountId)) {
+      if (typeof id === 'string' && id.trim() && typeof iso === 'string' && Number.isFinite(Date.parse(iso))) {
+        blockClearedAtByAccountId[id.trim().slice(0, 80)] = iso
+      }
+    }
+  }
   return {
     version: 1,
     accounts,
@@ -596,10 +615,12 @@ export function sanitizeStoredCache(raw) {
     accountMeta,
     switchPoolDisabledIds,
     autoSwitchOverride,
+    autoSwitchStrategyOverride,
     lastGlobalReset,
     serviceWatchSince,
     tosNotifiedFor,
-    quotaNotifiedAccountIds
+    quotaNotifiedAccountIds,
+    blockClearedAtByAccountId
   }
 }
 
@@ -616,10 +637,10 @@ function resolveAccountMetaFields(account, cache, ledger) {
 }
 
 function visibleAccountError(activeStatus, activeError, cachedError) {
-  if (isTosDisabled(activeError)) {
+  if (isPersistentAccountBlock(activeError)) {
     return activeError
   }
-  if (isTosDisabled(cachedError)) {
+  if (isPersistentAccountBlock(cachedError)) {
     return cachedError
   }
   if (activeStatus === 'ok') {
@@ -769,7 +790,8 @@ export function mergeAccountsWithCache(roster, activeWindows, options = {}) {
     typeof options.maxUsedPct === 'number' && Number.isFinite(options.maxUsedPct)
       ? options.maxUsedPct
       : DEFAULT_AUTO_SWITCH_THRESHOLD_PERCENT
-  const best = selectBestSwitchCandidate(rows, { nowMs, maxUsedPct, allowUnread: false })
+  const strategy = normalizeAutoSwitchStrategy(options.strategy)
+  const best = selectBestSwitchCandidate(rows, { nowMs, maxUsedPct, strategy, allowUnread: false })
   if (best.candidate) {
     for (const row of rows) {
       row.recommendedSwitch = row.id === best.candidate.id
@@ -1236,6 +1258,17 @@ export function formatStatusBarState(
       tooltip: TOS_DISABLED_MESSAGE
     }
   }
+  if (isPersistentAccountBlock(lastError)) {
+    const kind = lastError?.kind
+    const text = kind === 'region_unsupported' ? 'Agy 地区受限' : 'Agy 不可用'
+    return {
+      id: STATUS_BAR_ITEM_ID,
+      icon: 'gauge',
+      text,
+      tone: 'danger',
+      tooltip: [lastError?.message || '账号受限', '点击刷新或切换账号'].filter(Boolean).join('\n')
+    }
+  }
   if (!windows || windows.length === 0) {
     if (status === 'error') {
       const kind = lastError?.kind
@@ -1382,6 +1415,11 @@ export function createAgyQuotaController(orca, options = {}) {
   const findServiceDisabled =
     options.findServiceDisabled ??
     (options.fetchQuota ? async () => null : (sinceMs) => findTosDisabledSince(agyCliLogDir(options.home), sinceMs))
+  const findPersistentAccountBlocks =
+    options.findPersistentAccountBlocks ??
+    (options.fetchQuota
+      ? async () => ({ byEmail: new Map(), unattributed: null })
+      : (sinceMs) => findPersistentAccountBlocksSince(agyCliLogDir(options.home), sinceMs))
   const probeServiceDisabled =
     options.probeServiceDisabled ??
     (async (credentialContents) => {
@@ -1406,11 +1444,20 @@ export function createAgyQuotaController(orca, options = {}) {
         if (isTosDisabledText(blob)) {
           return true
         }
+        const classified = classifyOfficialAgyError(blob)
+        if (classified && isPersistentAccountBlock(classified)) {
+          return { kind: classified.kind, message: classified.message }
+        }
         if (/"status"\s*:\s*"SUCCESS"/.test(blob)) {
           return false
         }
         return null
-      } catch {
+      } catch (error) {
+        const blob = `${error?.stdout ?? ''}\n${error?.stderr ?? ''}\n${error instanceof Error ? error.message : ''}`
+        const classified = classifyOfficialAgyError(blob)
+        if (classified && isPersistentAccountBlock(classified)) {
+          return { kind: classified.kind, message: classified.message }
+        }
         return null
       }
     })
@@ -1424,6 +1471,7 @@ export function createAgyQuotaController(orca, options = {}) {
     subscriptionCsvPath: '',
     remoteServer: '',
     autoSwitchEnabled: false,
+    autoSwitchStrategy: DEFAULT_AUTO_SWITCH_STRATEGY,
     autoSwitchThresholdPercent: DEFAULT_AUTO_SWITCH_THRESHOLD_PERCENT,
     globalResetFeedEnabled: true,
     globalResetFeedUrl: DEFAULT_GLOBAL_RESET_FEED_URL
@@ -1440,6 +1488,7 @@ export function createAgyQuotaController(orca, options = {}) {
   }
   let remoteAuthorizedCount = 0
   let remoteAutoSwitchEnabled = false
+  let remoteAutoSwitchStrategy = DEFAULT_AUTO_SWITCH_STRATEGY
   let remoteAutoSwitchThresholdPercent = DEFAULT_AUTO_SWITCH_THRESHOLD_PERCENT
   let remoteLastAutoSwitch = null
   let remoteLastGlobalReset = null
@@ -1455,6 +1504,7 @@ export function createAgyQuotaController(orca, options = {}) {
   let switchingAccountId = null
   let resetChecking = false
   let lastResetFeedCheckAtMs = 0
+  let lastBlockLogScanAtMs = null
   let lastAutoSwitchAtMs = 0
   let lastAutoSwitch = null
   const recentAutoSwitchFromIds = new Map()
@@ -1629,6 +1679,7 @@ export function createAgyQuotaController(orca, options = {}) {
     promptLatched = remotePayload.promptLatched === true
     switchingAccountId = typeof remotePayload.switchingAccountId === 'string' ? remotePayload.switchingAccountId : null
     remoteAutoSwitchEnabled = remotePayload.autoSwitchEnabled === true
+    remoteAutoSwitchStrategy = normalizeAutoSwitchStrategy(remotePayload.autoSwitchStrategy)
     remoteAutoSwitchThresholdPercent =
       typeof remotePayload.autoSwitchThresholdPercent === 'number'
         ? remotePayload.autoSwitchThresholdPercent
@@ -1723,6 +1774,7 @@ export function createAgyQuotaController(orca, options = {}) {
       activeStatus: state.status,
       activeError: state.lastError,
       maxUsedPct: config.autoSwitchThresholdPercent,
+      strategy: effectiveAutoSwitchStrategy(),
       nowMs: now()
     })
     state.accounts = accounts
@@ -1763,6 +1815,13 @@ export function createAgyQuotaController(orca, options = {}) {
     return cache.autoSwitchOverride !== null ? cache.autoSwitchOverride : config.autoSwitchEnabled === true
   }
 
+  function effectiveAutoSwitchStrategy() {
+    if (remoteModeState.mode === 'remote') {
+      return remoteAutoSwitchStrategy
+    }
+    return cache.autoSwitchStrategyOverride ?? config.autoSwitchStrategy ?? DEFAULT_AUTO_SWITCH_STRATEGY
+  }
+
   function getPublicState() {
     const accounts = copyAccounts(state.accounts)
     const authorizedCount =
@@ -1786,6 +1845,7 @@ export function createAgyQuotaController(orca, options = {}) {
       const best = selectBestSwitchCandidate(accounts, {
         nowMs: now(),
         maxUsedPct: config.autoSwitchThresholdPercent,
+        strategy: effectiveAutoSwitchStrategy(),
         allowUnread: true
       })
       if (best.candidate) {
@@ -1810,6 +1870,7 @@ export function createAgyQuotaController(orca, options = {}) {
       warnThresholdPercent: config.warnThresholdPercent,
       pollIntervalMinutes: config.pollIntervalMinutes,
       autoSwitchEnabled: effectiveAutoSwitchEnabled(),
+      autoSwitchStrategy: effectiveAutoSwitchStrategy(),
       autoSwitchThresholdPercent:
         remoteModeState.mode === 'remote' ? remoteAutoSwitchThresholdPercent : config.autoSwitchThresholdPercent,
       lastAutoSwitch: remoteModeState.mode === 'remote' ? remoteLastAutoSwitch : lastAutoSwitch ? { ...lastAutoSwitch } : null,
@@ -1899,6 +1960,7 @@ export function createAgyQuotaController(orca, options = {}) {
       subscriptionCsvPath,
       remoteServer,
       autoSwitchEnabled: settings.autoSwitchEnabled === true,
+      autoSwitchStrategy: normalizeAutoSwitchStrategy(settings.autoSwitchStrategy),
       autoSwitchThresholdPercent: clampInt(
         settings.autoSwitchThresholdPercent,
         DEFAULT_AUTO_SWITCH_THRESHOLD_PERCENT,
@@ -2000,29 +2062,129 @@ export function createAgyQuotaController(orca, options = {}) {
     return created
   }
 
-  function storedTosError(error) {
-    return isTosDisabled(error) ? { kind: 'tos_disabled', message: TOS_DISABLED_MESSAGE } : null
+  function storedPersistentBlockError(error) {
+    if (!error || typeof error !== 'object') {
+      return null
+    }
+    if (isTosDisabled(error)) {
+      return { kind: 'tos_disabled', message: TOS_DISABLED_MESSAGE }
+    }
+    if (isPersistentAccountBlock(error)) {
+      const kind = typeof error.kind === 'string' && error.kind ? error.kind : 'account_ineligible'
+      const message =
+        typeof error.message === 'string' && error.message.trim()
+          ? error.message.trim().slice(0, 320)
+          : kind === 'region_unsupported'
+            ? '地区不支持'
+            : '账号不可用'
+      return { kind, message }
+    }
+    return null
   }
 
-  async function resolveActiveTosError(account, reason, attemptIso) {
+  function isBlockClearedAfter(accountId, eventMs) {
+    const clearedIso = cache.blockClearedAtByAccountId?.[accountId]
+    if (!clearedIso) {
+      return false
+    }
+    const clearedMs = Date.parse(clearedIso)
+    if (!Number.isFinite(clearedMs)) {
+      return false
+    }
+    if (typeof eventMs === 'number' && Number.isFinite(eventMs)) {
+      return eventMs <= clearedMs
+    }
+    return false
+  }
+
+  async function syncPersistentAccountBlocksFromLogs(activeAccount, attemptIso) {
+    const nowMs = now()
+    const scanSinceMs =
+      lastBlockLogScanAtMs !== null
+        ? Math.max(0, lastBlockLogScanAtMs - 5_000)
+        : Math.max(0, nowMs - 24 * 60 * 60 * 1000)
+    lastBlockLogScanAtMs = nowMs
+    let scanned = null
+    try {
+      scanned = await findPersistentAccountBlocks(scanSinceMs)
+    } catch {
+      scanned = null
+    }
+    if (!scanned) {
+      return false
+    }
+    let changed = false
+    const byEmail = scanned.byEmail instanceof Map ? scanned.byEmail : new Map()
+    if (byEmail.size > 0) {
+      const allKnownAccounts = [...(lastRoster.accounts ?? []), ...(cache.extraAccounts ?? [])]
+      for (const account of allKnownAccounts) {
+        if (!account || typeof account.id !== 'string') {
+          continue
+        }
+        const emailKey = normalizeEmail(account.email ?? account.label)?.toLowerCase() ?? null
+        if (!emailKey || !byEmail.has(emailKey)) {
+          continue
+        }
+        const hit = byEmail.get(emailKey)
+        if (!hit || isBlockClearedAfter(account.id, hit.timestampMs)) {
+          continue
+        }
+        const prevErr = cache.accounts[account.id]?.lastError ?? null
+        const nextErr = storedPersistentBlockError(hit)
+        if (!nextErr) {
+          continue
+        }
+        if (prevErr?.kind !== nextErr.kind || prevErr?.message !== nextErr.message) {
+          updateCachedAccountError(account, nextErr.kind, nextErr.message)
+          changed = true
+          orca.log(`[agy-usage-status] remembered persistent account block from log (${account.id.slice(0, 8)}, ${nextErr.kind})`)
+        }
+      }
+    }
+    const unattributed = scanned.unattributed ?? null
+    if (unattributed && activeAccount?.id && activeAccount.id !== 'current') {
+      const watchSinceMs = cache.serviceWatchSince ? Date.parse(cache.serviceWatchSince) : Number.NaN
+      const afterWatch =
+        !Number.isFinite(watchSinceMs) ||
+        (typeof unattributed.timestampMs === 'number' && unattributed.timestampMs >= watchSinceMs)
+      if (afterWatch && !isBlockClearedAfter(activeAccount.id, unattributed.timestampMs)) {
+        const nextErr = storedPersistentBlockError(unattributed)
+        const prevErr = cache.accounts[activeAccount.id]?.lastError ?? null
+        if (nextErr && (prevErr?.kind !== nextErr.kind || prevErr?.message !== nextErr.message)) {
+          updateCachedAccountError(activeAccount, nextErr.kind, nextErr.message)
+          changed = true
+        }
+      }
+    }
+    return changed
+  }
+
+  async function resolveActiveServiceBlockError(account, reason, attemptIso) {
+    await syncPersistentAccountBlocksFromLogs(account, attemptIso)
     const previous = cache.accounts[account.id] ?? null
     if (typeof cache.serviceWatchSince !== 'string' || !Number.isFinite(Date.parse(cache.serviceWatchSince))) {
       cache.serviceWatchSince = previous?.updatedAt ?? attemptIso
     }
-    let tosError = storedTosError(previous?.lastError)
+    let blockError = storedPersistentBlockError(previous?.lastError)
     const manualRefresh = reason === 'panel-refresh' || reason === 'command' || reason === 'account-refresh'
-    if (manualRefresh && tosError) {
+    if (manualRefresh && blockError) {
       const credential = await loadCredential(account.id)
       const verdict = credential ? await probeServiceDisabled(credential) : null
       if (verdict === false) {
-        tosError = null
+        blockError = null
         cache.serviceWatchSince = attemptIso
+        cache.blockClearedAtByAccountId = {
+          ...(cache.blockClearedAtByAccountId ?? {}),
+          [account.id]: attemptIso
+        }
         if (cache.tosNotifiedFor === account.id) {
           cache.tosNotifiedFor = null
         }
+      } else if (verdict && typeof verdict === 'object' && isPersistentAccountBlock(verdict)) {
+        blockError = storedPersistentBlockError(verdict)
       }
     }
-    if (!tosError) {
+    if (!blockError) {
       const sinceMs = Date.parse(cache.serviceWatchSince)
       if (Number.isFinite(sinceMs)) {
         let hit = null
@@ -2031,17 +2193,18 @@ export function createAgyQuotaController(orca, options = {}) {
         } catch {
           hit = null
         }
-        if (typeof hit === 'number' && Number.isFinite(hit) && hit >= sinceMs) {
-          tosError = { kind: 'tos_disabled', message: TOS_DISABLED_MESSAGE }
+        if (typeof hit === 'number' && Number.isFinite(hit) && hit >= sinceMs && !isBlockClearedAfter(account.id, hit)) {
+          blockError = { kind: 'tos_disabled', message: TOS_DISABLED_MESSAGE }
         }
       }
     }
-    return tosError
+    return blockError
   }
 
   function updateCachedAccountQuota(account, windows, updatedAtIso, lastError = undefined) {
     const prev = cache.accounts[account.id] ?? null
-    const resolved = lastError === undefined ? storedTosError(prev?.lastError) : storedTosError(lastError)
+    const resolved =
+      lastError === undefined ? storedPersistentBlockError(prev?.lastError) : storedPersistentBlockError(lastError)
     cache.accounts[account.id] = {
       id: account.id,
       label: account.label,
@@ -2286,8 +2449,8 @@ export function createAgyQuotaController(orca, options = {}) {
       if (windows.length === 0) {
         throw makeSafeError('no_quota', 'agy did not report quota.')
       }
-      const tosError = await resolveActiveTosError(active, reason, attemptIso)
-      updateCachedAccountQuota(active, windows, attemptIso, tosError)
+      const serviceBlockError = await resolveActiveServiceBlockError(active, reason, attemptIso)
+      updateCachedAccountQuota(active, windows, attemptIso, serviceBlockError)
       await persistCache()
 
       promptLatched = false
@@ -2295,9 +2458,9 @@ export function createAgyQuotaController(orca, options = {}) {
       state.status = 'ok'
       state.windows = windows
       state.updatedAt = attemptIso
-      state.lastError = tosError
+      state.lastError = serviceBlockError
       if (
-        tosError &&
+        isTosDisabled(serviceBlockError) &&
         cache.tosNotifiedFor !== active.id &&
         reason !== 'account-switch' &&
         reason !== 'auto-switch'
@@ -2456,11 +2619,17 @@ export function createAgyQuotaController(orca, options = {}) {
       if (windows.length === 0) {
         throw makeSafeError('no_quota', 'agy 未返回额度数据')
       }
-      let sticky = storedTosError(cache.accounts[target.id]?.lastError)
+      let sticky = storedPersistentBlockError(cache.accounts[target.id]?.lastError)
       if (sticky) {
         const verdict = await probeServiceDisabled(credential)
         if (verdict === false) {
           sticky = null
+          cache.blockClearedAtByAccountId = {
+            ...(cache.blockClearedAtByAccountId ?? {}),
+            [target.id]: attemptIso
+          }
+        } else if (verdict && typeof verdict === 'object' && isPersistentAccountBlock(verdict)) {
+          sticky = storedPersistentBlockError(verdict)
         }
       }
       updateCachedAccountQuota(target, windows, attemptIso, sticky)
@@ -2904,12 +3073,14 @@ export function createAgyQuotaController(orca, options = {}) {
       isAccountBlockingError(landedError) ||
       landedError?.kind === 'no_quota'
     const landedThreshold = clampInt(opts.maxUsedPct, config.autoSwitchThresholdPercent, 1, 100)
-    const landedGemini =
-      opts.requireGeminiQuota === true && refreshed?.status === 'ok' && Array.isArray(refreshed.windows)
-        ? computeGeminiUsageSummary(refreshed.windows, now(), false)
+    const landedStrategy = normalizeAutoSwitchStrategy(opts.strategy ?? effectiveAutoSwitchStrategy())
+    const requireQuotaCheck = opts.requireQuota === true || opts.requireGeminiQuota === true
+    const landedSummary =
+      requireQuotaCheck && refreshed?.status === 'ok' && Array.isArray(refreshed.windows)
+        ? computeStrategyUsageSummary(refreshed.windows, landedStrategy, now(), false)
         : null
     const landedQuotaExhausted =
-      landedGemini !== null && landedGemini.hasGemini && landedGemini.maxUsedPct >= landedThreshold
+      landedSummary !== null && landedSummary.hasQuota && landedSummary.maxUsedPct >= landedThreshold
     const shouldAutoAdvance = opts.autoAdvance === true && opts.skipUsableCheck !== true
     if (!shouldAutoAdvance || (!landedUnusable && !landedQuotaExhausted)) {
       if ((opts.hop ?? 0) > 0 && refreshed?.status === 'ok') {
@@ -2919,9 +3090,17 @@ export function createAgyQuotaController(orca, options = {}) {
     }
     return advancePastUnusableAccount(target, {
       ...opts,
+      strategy: landedStrategy,
       maxUsedPct: landedThreshold,
-      exhaustedGeminiPct: landedQuotaExhausted ? landedGemini.maxUsedPct : null
+      exhaustedQuotaPct: landedQuotaExhausted ? landedSummary.maxUsedPct : null,
+      exhaustedBucket: landedQuotaExhausted ? landedSummary.triggerBucket : null
     })
+  }
+
+  function strategyBucketDisplayName(strategyOrBucket) {
+    if (strategyOrBucket === 'opus') return 'Opus (Claude/GPT)'
+    if (strategyOrBucket === 'either') return 'Gemini / Opus'
+    return 'Gemini'
   }
 
   async function notifyAccountSwitch(title, body) {
@@ -2934,16 +3113,22 @@ export function createAgyQuotaController(orca, options = {}) {
     const hop = (opts.hop ?? 0) + 1
     const excluded = new Set(opts.excludeAccountIds ?? [])
     excluded.add(failedTarget.id)
-    const exhaustedGeminiPct =
-      typeof opts.exhaustedGeminiPct === 'number' && Number.isFinite(opts.exhaustedGeminiPct)
-        ? opts.exhaustedGeminiPct
-        : null
-    const tos = exhaustedGeminiPct === null && isTosDisabled(state.lastError)
-    const blockingOfficial = exhaustedGeminiPct === null && !tos && isAccountBlockingError(state.lastError)
-    const noQuota = exhaustedGeminiPct === null && state.lastError?.kind === 'no_quota'
+    const strategy = normalizeAutoSwitchStrategy(opts.strategy ?? effectiveAutoSwitchStrategy())
+    const exhaustedQuotaPct =
+      typeof opts.exhaustedQuotaPct === 'number' && Number.isFinite(opts.exhaustedQuotaPct)
+        ? opts.exhaustedQuotaPct
+        : typeof opts.exhaustedGeminiPct === 'number' && Number.isFinite(opts.exhaustedGeminiPct)
+          ? opts.exhaustedGeminiPct
+          : null
+    const bucketName = strategyBucketDisplayName(opts.exhaustedBucket ?? strategy)
+    const tos = exhaustedQuotaPct === null && isTosDisabled(state.lastError)
+    const blockingOfficial = exhaustedQuotaPct === null && !tos && isAccountBlockingError(state.lastError)
+    const noQuota = exhaustedQuotaPct === null && state.lastError?.kind === 'no_quota'
     const kind =
-      exhaustedGeminiPct !== null
-        ? 'gemini_exhausted'
+      exhaustedQuotaPct !== null
+        ? strategy === 'opus'
+          ? 'opus_exhausted'
+          : 'gemini_exhausted'
         : tos
           ? 'tos_disabled'
           : blockingOfficial
@@ -2951,7 +3136,7 @@ export function createAgyQuotaController(orca, options = {}) {
             : noQuota
               ? 'no_quota'
               : 'signed_out'
-    if (exhaustedGeminiPct === null) {
+    if (exhaustedQuotaPct === null) {
       const message = tos
         ? '账号因违反服务条款已停用，已跳过'
         : blockingOfficial
@@ -2964,8 +3149,8 @@ export function createAgyQuotaController(orca, options = {}) {
       rebuildAccounts()
     }
     orca.log(
-      exhaustedGeminiPct !== null
-        ? `[agy-usage-status] switched account Gemini exhausted (${failedTarget.id.slice(0, 8)}, ${exhaustedGeminiPct}%), trying next`
+      exhaustedQuotaPct !== null
+        ? `[agy-usage-status] switched account ${bucketName} exhausted (${failedTarget.id.slice(0, 8)}, ${exhaustedQuotaPct}%), trying next`
         : `[agy-usage-status] switched account unusable (${failedTarget.id.slice(0, 8)}, ${kind}), trying next`
     )
     const blockingTitle =
@@ -2977,15 +3162,15 @@ export function createAgyQuotaController(orca, options = {}) {
             ? 'Antigravity 账号不可用'
             : 'Antigravity 账号官方报错'
     await notifyAccountSwitch(
-      exhaustedGeminiPct !== null
-        ? 'Antigravity 目标账号 Gemini 额度已用完'
+      exhaustedQuotaPct !== null
+        ? `Antigravity 目标账号 ${bucketName} 额度已用完`
         : tos
           ? 'Antigravity 账号已停用'
           : blockingOfficial
             ? blockingTitle
             : 'Antigravity 账号登录失效',
-      exhaustedGeminiPct !== null
-        ? `${failedTarget.label} 的 Gemini 额度已用 ${exhaustedGeminiPct}%，正在切下一个`
+      exhaustedQuotaPct !== null
+        ? `${failedTarget.label} 的 ${bucketName} 额度已用 ${exhaustedQuotaPct}%，正在切下一个`
         : tos
           ? `${failedTarget.label} 因违反服务条款已停用，正在切下一个`
           : blockingOfficial
@@ -2994,13 +3179,13 @@ export function createAgyQuotaController(orca, options = {}) {
     )
     if (hop >= MAX_UNUSABLE_SWITCH_HOPS) {
       await notifyAccountSwitch(
-        exhaustedGeminiPct !== null
-          ? 'Antigravity 没有剩余 Gemini 额度的备用号'
+        exhaustedQuotaPct !== null
+          ? `Antigravity 没有剩余 ${bucketName} 额度的备用号`
           : tos || blockingOfficial
             ? 'Antigravity 没有可用的备用号'
             : 'Antigravity 没有可登录的备用号',
-        exhaustedGeminiPct !== null
-          ? '连续多个账号 Gemini 额度已用完，已停止自动切号'
+        exhaustedQuotaPct !== null
+          ? `连续多个账号 ${bucketName} 额度已用完，已停止自动切号`
           : tos || blockingOfficial
             ? '连续多个账号不可用，已停止自动切号'
             : '连续多个账号无法登录，已停止自动切号'
@@ -3011,19 +3196,20 @@ export function createAgyQuotaController(orca, options = {}) {
     const best = selectBestSwitchCandidate(rebuildAccounts(), {
       nowMs: now(),
       maxUsedPct: nextMaxUsedPct,
+      strategy,
       allowUnread: opts.allowUnread === true,
       excludeAccountIds: [...excluded],
       currentAccountId: failedTarget.id
     })
     if (!best.candidate) {
       await notifyAccountSwitch(
-        exhaustedGeminiPct !== null
-          ? 'Antigravity 没有剩余 Gemini 额度的备用号'
+        exhaustedQuotaPct !== null
+          ? `Antigravity 没有剩余 ${bucketName} 额度的备用号`
           : tos || blockingOfficial
             ? 'Antigravity 没有可用的备用号'
             : 'Antigravity 没有可登录的备用号',
-        exhaustedGeminiPct !== null
-          ? `${failedTarget.label} 的 Gemini 额度已用 ${exhaustedGeminiPct}%，切号池里没有剩余 Gemini 额度的备用号`
+        exhaustedQuotaPct !== null
+          ? `${failedTarget.label} 的 ${bucketName} 额度已用 ${exhaustedQuotaPct}%，切号池里没有剩余 ${bucketName} 额度的备用号`
           : tos
             ? `${failedTarget.label} 因违反服务条款已停用，切号池里没有下一个`
             : blockingOfficial
@@ -3034,7 +3220,9 @@ export function createAgyQuotaController(orca, options = {}) {
     }
     return selectAccount(best.candidate.id, {
       ...opts,
+      strategy,
       autoAdvance: true,
+      exhaustedQuotaPct: null,
       exhaustedGeminiPct: null,
       maxUsedPct: nextMaxUsedPct,
       hop,
@@ -3093,6 +3281,25 @@ export function createAgyQuotaController(orca, options = {}) {
     return getPublicState()
   }
 
+  async function setAutoSwitchStrategy({ strategy } = {}) {
+    await loadConfig()
+    await loadCache()
+    const next = normalizeAutoSwitchStrategy(strategy)
+    const source = await resolveDataSource()
+    if (source.mode === 'remote') {
+      return proxyRemoteAction('autoSwitch.setStrategy', { strategy: next })
+    }
+    cache.autoSwitchStrategyOverride = next
+    await persistCache()
+    rebuildAccounts()
+    postStateToPanels()
+    orca.log(`[agy-usage-status] auto-switch strategy set to ${next}`)
+    if (effectiveAutoSwitchEnabled() && state.status === 'ok') {
+      await maybeAutoSwitch('strategy-change').catch(() => {})
+    }
+    return getPublicState()
+  }
+
   async function switchToNextAccount(opts = {}) {
     await loadConfig()
     await loadCache()
@@ -3106,22 +3313,27 @@ export function createAgyQuotaController(orca, options = {}) {
     if (switchingAccountId) {
       throw makeSafeError('busy', '正在切换账号，请稍候')
     }
+    const strategy = normalizeAutoSwitchStrategy(opts.strategy ?? effectiveAutoSwitchStrategy())
+    const bucketName = strategyBucketDisplayName(strategy)
     const accounts = rebuildAccounts()
     const active = accounts.find((account) => account.active) ?? null
     const best = selectBestSwitchCandidate(accounts, {
       nowMs: now(),
       maxUsedPct: config.autoSwitchThresholdPercent,
+      strategy,
       allowUnread: opts.allowUnread !== false,
       currentAccountId: active?.id ?? null
     })
     if (!best.candidate) {
-      throw makeSafeError('no_switch_candidate', '切号池中暂无有 Gemini 额度的备用账号（请检查切号池或刷新额度）')
+      throw makeSafeError('no_switch_candidate', `切号池中暂无有 ${bucketName} 额度的备用账号（请检查切号池或刷新额度）`)
     }
     return selectAccount(best.candidate.id, {
       autoAdvance: true,
+      strategy,
       maxUsedPct: config.autoSwitchThresholdPercent,
       allowUnread: opts.allowUnread !== false,
-      requireGeminiQuota: true
+      requireQuota: true,
+      requireGeminiQuota: strategy === 'gemini'
     })
   }
 
@@ -3233,16 +3445,19 @@ export function createAgyQuotaController(orca, options = {}) {
           : unreadable
             ? 'unreadable'
             : null
+    const strategy = effectiveAutoSwitchStrategy()
     let triggerUsedPct = null
+    let triggerBucket = strategy
     if (!forcedReason) {
       if (state.status !== 'ok' || !Array.isArray(state.windows) || state.windows.length === 0) {
         return null
       }
-      const geminiSummary = computeGeminiUsageSummary(state.windows, nowMs, false)
-      if (!geminiSummary.hasGemini || geminiSummary.maxUsedPct < config.autoSwitchThresholdPercent) {
+      const usageSummary = computeStrategyUsageSummary(state.windows, strategy, nowMs, false)
+      if (!usageSummary.hasQuota || usageSummary.maxUsedPct < config.autoSwitchThresholdPercent) {
         return null
       }
-      triggerUsedPct = geminiSummary.maxUsedPct
+      triggerUsedPct = usageSummary.maxUsedPct
+      triggerBucket = usageSummary.triggerBucket
     }
     for (const [id, switchedAt] of recentAutoSwitchFromIds.entries()) {
       if (!Number.isFinite(switchedAt) || nowMs - switchedAt >= autoSwitchPingPongMs) {
@@ -3252,6 +3467,7 @@ export function createAgyQuotaController(orca, options = {}) {
     let best = selectBestSwitchCandidate(accounts, {
       nowMs,
       maxUsedPct: config.autoSwitchThresholdPercent,
+      strategy,
       excludeAccountIds: [...recentAutoSwitchFromIds.keys()],
       allowUnread: false,
       currentAccountId: active?.id ?? null
@@ -3261,6 +3477,7 @@ export function createAgyQuotaController(orca, options = {}) {
       best = selectBestSwitchCandidate(accounts, {
         nowMs,
         maxUsedPct: config.autoSwitchThresholdPercent,
+        strategy,
         allowUnread: false,
         currentAccountId: active?.id ?? null
       })
@@ -3277,6 +3494,7 @@ export function createAgyQuotaController(orca, options = {}) {
       fromId: active?.id ?? null,
       toId: best.candidate.id,
       toLabel: best.candidate.label,
+      strategy,
       triggerUsedPct,
       reason: forcedReason ?? String(reason ?? 'poll')
     }
@@ -3289,16 +3507,18 @@ export function createAgyQuotaController(orca, options = {}) {
             ? 'unreadable'
             : forcedReason
               ? forcedReason
-              : `${triggerUsedPct}%`
+              : `${triggerBucket}:${triggerUsedPct}%`
     orca.log(
-      `[agy-usage-status] auto-switching account (${best.candidate.id.slice(0, 8)}, trigger=${triggerLabel})`
+      `[agy-usage-status] auto-switching account (${best.candidate.id.slice(0, 8)}, strategy=${strategy}, trigger=${triggerLabel})`
     )
     const result = await selectAccount(best.candidate.id, {
       reason: 'auto-switch',
+      strategy,
       autoAdvance: true,
       maxUsedPct: config.autoSwitchThresholdPercent,
       allowUnread: false,
-      requireGeminiQuota: true,
+      requireQuota: true,
+      requireGeminiQuota: strategy === 'gemini',
       excludeAccountIds: [...recentAutoSwitchFromIds.keys()]
     })
     const landed = result.accounts?.find((account) => account.active) ?? null
@@ -3306,13 +3526,14 @@ export function createAgyQuotaController(orca, options = {}) {
       lastAutoSwitch.toId = landed.id
       lastAutoSwitch.toLabel = landed.label
       if (landed.id === best.candidate.id) {
+        const bucketLabel = strategyBucketDisplayName(triggerBucket)
         const switchBody = loginDead
           ? `当前账号登录失效，已切换至 ${landed.label}（对新开 agy 会话生效）`
           : blockingOfficial
             ? `当前账号受限（${(triggerErrorMessage || forcedReason).slice(0, 120)}），已切换至 ${landed.label}（对新开 agy 会话生效）`
             : forcedReason
               ? `当前账号读不到额度，已切换至 ${landed.label}（对新开 agy 会话生效）`
-              : `当前账号 Gemini 已用 ${triggerUsedPct}%，已切换至 ${landed.label}（对新开 agy 会话生效）`
+              : `当前账号 ${bucketLabel} 已用 ${triggerUsedPct}%，已切换至 ${landed.label}（对新开 agy 会话生效）`
         await notifyAccountSwitch('Antigravity 已自动切号', switchBody)
       }
     }
@@ -3427,6 +3648,9 @@ export function createAgyQuotaController(orca, options = {}) {
     if (op === 'autoSwitch.setEnabled') {
       return setAutoSwitchEnabled({ enabled: args.enabled === true })
     }
+    if (op === 'autoSwitch.setStrategy') {
+      return setAutoSwitchStrategy({ strategy: args.strategy })
+    }
     if (op === 'reset.check') {
       return checkGlobalReset({ force: args.force === true })
     }
@@ -3453,6 +3677,7 @@ export function createAgyQuotaController(orca, options = {}) {
     const prevServerId = remoteModeState.activeServer?.id ?? null
     await loadConfig()
     cache.autoSwitchOverride = null
+    cache.autoSwitchStrategyOverride = null
     await resolveDataSource()
     if (remoteModeState.mode !== prevMode || (remoteModeState.activeServer?.id ?? null) !== prevServerId) {
       await refresh({ reason: 'source-switch' })
@@ -3485,6 +3710,7 @@ export function createAgyQuotaController(orca, options = {}) {
     switchToNextAccount,
     setAccountSwitchPool,
     setAutoSwitchEnabled,
+    setAutoSwitchStrategy,
     checkGlobalReset,
     syncAllFromOrca,
     startAuth,
@@ -3533,6 +3759,7 @@ export default async function activate(orca, options = {}) {
     orca.panels.handle('account.switchNext', (input) => activeController.switchToNextAccount(input ?? {})),
     orca.panels.handle('account.setSwitchPool', (input) => activeController.setAccountSwitchPool(input ?? {})),
     orca.panels.handle('autoSwitch.setEnabled', (input) => activeController.setAutoSwitchEnabled(input ?? {})),
+    orca.panels.handle('autoSwitch.setStrategy', (input) => activeController.setAutoSwitchStrategy(input ?? {})),
     orca.panels.handle('reset.check', (input) => activeController.checkGlobalReset({ force: input?.force !== false })),
     orca.panels.handle('account.setMeta', (input) => activeController.setAccountMeta(input ?? {})),
     orca.panels.handle('accounts.syncAllFromOrca', (input) =>

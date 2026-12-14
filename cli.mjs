@@ -10,9 +10,11 @@ import {
   DEFAULT_GLOBAL_RESET_FEED_URL,
   applyGlobalGeminiResetToCache,
   computeGeminiUsageSummary,
+  computeStrategyUsageSummary,
   fetchResetFeedText,
   isSafeResetFeedUrl,
   latestResetEventFromRss,
+  normalizeAutoSwitchStrategy,
   selectBestSwitchCandidate
 } from './global-reset.mjs'
 import {
@@ -153,6 +155,7 @@ async function loadStateBundle(deps = {}) {
     Number.isFinite(rawSettings.autoSwitchThresholdPercent)
       ? Math.min(100, Math.max(80, Math.round(rawSettings.autoSwitchThresholdPercent)))
       : DEFAULT_AUTO_SWITCH_THRESHOLD_PERCENT
+  const strategy = normalizeAutoSwitchStrategy(cache.autoSwitchStrategyOverride ?? rawSettings.autoSwitchStrategy)
   const feedUrl =
     typeof rawSettings.globalResetFeedUrl === 'string' && isSafeResetFeedUrl(rawSettings.globalResetFeedUrl)
       ? rawSettings.globalResetFeedUrl.trim()
@@ -168,6 +171,7 @@ async function loadStateBundle(deps = {}) {
     roster,
     ledger,
     thresholdPct,
+    strategy,
     feedUrl
   }
 }
@@ -178,21 +182,24 @@ function buildAccountsView(bundle, activeWindows, options = {}) {
   const cachedActive = activeId ? bundle.cache.accounts[activeId] : null
   const windows = activeWindows ?? cachedActive?.windows ?? null
   const activeUpdatedAt = options.activeUpdatedAt ?? (activeWindows ? new Date(nowMs).toISOString() : cachedActive?.updatedAt ?? null)
+  const thresholdPct = options.maxUsedPct ?? bundle.thresholdPct
+  const strategy = normalizeAutoSwitchStrategy(options.strategy ?? bundle.strategy)
   const rows = mergeAccountsWithCache(bundle.roster, windows, {
     cache: bundle.cache,
     ledger: bundle.ledger,
     activeUpdatedAt,
     activeStatus: windows ? 'ok' : cachedActive ? 'cached' : 'idle',
     activeError: options.activeError ?? cachedActive?.lastError ?? null,
-    maxUsedPct: options.maxUsedPct ?? bundle.thresholdPct,
+    maxUsedPct: thresholdPct,
+    strategy,
     nowMs
   })
-  const thresholdPct = options.maxUsedPct ?? bundle.thresholdPct
   const activeRow = rows.find((r) => r.active) ?? null
   const activeSummary = activeRow ? computeGeminiUsageSummary(activeRow.windows, nowMs, true) : null
   const best = selectBestSwitchCandidate(rows, {
     nowMs,
     maxUsedPct: thresholdPct,
+    strategy,
     allowUnread: options.allowUnread === true,
     currentAccountId: activeRow?.id ?? null
   })
@@ -201,7 +208,8 @@ function buildAccountsView(bundle, activeWindows, options = {}) {
     activeRow,
     activeSummary,
     best,
-    thresholdPct
+    thresholdPct,
+    strategy
   }
 }
 
@@ -400,11 +408,12 @@ async function switchUntilLoginWorks({
     }
     const identityConfirmed = quotaReadingMatchesAccount(rosterAfter, current.id)
     if (probe.ok) {
-      const liveSummary = computeGeminiUsageSummary(probe.windows, nowMs, false)
-      const geminiExhausted =
-        requireGeminiQuota && liveSummary.hasGemini && liveSummary.maxUsedPct >= thresholdPct
+      const activeStrategy = normalizeAutoSwitchStrategy(bundle.strategy)
+      const liveSummary = computeStrategyUsageSummary(probe.windows, activeStrategy, nowMs, false)
+      const quotaExhausted =
+        requireGeminiQuota && liveSummary.hasQuota && liveSummary.maxUsedPct >= thresholdPct
       let toAccount = sanitizeAccountForOutput({ ...current, active: true }, nowMs)
-      if ((refresh || geminiExhausted) && identityConfirmed) {
+      if ((refresh || quotaExhausted) && identityConfirmed) {
         updateCacheWithLiveReading(bundle.cache, rosterAfter, { windows: probe.windows }, nowMs)
         await writeJsonAtomic(bundle.storagePath, { ...bundle.rawStorage, [STORAGE_CACHE_KEY]: bundle.cache })
         toAccount = sanitizeAccountForOutput(
@@ -412,7 +421,7 @@ async function switchUntilLoginWorks({
           nowMs
         )
       }
-      if (!geminiExhausted) {
+      if (!quotaExhausted) {
         return {
           usable: true,
           switched: current.id !== startedId,
@@ -424,17 +433,18 @@ async function switchUntilLoginWorks({
       skipped.push({
         id: current.id,
         email: current.email ?? current.label ?? null,
-        reason: 'gemini_exhausted',
+        reason: activeStrategy === 'opus' ? 'opus_exhausted' : 'gemini_exhausted',
         geminiUsedPct: liveSummary.maxUsedPct
       })
       excluded.add(current.id)
-      const rows = buildAccountsView(bundle, null, { nowMs, maxUsedPct: thresholdPct, allowUnread }).rows.map((row) => ({
+      const rows = buildAccountsView(bundle, null, { nowMs, maxUsedPct: thresholdPct, strategy: activeStrategy, allowUnread }).rows.map((row) => ({
         ...row,
         active: row.id === current.id
       }))
       const best = selectBestSwitchCandidate(rows, {
         nowMs,
         maxUsedPct: thresholdPct,
+        strategy: activeStrategy,
         allowUnread,
         excludeAccountIds: [...excluded],
         currentAccountId: current.id
@@ -491,6 +501,7 @@ async function switchUntilLoginWorks({
     const best = selectBestSwitchCandidate(rows, {
       nowMs,
       maxUsedPct: thresholdPct,
+      strategy: bundle.strategy,
       allowUnread,
       excludeAccountIds: [...excluded],
       currentAccountId: current.id

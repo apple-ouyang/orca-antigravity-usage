@@ -3,6 +3,8 @@ import { isAccountBlockingError, isTosDisabled } from './tos-disabled.mjs'
 
 export const DEFAULT_GLOBAL_RESET_FEED_URL = 'https://resetgemini.com/rss.xml'
 export const DEFAULT_AUTO_SWITCH_THRESHOLD_PERCENT = 98
+export const AUTO_SWITCH_STRATEGIES = Object.freeze(['gemini', 'opus', 'either'])
+export const DEFAULT_AUTO_SWITCH_STRATEGY = 'gemini'
 export const DEFAULT_AUTO_SWITCH_COOLDOWN_MS = 5 * 60_000
 export const DEFAULT_RESET_FEED_POLL_MS = 15 * 60_000
 /** A weekly 0% older than this is unknown, not a full window. */
@@ -37,15 +39,37 @@ export function isSafeResetFeedUrl(url) {
   }
 }
 
-export function isGeminiWindow(window) {
+export function normalizeAutoSwitchStrategy(value) {
+  if (typeof value === 'string') {
+    const normalized = value.trim().toLowerCase()
+    if (normalized === 'opus' || normalized === 'claude' || normalized === '3p') {
+      return 'opus'
+    }
+    if (normalized === 'either' || normalized === 'any' || normalized === 'both') {
+      return 'either'
+    }
+  }
+  return DEFAULT_AUTO_SWITCH_STRATEGY
+}
+
+export function isThirdPartyWindow(window) {
   if (!window || typeof window !== 'object') {
     return false
   }
   const id = typeof window.id === 'string' ? window.id.toLowerCase() : ''
   const group = typeof window.group === 'string' ? window.group.toLowerCase() : ''
-  if (id.startsWith('3p-') || group.includes('claude') || group.includes('gpt')) {
+  return id.startsWith('3p-') || group.includes('claude') || group.includes('gpt') || group.includes('opus')
+}
+
+export function isGeminiWindow(window) {
+  if (!window || typeof window !== 'object') {
     return false
   }
+  if (isThirdPartyWindow(window)) {
+    return false
+  }
+  const id = typeof window.id === 'string' ? window.id.toLowerCase() : ''
+  const group = typeof window.group === 'string' ? window.group.toLowerCase() : ''
   return id.startsWith('gemini-') || group.includes('gemini')
 }
 
@@ -379,6 +403,75 @@ export function computeGeminiUsageSummary(windows, nowMs = Date.now(), isCached 
   }
 }
 
+export function computeStrategyUsageSummary(
+  windows,
+  strategy = DEFAULT_AUTO_SWITCH_STRATEGY,
+  nowMs = Date.now(),
+  isCached = false
+) {
+  const mode = normalizeAutoSwitchStrategy(strategy)
+  if (!Array.isArray(windows) || windows.length === 0) {
+    return {
+      strategy: mode,
+      hasQuota: false,
+      maxUsedPct: null,
+      geminiMaxUsedPct: null,
+      opusMaxUsedPct: null,
+      triggerBucket: mode === 'opus' ? 'opus' : 'gemini'
+    }
+  }
+  let geminiMax = null
+  let opusMax = null
+  for (const window of windows) {
+    const eff = effectiveWindowUsedPct(window, nowMs, isCached)
+    if (eff === null) {
+      continue
+    }
+    if (isGeminiWindow(window)) {
+      geminiMax = geminiMax === null ? eff : Math.max(geminiMax, eff)
+    } else if (isThirdPartyWindow(window)) {
+      opusMax = opusMax === null ? eff : Math.max(opusMax, eff)
+    }
+  }
+  if (mode === 'opus') {
+    return {
+      strategy: mode,
+      hasQuota: opusMax !== null,
+      maxUsedPct: opusMax,
+      geminiMaxUsedPct: geminiMax,
+      opusMaxUsedPct: opusMax,
+      triggerBucket: 'opus'
+    }
+  }
+  if (mode === 'either') {
+    const hasQuota = geminiMax !== null || opusMax !== null
+    const maxUsedPct =
+      geminiMax !== null && opusMax !== null
+        ? Math.max(geminiMax, opusMax)
+        : geminiMax !== null
+          ? geminiMax
+          : opusMax
+    const triggerBucket =
+      opusMax !== null && (geminiMax === null || opusMax > geminiMax) ? 'opus' : 'gemini'
+    return {
+      strategy: mode,
+      hasQuota,
+      maxUsedPct,
+      geminiMaxUsedPct: geminiMax,
+      opusMaxUsedPct: opusMax,
+      triggerBucket
+    }
+  }
+  return {
+    strategy: 'gemini',
+    hasQuota: geminiMax !== null,
+    maxUsedPct: geminiMax,
+    geminiMaxUsedPct: geminiMax,
+    opusMaxUsedPct: opusMax,
+    triggerBucket: 'gemini'
+  }
+}
+
 export function planPriorityScore(plan) {
   if (typeof plan !== 'string' || !plan.trim()) {
     return 15
@@ -425,14 +518,14 @@ function accountExpiryAtMs(account, nowMs) {
  * where `dueAtMs` is the earlier of the window reset (or full 7d/5h span when unstarted) and account expiry.
  * A weekly 0% older than 6 hours without a `globalResetAt` mark is treated as unknown.
  */
-export function geminiSwitchHeadroom(windows, nowMs = Date.now(), updatedAt = null, account = null) {
+function windowGroupSwitchHeadroom(windows, predicate, nowMs = Date.now(), updatedAt = null, account = null) {
   const updatedAtMs =
     typeof updatedAt === 'number' ? updatedAt : typeof updatedAt === 'string' ? Date.parse(updatedAt) : Number.NaN
   const fresh = readingIsFresh(updatedAtMs, nowMs)
-  const geminiWindows = (Array.isArray(windows) ? windows : []).filter((window) => isGeminiWindow(window))
-  if (geminiWindows.length === 0) {
+  const matchingWindows = (Array.isArray(windows) ? windows : []).filter((window) => predicate(window))
+  if (matchingWindows.length === 0) {
     return {
-      hasGemini: false,
+      hasGroup: false,
       known: false,
       maxUsedPct: null,
       remainingPct: 0,
@@ -455,7 +548,7 @@ export function geminiSwitchHeadroom(windows, nowMs = Date.now(), updatedAt = nu
   let fiveHourResetAtMs = null
   let hasUnknownWeekly = false
 
-  for (const window of geminiWindows) {
+  for (const window of matchingWindows) {
     const eff = effectiveWindowUsedPct(window, nowMs, true)
     if (eff === null) {
       continue
@@ -492,7 +585,7 @@ export function geminiSwitchHeadroom(windows, nowMs = Date.now(), updatedAt = nu
 
   if (hasUnknownWeekly || maxUsedPct === null) {
     return {
-      hasGemini: true,
+      hasGroup: true,
       known: false,
       maxUsedPct: null,
       remainingPct: 0,
@@ -531,7 +624,7 @@ export function geminiSwitchHeadroom(windows, nowMs = Date.now(), updatedAt = nu
   const pacePerHour = budgetRemaining / hoursUntilDue
 
   return {
-    hasGemini: true,
+    hasGroup: true,
     known: true,
     maxUsedPct,
     remainingPct,
@@ -545,6 +638,73 @@ export function geminiSwitchHeadroom(windows, nowMs = Date.now(), updatedAt = nu
     pacePerHour,
     rateCapLow: fiveHourUsedPct !== null && fiveHourUsedPct >= GEMINI_RATE_CAP_LOW_SHARE
   }
+}
+
+export function geminiSwitchHeadroom(windows, nowMs = Date.now(), updatedAt = null, account = null) {
+  const result = windowGroupSwitchHeadroom(windows, isGeminiWindow, nowMs, updatedAt, account)
+  return { ...result, hasGemini: result.hasGroup }
+}
+
+export function opusSwitchHeadroom(windows, nowMs = Date.now(), updatedAt = null, account = null) {
+  const result = windowGroupSwitchHeadroom(windows, isThirdPartyWindow, nowMs, updatedAt, account)
+  return { ...result, hasOpus: result.hasGroup }
+}
+
+export function strategySwitchHeadroom(
+  windows,
+  strategy = DEFAULT_AUTO_SWITCH_STRATEGY,
+  nowMs = Date.now(),
+  updatedAt = null,
+  account = null
+) {
+  const mode = normalizeAutoSwitchStrategy(strategy)
+  if (mode === 'opus') {
+    return opusSwitchHeadroom(windows, nowMs, updatedAt, account)
+  }
+  if (mode === 'either') {
+    const gemini = geminiSwitchHeadroom(windows, nowMs, updatedAt, account)
+    const opus = opusSwitchHeadroom(windows, nowMs, updatedAt, account)
+    const hasGroup = gemini.hasGroup || opus.hasGroup
+    if (!hasGroup) {
+      return gemini
+    }
+    if (gemini.hasGroup && opus.hasGroup) {
+      if (!gemini.known || !opus.known) {
+        return { ...gemini, hasGroup: true, known: false, maxUsedPct: null, remainingPct: 0 }
+      }
+      const tighter = opus.remainingPct < gemini.remainingPct ? opus : gemini
+      const maxUsedPct = Math.max(gemini.maxUsedPct, opus.maxUsedPct)
+      const remainingPct = Math.min(gemini.remainingPct, opus.remainingPct)
+      const weeklyRemainingPct =
+        gemini.weeklyRemainingPct !== null && opus.weeklyRemainingPct !== null
+          ? Math.min(gemini.weeklyRemainingPct, opus.weeklyRemainingPct)
+          : gemini.weeklyRemainingPct ?? opus.weeklyRemainingPct
+      const fiveHourRemainingPct =
+        gemini.fiveHourRemainingPct !== null && opus.fiveHourRemainingPct !== null
+          ? Math.min(gemini.fiveHourRemainingPct, opus.fiveHourRemainingPct)
+          : gemini.fiveHourRemainingPct ?? opus.fiveHourRemainingPct
+      return {
+        hasGroup: true,
+        known: true,
+        maxUsedPct,
+        remainingPct,
+        weeklyRemainingPct,
+        fiveHourRemainingPct,
+        fiveHourUsedPct:
+          gemini.fiveHourUsedPct !== null && opus.fiveHourUsedPct !== null
+            ? Math.max(gemini.fiveHourUsedPct, opus.fiveHourUsedPct)
+            : gemini.fiveHourUsedPct ?? opus.fiveHourUsedPct,
+        weeklyResetAtMs: tighter.weeklyResetAtMs,
+        fiveHourResetAtMs: tighter.fiveHourResetAtMs,
+        expiryAtMs: tighter.expiryAtMs,
+        dueAtMs: tighter.dueAtMs,
+        pacePerHour: Math.min(gemini.pacePerHour, opus.pacePerHour),
+        rateCapLow: gemini.rateCapLow || opus.rateCapLow
+      }
+    }
+    return gemini.hasGroup ? gemini : opus
+  }
+  return geminiSwitchHeadroom(windows, nowMs, updatedAt, account)
 }
 
 /** Sign-in failure, an empty quota read, a Terms-of-Service block, region block, verification requirement, or official account error. Visible, but not a switch target. */
@@ -592,6 +752,7 @@ function compareOptionalHourBucket(aMs, bMs) {
  */
 export function selectBestSwitchCandidate(accounts = [], options = {}) {
   const nowMs = typeof options.nowMs === 'number' && Number.isFinite(options.nowMs) ? options.nowMs : Date.now()
+  const strategy = normalizeAutoSwitchStrategy(options.strategy)
   const maxUsedPct =
     typeof options.maxUsedPct === 'number' && Number.isFinite(options.maxUsedPct)
       ? Math.min(100, Math.max(1, Math.round(options.maxUsedPct)))
@@ -617,7 +778,7 @@ export function selectBestSwitchCandidate(accounts = [], options = {}) {
     if (isAccountExpired(account, nowMs) || isCachedSwitchBlocked(account)) {
       continue
     }
-    const headroom = geminiSwitchHeadroom(account.windows, nowMs, account.updatedAt, account)
+    const headroom = strategySwitchHeadroom(account.windows, strategy, nowMs, account.updatedAt, account)
     if (headroom.known) {
       if (headroom.remainingPct > 0 && headroom.maxUsedPct < maxUsedPct) {
         scored.push({
@@ -636,7 +797,7 @@ export function selectBestSwitchCandidate(accounts = [], options = {}) {
           updatedTs: account.updatedAt ? Date.parse(account.updatedAt) || 0 : 0
         })
       }
-    } else if (allowUnread && !headroom.hasGemini) {
+    } else if (allowUnread && !headroom.hasGroup) {
       scored.push({
         account,
         hasQuota: false,
@@ -696,6 +857,9 @@ export function selectBestSwitchCandidate(accounts = [], options = {}) {
     return {
       candidate: null,
       eligibleCount: 0,
+      strategy,
+      usedPct: null,
+      remainingPct: null,
       geminiUsedPct: null,
       geminiRemainingPct: null,
       balancePct: null,
@@ -708,6 +872,9 @@ export function selectBestSwitchCandidate(accounts = [], options = {}) {
   return {
     candidate: top.account,
     eligibleCount: scored.length,
+    strategy,
+    usedPct: top.geminiUsedPct,
+    remainingPct: remaining,
     geminiUsedPct: top.geminiUsedPct,
     geminiRemainingPct: remaining,
     balancePct: remaining,
