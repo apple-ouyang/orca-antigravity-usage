@@ -659,6 +659,7 @@
 
         var busy = false
         var pendingSwitch = { ids: {}, followActive: false }
+        var pendingRefreshIds = {}
         var latest = null
         var liveUpdaters = []
         var editingMetaAccountId = null
@@ -1108,7 +1109,8 @@
           }
 
           var localSwitching = pendingSwitch.followActive === true
-          var globalBusy = busy || syncing.running === true || switchingAccountId !== null || localSwitching
+          var batchOrSwitchBusy = syncing.running === true || switchingAccountId !== null || localSwitching
+          var globalBusy = busy || batchOrSwitchBusy
           var autoSwitchEnabled = state && state.autoSwitchEnabled === true
           var autoSwitchStrategy =
             state && (state.autoSwitchStrategy === 'opus' || state.autoSwitchStrategy === 'either')
@@ -1243,7 +1245,8 @@
                   (switchingAccountId !== null && switchingAccountId === account.id) ||
                   pendingSwitch.ids[account.id] === true ||
                   (localSwitching && account.active)
-                var cardBusy = switchingThis || account.refreshing === true
+                var refreshingThis = account.refreshing === true || pendingRefreshIds[account.id] === true
+                var cardBusy = switchingThis || refreshingThis
                 var section = document.createElement('section')
                 section.className =
                   'account' +
@@ -1358,23 +1361,28 @@
                     switchBtn.title = zh
                       ? '手动切换到该 Antigravity 账号（对新开 agy 会话生效）'
                       : 'Manually switch active Antigravity account (applies to new agy sessions)'
-                    switchBtn.disabled = globalBusy || account.refreshing
+                    switchBtn.disabled = globalBusy || refreshingThis
                     switchBtn.addEventListener('click', function () {
                       pendingSwitch.ids[account.id] = true
                       pendingSwitch.followActive = true
                       if (latest) render(latest)
-                      void runAction('account.select', { accountId: account.id }, 35000).finally(clearPendingSwitch)
+                      void runAction('account.select', { accountId: account.id }, 45000).finally(clearPendingSwitch)
                     })
                     actionBox.append(switchBtn)
                   }
                   if (account.hasCredential) {
                     var refreshOneBtn = document.createElement('button')
                     refreshOneBtn.type = 'button'
-                    refreshOneBtn.className = 'btn-xs' + (account.refreshing ? ' is-loading' : '')
-                    refreshOneBtn.textContent = account.refreshing ? (zh ? '检测中…' : 'Checking…') : zh ? '刷新' : 'Refresh'
-                    refreshOneBtn.disabled = globalBusy || account.refreshing
+                    refreshOneBtn.className = 'btn-xs' + (refreshingThis ? ' is-loading' : '')
+                    refreshOneBtn.textContent = refreshingThis ? (zh ? '检测中…' : 'Checking…') : zh ? '刷新' : 'Refresh'
+                    refreshOneBtn.disabled = batchOrSwitchBusy || refreshingThis
                     refreshOneBtn.addEventListener('click', function () {
-                      void runAction('quota.refreshAccount', { accountId: account.id }, 35000)
+                      pendingRefreshIds[account.id] = true
+                      if (latest) render(latest)
+                      void runAction('quota.refreshAccount', { accountId: account.id }, 45000).finally(function () {
+                        delete pendingRefreshIds[account.id]
+                        if (latest) render(latest)
+                      })
                     })
                     actionBox.append(refreshOneBtn)
 
@@ -1383,7 +1391,7 @@
                       removeLocalBtn.type = 'button'
                       removeLocalBtn.className = 'btn-xs btn-ghost'
                       removeLocalBtn.textContent = zh ? '移除' : 'Remove'
-                      removeLocalBtn.disabled = globalBusy || account.refreshing
+                      removeLocalBtn.disabled = globalBusy || refreshingThis
                       removeLocalBtn.addEventListener('click', function () {
                         void runAction('account.removeCredential', {
                           accountId: account.id,
@@ -1417,7 +1425,15 @@
                 }
 
                 var expiryInfo = formatExpiryInfo(account.expiresAt, account.expiryNote, nowMs)
-                var hasSubParts = Boolean(expiryInfo) || (!account.active && Boolean(account.updatedAt))
+                var latestCheckedAt = account.updatedAt || null
+                if (account.lastError && account.lastError.checkedAt) {
+                  var errCheckTs = Date.parse(account.lastError.checkedAt)
+                  var updTs = latestCheckedAt ? Date.parse(latestCheckedAt) : Number.NaN
+                  if (Number.isFinite(errCheckTs) && (!Number.isFinite(updTs) || errCheckTs > updTs)) {
+                    latestCheckedAt = account.lastError.checkedAt
+                  }
+                }
+                var hasSubParts = Boolean(expiryInfo) || (!account.active && Boolean(latestCheckedAt))
                 if (hasSubParts) {
                   var subLine = document.createElement('div')
                   subLine.className = 'account-sub'
@@ -1438,17 +1454,17 @@
                     liveUpdaters.push(syncAccountExpiry)
                     subLine.append(expBtn)
                   }
-                  if (!account.active && account.updatedAt) {
+                  if (!account.active && latestCheckedAt) {
                     if (expiryInfo) {
                       var sep = document.createElement('span')
                       sep.textContent = '·'
                       subLine.append(sep)
                     }
                     var cacheSpan = document.createElement('span')
-                    cacheSpan.title = formatLocalFull(account.updatedAt)
+                    cacheSpan.title = formatLocalFull(latestCheckedAt)
                     var syncAccountUpdated = function (currentMs) {
-                      var accAgo = formatTimeAgo(account.updatedAt, currentMs)
-                      var accLocal = formatLocalTime(account.updatedAt, currentMs)
+                      var accAgo = formatTimeAgo(latestCheckedAt, currentMs)
+                      var accLocal = formatLocalTime(latestCheckedAt, currentMs)
                       setTextIfChanged(
                         cacheSpan,
                         (zh ? '检测于 ' : 'Checked ') + (accAgo || '--') + (accLocal ? ' ' + accLocal : '')
@@ -1551,7 +1567,7 @@
           actionNotice = null
           if (latest) render(latest)
           try {
-            var next = await requestWorker(name, undefined, 30000)
+            var next = await requestWorker(name, undefined, 45000)
             if (next) render(next)
           } catch (error) {
             actionNotice = error && error.message ? error.message : String(error)

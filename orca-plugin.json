@@ -4,7 +4,7 @@
   "execution": "trusted-worker",
   "id": "antigravity-usage",
   "name": "Antigravity Usage",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "description": "Monitor Antigravity (agy CLI) quota and account health across all accounts in Orca with manual account switching and optional opt-in auto-switch.",
   "author": {
     "name": "apple-ouyang",

@@ -42,7 +42,8 @@ import {
   isAccountBlockingError,
   isPersistentAccountBlock,
   isTosDisabled,
-  isTosDisabledText
+  isTosDisabledText,
+  requiresProbeToClearBlock
 } from './tos-disabled.mjs'
 
 export const STATUS_BAR_ITEM_ID = 'agy-quota'
@@ -535,9 +536,20 @@ export function sanitizeStoredCache(raw) {
       }
       const windows = Array.isArray(entry.windows) ? entry.windows.map(sanitizeWindow).filter(Boolean) : null
       const updatedAt = typeof entry.updatedAt === 'string' && Number.isFinite(Date.parse(entry.updatedAt)) ? entry.updatedAt : null
+      const checkedAt =
+        entry.lastError &&
+        typeof entry.lastError === 'object' &&
+        typeof entry.lastError.checkedAt === 'string' &&
+        Number.isFinite(Date.parse(entry.lastError.checkedAt))
+          ? entry.lastError.checkedAt
+          : null
       const lastError =
         entry.lastError && typeof entry.lastError === 'object' && typeof entry.lastError.message === 'string'
-          ? { kind: typeof entry.lastError.kind === 'string' ? entry.lastError.kind : 'fetch_error', message: entry.lastError.message.slice(0, 320) }
+          ? {
+              kind: typeof entry.lastError.kind === 'string' ? entry.lastError.kind : 'fetch_error',
+              message: entry.lastError.message.slice(0, 320),
+              ...(checkedAt ? { checkedAt } : {})
+            }
           : null
       accounts[id] = {
         id,
@@ -637,14 +649,23 @@ function resolveAccountMetaFields(account, cache, ledger) {
 }
 
 function visibleAccountError(activeStatus, activeError, cachedError) {
+  if (requiresProbeToClearBlock(activeError)) {
+    return activeError
+  }
+  if (activeStatus === 'ok') {
+    if (activeError && isPersistentAccountBlock(activeError)) {
+      return activeError
+    }
+    if (requiresProbeToClearBlock(cachedError)) {
+      return cachedError
+    }
+    return null
+  }
   if (isPersistentAccountBlock(activeError)) {
     return activeError
   }
   if (isPersistentAccountBlock(cachedError)) {
     return cachedError
-  }
-  if (activeStatus === 'ok') {
-    return null
   }
   return activeError ?? cachedError ?? null
 }
@@ -2097,13 +2118,48 @@ export function createAgyQuotaController(orca, options = {}) {
     return false
   }
 
-  async function syncPersistentAccountBlocksFromLogs(activeAccount, attemptIso) {
+  function isLogBlockSuperseded(accountId, hit, refreshedAccountId = null, refreshedAtMs = null) {
+    if (!hit) {
+      return true
+    }
+    if (isBlockClearedAfter(accountId, hit.timestampMs)) {
+      return true
+    }
+    if (requiresProbeToClearBlock(hit)) {
+      return false
+    }
+    if (typeof hit.timestampMs !== 'number' || !Number.isFinite(hit.timestampMs)) {
+      return false
+    }
+    if (refreshedAccountId && accountId === refreshedAccountId && typeof refreshedAtMs === 'number' && Number.isFinite(refreshedAtMs)) {
+      if (hit.timestampMs <= refreshedAtMs) {
+        return true
+      }
+    }
+    const updatedIso = cache.accounts[accountId]?.updatedAt
+    const updatedMs = updatedIso ? Date.parse(updatedIso) : Number.NaN
+    return Number.isFinite(updatedMs) && hit.timestampMs <= updatedMs
+  }
+
+  function markAccountBlockCleared(accountId, attemptIso) {
+    if (!accountId || !attemptIso) {
+      return
+    }
+    cache.blockClearedAtByAccountId = {
+      ...(cache.blockClearedAtByAccountId ?? {}),
+      [accountId]: attemptIso
+    }
+  }
+
+  async function syncPersistentAccountBlocksFromLogs(activeAccount, attemptIso, options = {}) {
     const nowMs = now()
     const scanSinceMs =
       lastBlockLogScanAtMs !== null
         ? Math.max(0, lastBlockLogScanAtMs - 5_000)
         : Math.max(0, nowMs - 24 * 60 * 60 * 1000)
     lastBlockLogScanAtMs = nowMs
+    const refreshedAccountId = options.refreshedActive === true ? activeAccount?.id ?? null : null
+    const refreshedAtMs = attemptIso ? Date.parse(attemptIso) : nowMs
     let scanned = null
     try {
       scanned = await findPersistentAccountBlocks(scanSinceMs)
@@ -2126,7 +2182,7 @@ export function createAgyQuotaController(orca, options = {}) {
           continue
         }
         const hit = byEmail.get(emailKey)
-        if (!hit || isBlockClearedAfter(account.id, hit.timestampMs)) {
+        if (!hit || isLogBlockSuperseded(account.id, hit, refreshedAccountId, refreshedAtMs)) {
           continue
         }
         const prevErr = cache.accounts[account.id]?.lastError ?? null
@@ -2147,7 +2203,7 @@ export function createAgyQuotaController(orca, options = {}) {
       const afterWatch =
         !Number.isFinite(watchSinceMs) ||
         (typeof unattributed.timestampMs === 'number' && unattributed.timestampMs >= watchSinceMs)
-      if (afterWatch && !isBlockClearedAfter(activeAccount.id, unattributed.timestampMs)) {
+      if (afterWatch && !isLogBlockSuperseded(activeAccount.id, unattributed, refreshedAccountId, refreshedAtMs)) {
         const nextErr = storedPersistentBlockError(unattributed)
         const prevErr = cache.accounts[activeAccount.id]?.lastError ?? null
         if (nextErr && (prevErr?.kind !== nextErr.kind || prevErr?.message !== nextErr.message)) {
@@ -2160,23 +2216,47 @@ export function createAgyQuotaController(orca, options = {}) {
   }
 
   async function resolveActiveServiceBlockError(account, reason, attemptIso) {
-    await syncPersistentAccountBlocksFromLogs(account, attemptIso)
     const previous = cache.accounts[account.id] ?? null
-    if (typeof cache.serviceWatchSince !== 'string' || !Number.isFinite(Date.parse(cache.serviceWatchSince))) {
-      cache.serviceWatchSince = previous?.updatedAt ?? attemptIso
+    const previousBlock = storedPersistentBlockError(previous?.lastError)
+    // A successful `/usage` read already passes agy's eligibility check, so non-ToS blocks
+    // like `region_unsupported` and `account_ineligible` clear immediately upon refresh.
+    if (previousBlock && !requiresProbeToClearBlock(previousBlock)) {
+      markAccountBlockCleared(account.id, attemptIso)
     }
-    let blockError = storedPersistentBlockError(previous?.lastError)
-    const manualRefresh = reason === 'panel-refresh' || reason === 'command' || reason === 'account-refresh'
-    if (manualRefresh && blockError) {
-      const credential = await loadCredential(account.id)
+    await syncPersistentAccountBlocksFromLogs(account, attemptIso, { refreshedActive: true })
+    const afterLogSync = cache.accounts[account.id] ?? null
+    if (typeof cache.serviceWatchSince !== 'string' || !Number.isFinite(Date.parse(cache.serviceWatchSince))) {
+      cache.serviceWatchSince = afterLogSync?.updatedAt ?? attemptIso
+    }
+    let blockError = storedPersistentBlockError(afterLogSync?.lastError)
+    if (blockError && !requiresProbeToClearBlock(blockError)) {
+      blockError = null
+      markAccountBlockCleared(account.id, attemptIso)
+    }
+    const manualRefresh =
+      reason === 'panel-refresh' ||
+      reason === 'command' ||
+      reason === 'account-refresh' ||
+      reason === 'refresh-all' ||
+      reason === 'sync-orca' ||
+      reason === 'account-switch'
+    if (manualRefresh && blockError && requiresProbeToClearBlock(blockError)) {
+      let credential = await loadCredential(account.id)
+      if (!credential && !inspectRosterDrift(lastRoster).drifted) {
+        try {
+          const hostCred = await readHostCredential()
+          if (hostCred && !credentialConflictsWithAccount(hostCred, account)) {
+            credential = hostCred.contents
+          }
+        } catch {
+          credential = null
+        }
+      }
       const verdict = credential ? await probeServiceDisabled(credential) : null
       if (verdict === false) {
         blockError = null
         cache.serviceWatchSince = attemptIso
-        cache.blockClearedAtByAccountId = {
-          ...(cache.blockClearedAtByAccountId ?? {}),
-          [account.id]: attemptIso
-        }
+        markAccountBlockCleared(account.id, attemptIso)
         if (cache.tosNotifiedFor === account.id) {
           cache.tosNotifiedFor = null
         }
@@ -2204,7 +2284,11 @@ export function createAgyQuotaController(orca, options = {}) {
   function updateCachedAccountQuota(account, windows, updatedAtIso, lastError = undefined) {
     const prev = cache.accounts[account.id] ?? null
     const resolved =
-      lastError === undefined ? storedPersistentBlockError(prev?.lastError) : storedPersistentBlockError(lastError)
+      lastError === undefined
+        ? requiresProbeToClearBlock(prev?.lastError)
+          ? storedPersistentBlockError(prev?.lastError)
+          : null
+        : storedPersistentBlockError(lastError)
     cache.accounts[account.id] = {
       id: account.id,
       label: account.label,
@@ -2216,8 +2300,10 @@ export function createAgyQuotaController(orca, options = {}) {
     }
   }
 
-  function updateCachedAccountError(account, kind, message) {
+  function updateCachedAccountError(account, kind, message, checkedAtIso = null) {
     const prev = cache.accounts[account.id] ?? null
+    const checkedAt =
+      typeof checkedAtIso === 'string' && Number.isFinite(Date.parse(checkedAtIso)) ? checkedAtIso : null
     cache.accounts[account.id] = {
       id: account.id,
       label: account.label,
@@ -2225,7 +2311,7 @@ export function createAgyQuotaController(orca, options = {}) {
       subject: account.subject ?? prev?.subject ?? null,
       windows: prev?.windows ?? null,
       updatedAt: prev?.updatedAt ?? null,
-      lastError: { kind, message }
+      lastError: { kind, message, ...(checkedAt ? { checkedAt } : {}) }
     }
   }
 
@@ -2524,7 +2610,8 @@ export function createAgyQuotaController(orca, options = {}) {
         updateCachedAccountError(
           signedOutAccount,
           kind,
-          kind === 'no_quota' ? '读不到额度' : failureMessage.slice(0, 320)
+          kind === 'no_quota' ? '读不到额度' : failureMessage.slice(0, 320),
+          attemptIso
         )
         await persistCache()
       }
@@ -2620,14 +2707,15 @@ export function createAgyQuotaController(orca, options = {}) {
         throw makeSafeError('no_quota', 'agy 未返回额度数据')
       }
       let sticky = storedPersistentBlockError(cache.accounts[target.id]?.lastError)
-      if (sticky) {
+      if (sticky && !requiresProbeToClearBlock(sticky)) {
+        // `/usage` passed agy's eligibility check, so `region_unsupported` / `account_ineligible` is cleared.
+        sticky = null
+        markAccountBlockCleared(target.id, attemptIso)
+      } else if (sticky && requiresProbeToClearBlock(sticky)) {
         const verdict = await probeServiceDisabled(credential)
         if (verdict === false) {
           sticky = null
-          cache.blockClearedAtByAccountId = {
-            ...(cache.blockClearedAtByAccountId ?? {}),
-            [target.id]: attemptIso
-          }
+          markAccountBlockCleared(target.id, attemptIso)
         } else if (verdict && typeof verdict === 'object' && isPersistentAccountBlock(verdict)) {
           sticky = storedPersistentBlockError(verdict)
         }
@@ -2645,7 +2733,7 @@ export function createAgyQuotaController(orca, options = {}) {
             : error instanceof Error
               ? error.message
               : '刷新该账号失败'
-      updateCachedAccountError(target, kind, message)
+      updateCachedAccountError(target, kind, message, attemptIso)
       await persistCache()
       orca.log(`[agy-usage-status] sandbox refresh failed (${accountId.slice(0, 8)}, ${kind})`)
     } finally {

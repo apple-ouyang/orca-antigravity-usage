@@ -1021,7 +1021,7 @@ test('public release manifest and subscription defaults contain no private paths
   const manifest = JSON.parse(readFileSync(join(PLUGIN_DIR, 'orca-plugin.json'), 'utf8'))
   assert.equal(manifest.manifestVersion, 2)
   assert.equal(manifest.id, 'antigravity-usage')
-  assert.equal(manifest.version, '1.4.0')
+  assert.equal(manifest.version, '1.4.1')
   const autoSwitchSetting = manifest.contributes.settings.find((item) => item.key === 'autoSwitchEnabled')
   assert.equal(autoSwitchSetting?.default, false)
   const strategySetting = manifest.contributes.settings.find((item) => item.key === 'autoSwitchStrategy')
@@ -4067,8 +4067,15 @@ test('classifies region-unsupported, verification-required, account-ineligible, 
   assert.match(regionOut.message, /地区不支持/)
   assert.match(regionOut.message, /not currently available in your location/i)
 
-  const cnOut = classifyOfficialAgyError(
+  // Non-fatal AICode CCPA fallback warnings must NOT be misclassified as region_unsupported.
+  const ccpaFallbackOut = classifyOfficialAgyError(
     'AICode request for fetch_config failed (failed to make AI Code FetchConfig request: PERMISSION_DENIED (code 403): Your location is not eligible for this service at this time. Detected location: CN.); falling back to CCPA'
+  )
+  assert.equal(ccpaFallbackOut, null)
+
+  // Direct location-not-eligible errors (without CCPA fallback) still classify as region_unsupported.
+  const cnOut = classifyOfficialAgyError(
+    'PERMISSION_DENIED (code 403): Your location is not eligible for this service at this time. Detected location: CN.'
   )
   assert.equal(cnOut.kind, 'region_unsupported')
   assert.match(cnOut.message, /Detected location: CN/)
@@ -4364,14 +4371,14 @@ test('Magpie Smart/Pace selection prioritizes sooner reset or expiry when usage 
   assert.equal(weekLowKept.candidate.id, 'week-expiring-soon')
 })
 
-test('remembers region_unsupported from agy logs by email, keeps it across /usage reads, and never switches to that account', async () => {
+test('remembers real region_unsupported from agy logs, ignores non-fatal CCPA fallbacks and stale logs, and clears immediately on successful /usage refresh', async () => {
   const { createAgyQuotaController } = await import('./index.mjs')
   const { findPersistentAccountBlocksSince } = await import('./tos-disabled.mjs')
   const { mkdtempSync, rmSync, writeFileSync } = await import('node:fs')
   const { tmpdir } = await import('node:os')
   const { join } = await import('node:path')
 
-  // 1. Log scanner attributes region_unsupported to the exact email in the same log file.
+  // 1. Log scanner attributes real region_unsupported to the exact email and ignores non-fatal AICode CCPA fallbacks.
   const logDir = mkdtempSync(join(tmpdir(), 'agy-region-block-log-'))
   try {
     writeFileSync(
@@ -4382,14 +4389,25 @@ test('remembers region_unsupported from agy logs by email, keeps it across /usag
         'E1214 10:55:40.865698       1 printmode.go:332] Print mode: eligibility check failed: Eligibility check failed: Your current account is not eligible for Antigravity, because it is not currently available in your location.'
       ].join('\n')
     )
+    writeFileSync(
+      join(logDir, 'cli-20261214_201925.log'),
+      [
+        'I1214 20:19:26.601196       1 server_oauth.go:314] applyAuthResult: email=fallback-ok@example.com, authMethod=consumer, quotaProject=',
+        'W1214 20:19:30.589895     510 aicode_scope.go:426] AICode rejected request with LOCATION_NOT_ELIGIBLE; hiding AICode-backed flags on CCPA fallback until AICode succeeds',
+        'W1214 20:19:30.590000     510 aicode_fallback.go:117] AICode request for fetch_config failed (failed to make AI Code FetchConfig request: PERMISSION_DENIED (code 403): Your location is not eligible for this service at this time. Detected location: CN.); falling back to CCPA'
+      ].join('\n')
+    )
     const scanned = await findPersistentAccountBlocksSince(logDir, new Date(2026, 11, 14, 10, 0, 0).getTime())
     assert.equal(scanned.byEmail.has('blocked@example.com'), true)
     assert.equal(scanned.byEmail.get('blocked@example.com').kind, 'region_unsupported')
+    assert.equal(scanned.byEmail.has('fallback-ok@example.com'), false)
   } finally {
     rmSync(logDir, { recursive: true, force: true })
   }
 
-  // 2. Controller remembers region_unsupported on blocked@example.com even when /usage succeeds and never switches to it.
+  // 2. Controller remembers newer region_unsupported logs, skips stale logs older than updatedAt,
+  //    keeps region_unsupported (with checkedAt) when /usage still fails, and clears it immediately
+  //    without calling probeServiceDisabled when /usage succeeds.
   const storage = new Map()
   const switched = []
   let activeId = 'acc-main'
@@ -4417,6 +4435,17 @@ test('remembers region_unsupported from agy logs by email, keeps it across /usag
         windows: [
           w('gemini-5h', 'Gemini', '5h', 0, '2026-12-14T09:00:00.000Z'),
           w('gemini-weekly', 'Gemini', 'weekly', 0, '2026-12-20T00:00:00.000Z')
+        ],
+        lastError: null
+      },
+      'acc-stale-log': {
+        id: 'acc-stale-log',
+        label: 'stale@example.com',
+        email: 'stale@example.com',
+        updatedAt: '2026-12-14T04:28:00.000Z',
+        windows: [
+          w('gemini-5h', 'Gemini', '5h', 50, '2026-12-14T09:00:00.000Z'),
+          w('gemini-weekly', 'Gemini', 'weekly', 60, '2026-12-20T00:00:00.000Z')
         ],
         lastError: null
       },
@@ -4462,7 +4491,8 @@ test('remembers region_unsupported from agy logs by email, keeps it across /usag
     }
   }
 
-  let probeVerdict = { kind: 'region_unsupported', message: '地区不支持：not currently available in your location' }
+  let sandboxStillRegionBlocked = true
+  let probeCalls = 0
   const controller = createAgyQuotaController(orca, {
     now: () => nowMs,
     fetchRoster: async () => ({
@@ -4471,6 +4501,7 @@ test('remembers region_unsupported from agy logs by email, keeps it across /usag
       accounts: [
         { id: 'acc-main', label: 'main@example.com', email: 'main@example.com', active: activeId === 'acc-main', origin: 'orca' },
         { id: 'acc-blocked', label: 'blocked@example.com', email: 'blocked@example.com', active: activeId === 'acc-blocked', origin: 'orca' },
+        { id: 'acc-stale-log', label: 'stale@example.com', email: 'stale@example.com', active: activeId === 'acc-stale-log', origin: 'orca' },
         { id: 'acc-healthy', label: 'healthy@example.com', email: 'healthy@example.com', active: activeId === 'acc-healthy', origin: 'orca' }
       ]
     }),
@@ -4490,12 +4521,19 @@ test('remembers region_unsupported from agy logs by email, keeps it across /usag
         ]
       }
     },
-    fetchQuotaWithCredential: async () => ({
-      windows: [
-        w('gemini-5h', 'Gemini', '5h', 0, '2026-12-14T09:00:00.000Z'),
-        w('gemini-weekly', 'Gemini', 'weekly', 0, '2026-12-20T00:00:00.000Z')
-      ]
-    }),
+    fetchQuotaWithCredential: async () => {
+      if (sandboxStillRegionBlocked) {
+        const err = new Error('地区不支持：not currently available in your location')
+        err.kind = 'region_unsupported'
+        throw err
+      }
+      return {
+        windows: [
+          w('gemini-5h', 'Gemini', '5h', 0, '2026-12-14T09:00:00.000Z'),
+          w('gemini-weekly', 'Gemini', 'weekly', 0, '2026-12-20T00:00:00.000Z')
+        ]
+      }
+    },
     findPersistentAccountBlocks: async () => ({
       byEmail: new Map([
         [
@@ -4505,11 +4543,23 @@ test('remembers region_unsupported from agy logs by email, keeps it across /usag
             message: '地区不支持：not currently available in your location',
             timestampMs: nowMs - 60_000
           }
+        ],
+        [
+          'stale@example.com',
+          {
+            kind: 'region_unsupported',
+            message: '地区不支持：old stale log before updatedAt',
+            // 04:20 < acc-stale-log.updatedAt (04:28), so it must NOT overwrite a newer successful /usage.
+            timestampMs: Date.parse('2026-12-14T04:20:00.000Z')
+          }
         ]
       ]),
       unattributed: null
     }),
-    probeServiceDisabled: async () => probeVerdict,
+    probeServiceDisabled: async () => {
+      probeCalls += 1
+      return null
+    },
     selectOrcaAccount: async (id) => {
       switched.push(id)
       activeId = id
@@ -4520,24 +4570,150 @@ test('remembers region_unsupported from agy logs by email, keeps it across /usag
     await controller.loadConfig()
     await controller.hydrateFromCache()
     await controller.refresh({ reason: 'poll' })
-    // Even though acc-blocked had 0% Gemini usage, it was marked region_unsupported from the log and skipped in favor of acc-healthy.
+    // Even though acc-blocked had 0% Gemini usage, it was marked region_unsupported from the newer log and skipped in favor of acc-healthy.
     assert.deepEqual(switched, ['acc-healthy'])
     const blockedRow = controller.getPublicState().accounts.find((a) => a.id === 'acc-blocked')
     assert.equal(blockedRow?.lastError?.kind, 'region_unsupported')
+    // acc-stale-log had a newer successful updatedAt (04:28 > 04:20), so the stale log must NOT re-block it.
+    const staleRow = controller.getPublicState().accounts.find((a) => a.id === 'acc-stale-log')
+    assert.equal(staleRow?.lastError, null)
 
-    // A sandbox /usage refresh on acc-blocked does NOT erase region_unsupported while probe still reports region_unsupported.
+    // Refreshing acc-blocked while still region-blocked keeps the error and records checkedAt.
     await controller.refreshAccount('acc-blocked')
-    assert.equal(
-      controller.getPublicState().accounts.find((a) => a.id === 'acc-blocked')?.lastError?.kind,
-      'region_unsupported'
-    )
+    const stillBlocked = controller.getPublicState().accounts.find((a) => a.id === 'acc-blocked')
+    assert.equal(stillBlocked?.lastError?.kind, 'region_unsupported')
+    assert.equal(stillBlocked?.lastError?.checkedAt, new Date(nowMs).toISOString())
 
-    // Once the probe genuinely passes (false), the persistent block clears and blockClearedAt prevents old logs from re-blocking it.
-    probeVerdict = false
+    // Once proxy/region is fixed and `/usage` passes eligibility check, region_unsupported clears immediately
+    // WITHOUT invoking slow prompt probe (`probeServiceDisabled`), and stays cleared across subsequent refreshes.
+    sandboxStillRegionBlocked = false
     await controller.refreshAccount('acc-blocked')
+    assert.equal(controller.getPublicState().accounts.find((a) => a.id === 'acc-blocked')?.lastError, null)
+    assert.equal(probeCalls, 0)
+
+    await controller.refresh({ reason: 'poll' })
     assert.equal(controller.getPublicState().accounts.find((a) => a.id === 'acc-blocked')?.lastError, null)
   } finally {
     controller.dispose()
+  }
+})
+
+test('refreshAllAuthorized clears active account region_unsupported on successful /usage and probes tos_disabled even without saved secret', async () => {
+  const { createAgyQuotaController } = await import('./index.mjs')
+  const storage = new Map()
+  const nowMs = Date.parse('2026-12-14T05:00:00.000Z')
+  const w = (id, group, window, usedPct) => ({
+    id,
+    group,
+    groupShort: group === 'Gemini' ? 'Gm' : '3p',
+    window,
+    windowLabel: window === '5h' ? '5 小时' : '每周',
+    summary: window === '5h',
+    label: `${group} ${window === '5h' ? '5 小时' : '每周'}`,
+    usedPct,
+    resetsAt: '2026-12-20T00:00:00.000Z'
+  })
+
+  // Case A: active account has cached region_unsupported -> refresh-all clears it on successful /usage without probe.
+  storage.set('quotaCacheV1', {
+    version: 1,
+    accounts: {
+      'acc-active': {
+        id: 'acc-active',
+        label: 'active@example.com',
+        email: 'active@example.com',
+        updatedAt: '2026-12-14T04:00:00.000Z',
+        windows: [w('gemini-weekly', 'Gemini', 'weekly', 20)],
+        lastError: { kind: 'region_unsupported', message: '地区不支持：not available in your location' }
+      }
+    }
+  })
+  const orca = {
+    log() {},
+    panels: { post() {} },
+    host: {
+      async call(method, params) {
+        if (method === 'settings.get') return { settings: { autoSwitchEnabled: false, globalResetFeedEnabled: false } }
+        if (method === 'storage.get') return { value: storage.get(params.key) ?? null }
+        if (method === 'storage.set') {
+          storage.set(params.key, structuredClone(params.value))
+          return { ok: true }
+        }
+        if (method === 'secrets.get') return { value: null }
+        return { ok: true }
+      }
+    }
+  }
+  let probeCalls = 0
+  const controllerA = createAgyQuotaController(orca, {
+    now: () => nowMs,
+    sleep: async () => {},
+    fetchRoster: async () => ({
+      activeAccountId: 'acc-active',
+      selectedAccountId: 'acc-active',
+      accounts: [{ id: 'acc-active', label: 'active@example.com', email: 'active@example.com', active: true, origin: 'orca' }]
+    }),
+    fetchQuota: async () => ({ windows: [w('gemini-weekly', 'Gemini', 'weekly', 25)] }),
+    probeServiceDisabled: async () => {
+      probeCalls += 1
+      return false
+    }
+  })
+  try {
+    await controllerA.hydrateFromCache()
+    await controllerA.refreshAllAuthorized({ awaitCompletion: true })
+    const row = controllerA.getPublicState().accounts.find((a) => a.id === 'acc-active')
+    assert.equal(row?.lastError, null)
+    assert.equal(controllerA.getPublicState().lastError, null)
+    assert.equal(probeCalls, 0)
+  } finally {
+    controllerA.dispose()
+  }
+
+  // Case B: active account has tos_disabled without a saved plugin secret -> refresh-all falls back to host credential and probes.
+  storage.set('quotaCacheV1', {
+    version: 1,
+    accounts: {
+      'acc-active': {
+        id: 'acc-active',
+        label: 'active@example.com',
+        email: 'active@example.com',
+        updatedAt: '2026-12-14T04:00:00.000Z',
+        windows: [w('gemini-weekly', 'Gemini', 'weekly', 20)],
+        lastError: { kind: 'tos_disabled', message: '账号因违反服务条款已停用' }
+      }
+    }
+  })
+  const controllerB = createAgyQuotaController(orca, {
+    now: () => nowMs,
+    sleep: async () => {},
+    fetchRoster: async () => ({
+      activeAccountId: 'acc-active',
+      selectedAccountId: 'acc-active',
+      accounts: [{ id: 'acc-active', label: 'active@example.com', email: 'active@example.com', active: true, origin: 'orca' }]
+    }),
+    fetchQuota: async () => ({ windows: [w('gemini-weekly', 'Gemini', 'weekly', 25)] }),
+    readNativeCredential: async () => ({
+      contents: JSON.stringify({
+        auth_method: 'consumer',
+        id_token_email: 'active@example.com',
+        token: { access_token: 'ya29.host-token', refresh_token: '1//host-refresh' }
+      }),
+      email: 'active@example.com',
+      subject: null
+    }),
+    probeServiceDisabled: async () => {
+      probeCalls += 1
+      return false
+    }
+  })
+  try {
+    await controllerB.hydrateFromCache()
+    await controllerB.refreshAllAuthorized({ awaitCompletion: true })
+    assert.equal(probeCalls, 1)
+    assert.equal(controllerB.getPublicState().accounts.find((a) => a.id === 'acc-active')?.lastError, null)
+  } finally {
+    controllerB.dispose()
   }
 })
 
