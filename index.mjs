@@ -12,6 +12,13 @@ import {
   runAgyQuotaInSandbox,
   selectOrcaAntigravityAccount
 } from './credentials.mjs'
+import {
+  OMP_PROVIDER,
+  buildOmpSnapshot,
+  readOmpStatus,
+  sanitizeStoredOmpCache,
+  writeOmpPinPolicy
+} from './omp.mjs'
 import { isAmbiguousUltraPlan, loadSubscriptionLedger, sanitizeAccountMeta } from './subscriptions.mjs'
 import { invokeRemoteAntigravityAction, listPairedOrcaServers, resolveTargetServer } from './remote-bridge.mjs'
 import {
@@ -518,7 +525,9 @@ export function sanitizeStoredCache(raw) {
     accountMeta: {},
     switchPoolDisabledIds: [],
     autoSwitchOverride: null,
+    autoSwitchPanelOverride: null,
     autoSwitchStrategyOverride: null,
+    ompCache: null,
     lastGlobalReset: null,
     serviceWatchSince: null,
     tosNotifiedFor: null,
@@ -596,13 +605,16 @@ export function sanitizeStoredCache(raw) {
   const switchPoolDisabledIds = Array.isArray(raw.switchPoolDisabledIds)
     ? [...new Set(raw.switchPoolDisabledIds.filter((id) => typeof id === 'string' && id.trim().length > 0))]
     : []
-  // Persisted auto-switch is controlled solely by plugin settings (autoSwitchEnabled, default false).
+  // Persisted auto-switch is controlled by plugin settings (autoSwitchEnabled, default false)
+  // or an explicit panel switch toggle (autoSwitchPanelOverride).
   // Ignore any legacy autoSwitchOverride saved by older versions so upgrades never stay stuck enabled.
   const autoSwitchOverride = null
+  const autoSwitchPanelOverride = typeof raw.autoSwitchPanelOverride === 'boolean' ? raw.autoSwitchPanelOverride : null
   const autoSwitchStrategyOverride =
     typeof raw.autoSwitchStrategyOverride === 'string' && raw.autoSwitchStrategyOverride.trim()
       ? normalizeAutoSwitchStrategy(raw.autoSwitchStrategyOverride)
       : null
+  const ompCache = sanitizeStoredOmpCache(raw.ompCache)
   const lastGlobalReset = sanitizeLastGlobalReset(raw.lastGlobalReset)
   const serviceWatchSince =
     typeof raw.serviceWatchSince === 'string' && Number.isFinite(Date.parse(raw.serviceWatchSince)) ? raw.serviceWatchSince : null
@@ -627,7 +639,9 @@ export function sanitizeStoredCache(raw) {
     accountMeta,
     switchPoolDisabledIds,
     autoSwitchOverride,
+    autoSwitchPanelOverride,
     autoSwitchStrategyOverride,
+    ompCache,
     lastGlobalReset,
     serviceWatchSince,
     tosNotifiedFor,
@@ -1373,11 +1387,26 @@ export function formatStatusBarState(
       lines.push(`已保存 ${state.accountCount} 个账号，显示当前登录`)
     }
   }
+  if (state.omp && typeof state.omp.accountCount === 'number' && state.omp.accountCount > 0) {
+    lines.push(
+      state.omp.pinnedCount > 0
+        ? `OMP 已钉 (${state.omp.accountCount}号)`
+        : `OMP 轮询 (${state.omp.accountCount}号)`
+    )
+  }
   if (stale && lastError?.message) {
-    lines.push(`上次刷新失败，仍显示缓存: ${lastError.message}`)
+    lines.push(`缓存: ${lastError.message}`)
   }
   lines.push('点击刷新')
-  return { id: STATUS_BAR_ITEM_ID, icon: 'gauge', text, tone, tooltip: lines.join('\n') }
+  let tooltip = lines.join('\n')
+  if (tooltip.length > 256) {
+    const compact = lines.filter((line) => !line.startsWith('已保存 ') && !line.startsWith('OMP '))
+    tooltip = compact.join('\n')
+  }
+  if (tooltip.length > 256) {
+    tooltip = `${tooltip.slice(0, 255)}…`
+  }
+  return { id: STATUS_BAR_ITEM_ID, icon: 'gauge', text, tone, tooltip }
 }
 
 function makeSafeError(kind, message) {
@@ -1484,6 +1513,15 @@ export function createAgyQuotaController(orca, options = {}) {
     })
   const remoteSyncPollMs = options.remoteSyncPollMs ?? REMOTE_SYNC_POLL_MS
   const remoteBusyPollMs = options.remoteBusyPollMs ?? REMOTE_BUSY_POLL_MS
+  const fetchOmpStatus =
+    options.fetchOmpStatus ??
+    (options.fetchQuota
+      ? async () => ({ listed: [], usage: { generatedAt: null, byEmail: new Map() }, policies: [] })
+      : () => readOmpStatus({ ...options, env: envForAgy(options.env ?? process.env, options).env }))
+  const writeOmpPin =
+    options.writeOmpPin ??
+    ((targetEmail, pinOpts = {}) =>
+      writeOmpPinPolicy(targetEmail, { ...options, ...pinOpts, env: envForAgy(options.env ?? process.env, options).env }))
 
   let config = {
     uiLanguage: 'auto',
@@ -1520,7 +1558,21 @@ export function createAgyQuotaController(orca, options = {}) {
   let remoteSyncTimer = null
   let remoteBusyTimer = null
   let lastRoster = { accounts: [], activeAccountId: null, selectedAccountId: null, currentAccount: null }
-  let state = { status: 'idle', windows: null, accounts: null, accountCount: 0, cachedCount: 0, updatedAt: null, lastError: null }
+  let state = { status: 'idle', windows: null, accounts: null, accountCount: 0, cachedCount: 0, updatedAt: null, lastError: null, omp: null }
+  let ompState = {
+    status: 'idle',
+    provider: OMP_PROVIDER,
+    accounts: [],
+    accountCount: 0,
+    pinnedEmail: null,
+    pinnedCount: 0,
+    policyCount: 0,
+    updatedAt: null,
+    lastError: null,
+    refreshing: false,
+    pinningEmail: null
+  }
+  let inFlightOmpRefresh = null
   let syncing = { running: false, kind: null, done: 0, total: 0, message: null, error: null }
   let switchingAccountId = null
   let resetChecking = false
@@ -1833,6 +1885,9 @@ export function createAgyQuotaController(orca, options = {}) {
     if (remoteModeState.mode === 'remote') {
       return remoteAutoSwitchEnabled
     }
+    if (typeof cache.autoSwitchPanelOverride === 'boolean') {
+      return cache.autoSwitchPanelOverride
+    }
     return cache.autoSwitchOverride !== null ? cache.autoSwitchOverride : config.autoSwitchEnabled === true
   }
 
@@ -1841,6 +1896,61 @@ export function createAgyQuotaController(orca, options = {}) {
       return remoteAutoSwitchStrategy
     }
     return cache.autoSwitchStrategyOverride ?? config.autoSwitchStrategy ?? DEFAULT_AUTO_SWITCH_STRATEGY
+  }
+
+  function enrichOmpAccounts(accounts, ledger) {
+    if (!Array.isArray(accounts)) {
+      return []
+    }
+    return accounts.map((account) => {
+      const emailKey = normalizeEmail(account.email)?.toLowerCase() ?? null
+      const fromCsv = emailKey && ledger instanceof Map ? ledger.get(emailKey) ?? null : null
+      return {
+        index: account.index,
+        email: account.email,
+        org: account.org ?? null,
+        accountId: account.accountId ?? null,
+        pinned: account.pinned === true,
+        priority: account.priority ?? null,
+        disabledCause: account.disabledCause ?? null,
+        withoutUsage: account.withoutUsage === true,
+        exhausted: account.exhausted === true,
+        limits: Array.isArray(account.limits)
+          ? account.limits.map((limit) => ({
+              ...limit,
+              modelUsages: Array.isArray(limit.modelUsages) ? limit.modelUsages.map((m) => ({ ...m })) : []
+            }))
+          : [],
+        plan: account.plan ?? fromCsv?.plan ?? null,
+        expiresAt: account.expiresAt ?? fromCsv?.expiresAt ?? null,
+        expiryNote: account.expiryNote ?? fromCsv?.expiryNote ?? null,
+        autoRenew: account.autoRenew === true || fromCsv?.autoRenew === true
+      }
+    })
+  }
+
+  function copyOmpState() {
+    return {
+      status: ompState.status,
+      provider: ompState.provider,
+      accounts: enrichOmpAccounts(ompState.accounts, null),
+      accountCount: ompState.accountCount,
+      pinnedEmail: ompState.pinnedEmail,
+      pinnedCount: ompState.pinnedCount,
+      policyCount: ompState.policyCount,
+      updatedAt: ompState.updatedAt,
+      lastError: ompState.lastError ? { ...ompState.lastError } : null,
+      refreshing: ompState.refreshing === true,
+      pinningEmail: ompState.pinningEmail
+    }
+  }
+
+  function syncStateOmpSummary() {
+    state.omp = {
+      status: ompState.status,
+      accountCount: ompState.accountCount,
+      pinnedCount: ompState.pinnedCount
+    }
   }
 
   function getPublicState() {
@@ -1917,7 +2027,8 @@ export function createAgyQuotaController(orca, options = {}) {
         activeServerName: remoteModeState.activeServer?.name ?? null,
         preference: remoteModeState.preference,
         availableServers: remoteModeState.availableServers.map((s) => ({ id: s.id, name: s.name }))
-      }
+      },
+      omp: copyOmpState()
     }
   }
 
@@ -2365,6 +2476,27 @@ export function createAgyQuotaController(orca, options = {}) {
       state.windows = activeCached.windows.map((window) => ({ ...window }))
       state.updatedAt = activeCached.updatedAt
       state.status = 'stale'
+    }
+    if (cache.ompCache && ompState.status === 'idle') {
+      let ledger = null
+      try {
+        ledger = loadLedger(config.subscriptionCsvPath)
+      } catch {
+        ledger = null
+      }
+      ompState = {
+        ...ompState,
+        status: cache.ompCache.accounts.length > 0 ? 'stale' : 'idle',
+        provider: cache.ompCache.provider ?? OMP_PROVIDER,
+        accounts: enrichOmpAccounts(cache.ompCache.accounts, ledger),
+        accountCount: cache.ompCache.accountCount,
+        pinnedEmail: cache.ompCache.pinnedEmail,
+        pinnedCount: cache.ompCache.pinnedCount,
+        policyCount: cache.ompCache.policyCount,
+        updatedAt: cache.ompCache.updatedAt,
+        lastError: null
+      }
+      syncStateOmpSummary()
     }
     rebuildAccounts()
     await syncStatusBar()
@@ -3359,11 +3491,12 @@ export function createAgyQuotaController(orca, options = {}) {
       return proxyRemoteAction('autoSwitch.setEnabled', { enabled: Boolean(enabled) })
     }
     cache.autoSwitchOverride = Boolean(enabled)
+    cache.autoSwitchPanelOverride = Boolean(enabled)
     await persistCache()
     rebuildAccounts()
     postStateToPanels()
-    orca.log(`[agy-usage-status] auto-switch set to ${cache.autoSwitchOverride}`)
-    if (cache.autoSwitchOverride && state.status === 'ok') {
+    orca.log(`[agy-usage-status] auto-switch set to ${cache.autoSwitchPanelOverride}`)
+    if (cache.autoSwitchPanelOverride && state.status === 'ok') {
       await maybeAutoSwitch('toggle').catch(() => {})
     }
     return getPublicState()
@@ -3757,6 +3890,126 @@ export function createAgyQuotaController(orca, options = {}) {
     throw makeSafeError('unknown_remote_op', `Unsupported remote op: ${op}`)
   }
 
+  async function runRefreshOmp(reason) {
+    await loadCache()
+    if (disposed) {
+      return getPublicState()
+    }
+    ompState.refreshing = true
+    postStateToPanels()
+    const attemptIso = new Date(now()).toISOString()
+    try {
+      const raw = await fetchOmpStatus()
+      if (disposed) {
+        return getPublicState()
+      }
+      let ledger = null
+      try {
+        ledger = loadLedger(config.subscriptionCsvPath)
+      } catch {
+        ledger = null
+      }
+      const snapshot = buildOmpSnapshot({
+        listed: raw?.listed ?? [],
+        usage: raw?.usage ?? null,
+        policies: raw?.policies ?? [],
+        ledger,
+        updatedAt: attemptIso
+      })
+      ompState = {
+        status: 'ok',
+        provider: snapshot.provider,
+        accounts: snapshot.accounts,
+        accountCount: snapshot.accountCount,
+        pinnedEmail: snapshot.pinnedEmail,
+        pinnedCount: snapshot.pinnedCount,
+        policyCount: snapshot.policyCount,
+        updatedAt: snapshot.updatedAt,
+        lastError: null,
+        refreshing: false,
+        pinningEmail: ompState.pinningEmail
+      }
+      cache.ompCache = {
+        provider: snapshot.provider,
+        accounts: snapshot.accounts.map(({ plan, expiresAt, expiryNote, autoRenew, ...rest }) => rest),
+        accountCount: snapshot.accountCount,
+        pinnedEmail: snapshot.pinnedEmail,
+        pinnedCount: snapshot.pinnedCount,
+        policyCount: snapshot.policyCount,
+        updatedAt: snapshot.updatedAt
+      }
+      syncStateOmpSummary()
+      await persistCache()
+      await syncStatusBar({ onlyIfChanged: true })
+      postStateToPanels()
+      orca.log(
+        `[agy-usage-status] omp refreshed (${reason}): accounts=${snapshot.accountCount} pinned=${snapshot.pinnedCount}`
+      )
+    } catch (error) {
+      if (disposed) {
+        return getPublicState()
+      }
+      const kind = typeof error === 'object' && error !== null && typeof error.kind === 'string' ? error.kind : 'fetch_error'
+      const message = error instanceof Error ? error.message : 'omp 额度读取失败'
+      ompState.refreshing = false
+      ompState.status = kind === 'no_binary' ? 'no_binary' : ompState.accounts.length > 0 ? 'stale' : 'error'
+      ompState.lastError = { kind, message: message.slice(0, 240) }
+      syncStateOmpSummary()
+      await syncStatusBar({ onlyIfChanged: true })
+      postStateToPanels()
+      orca.log(`[agy-usage-status] omp refresh failed (${reason}, ${kind})`)
+    }
+    return getPublicState()
+  }
+
+  function refreshOmp({ reason = 'manual' } = {}) {
+    if (inFlightOmpRefresh) {
+      return inFlightOmpRefresh
+    }
+    inFlightOmpRefresh = runRefreshOmp(reason).finally(() => {
+      inFlightOmpRefresh = null
+    })
+    return inFlightOmpRefresh
+  }
+
+  async function pinOmpAccount({ email, priority } = {}) {
+    await loadCache()
+    const cleanEmail = normalizeEmail(email)
+    if (!cleanEmail) {
+      throw makeSafeError('invalid_account', '缺少有效的 OMP 账号邮箱')
+    }
+    if (ompState.pinningEmail) {
+      throw makeSafeError('busy', '正在更新 OMP 钉号策略，请稍候')
+    }
+    ompState.pinningEmail = cleanEmail
+    postStateToPanels()
+    try {
+      await writeOmpPin(cleanEmail, { priority })
+      orca.log('[agy-usage-status] omp account pinned')
+    } finally {
+      ompState.pinningEmail = null
+      postStateToPanels()
+    }
+    return refreshOmp({ reason: 'omp-pin' })
+  }
+
+  async function clearOmpPin() {
+    await loadCache()
+    if (ompState.pinningEmail) {
+      throw makeSafeError('busy', '正在更新 OMP 钉号策略，请稍候')
+    }
+    ompState.pinningEmail = '__clear__'
+    postStateToPanels()
+    try {
+      await writeOmpPin(null)
+      orca.log('[agy-usage-status] omp pin cleared')
+    } finally {
+      ompState.pinningEmail = null
+      postStateToPanels()
+    }
+    return refreshOmp({ reason: 'omp-clear-pin' })
+  }
+
   async function handleSettingsChanged() {
     if (disposed) {
       return
@@ -3765,7 +4018,9 @@ export function createAgyQuotaController(orca, options = {}) {
     const prevServerId = remoteModeState.activeServer?.id ?? null
     await loadConfig()
     cache.autoSwitchOverride = null
+    cache.autoSwitchPanelOverride = null
     cache.autoSwitchStrategyOverride = null
+    await persistCache()
     await resolveDataSource()
     if (remoteModeState.mode !== prevMode || (remoteModeState.activeServer?.id ?? null) !== prevServerId) {
       await refresh({ reason: 'source-switch' })
@@ -3791,6 +4046,9 @@ export function createAgyQuotaController(orca, options = {}) {
     loadConfig,
     hydrateFromCache,
     refresh,
+    refreshOmp,
+    pinOmpAccount,
+    clearOmpPin,
     refreshAccount,
     refreshAllAuthorized,
     captureCurrentAccount,
@@ -3828,18 +4086,28 @@ export default async function activate(orca, options = {}) {
       if (args && typeof args === 'object' && args.remoteRpc === true) {
         return activeController.handleRemoteRpc(args)
       }
+      void activeController.refreshOmp({ reason: 'command' })
       return activeController.refresh({ reason: 'command' })
     }),
     orca.commands.register('switchNext', () => activeController.switchToNextAccount({ allowUnread: true })),
     orca.panels.handle('quota.get', async () => {
       const current = activeController.getPublicState()
+      if (current.omp?.status === 'idle') {
+        void activeController.refreshOmp({ reason: 'panel' })
+      }
       if (current.status === 'idle') {
         return activeController.refresh({ reason: 'panel' })
       }
       return current
     }),
     orca.panels.handle('source.select', (input) => activeController.setRemoteSourcePreference(input?.target)),
-    orca.panels.handle('quota.refresh', () => activeController.refresh({ reason: 'panel-refresh' })),
+    orca.panels.handle('quota.refresh', () => {
+      void activeController.refreshOmp({ reason: 'panel-refresh' })
+      return activeController.refresh({ reason: 'panel-refresh' })
+    }),
+    orca.panels.handle('omp.refresh', () => activeController.refreshOmp({ reason: 'panel-omp-refresh' })),
+    orca.panels.handle('omp.pin', (input) => activeController.pinOmpAccount(input ?? {})),
+    orca.panels.handle('omp.clearPin', () => activeController.clearOmpPin()),
     orca.panels.handle('quota.refreshAccount', (input) => activeController.refreshAccount(input?.accountId)),
     orca.panels.handle('quota.refreshAll', () => activeController.refreshAllAuthorized()),
     orca.panels.handle('account.captureCurrent', () => activeController.captureCurrentAccount()),
@@ -3870,6 +4138,7 @@ export default async function activate(orca, options = {}) {
   await activeController.hydrateFromCache()
   activeController.startPolling()
   void activeController.refresh({ reason: 'startup' })
+  void activeController.refreshOmp({ reason: 'startup' })
   orca.log('[agy-usage-status] ready')
 }
 
