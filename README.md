@@ -1,6 +1,6 @@
-# Antigravity Usage for Orca
+# Antigravity & OMP Usage for Orca
 
-An unofficial community plugin (Manifest v2) for [Orca](https://orca.dev) that monitors local Antigravity (`agy` CLI) 5-hour and weekly quota across multiple accounts in Orca's status bar and a quiet, Magpie-inspired sidebar panel.
+An unofficial community plugin (Manifest v2) for [Orca](https://orca.dev) that monitors local Antigravity (`agy` CLI) 5-hour/weekly quota and optional OMP (`omp` CLI) Google AI Ultra monthly quota across multiple accounts in Orca's status bar and a quiet, Magpie-inspired sidebar panel.
 
 [Open in Orca](https://orca.dev/plugins/apple-ouyang.antigravity-usage?catalog=community)
 
@@ -9,9 +9,11 @@ An unofficial community plugin (Manifest v2) for [Orca](https://orca.dev) that m
 - **Status bar summary & live tooltip**: Displays the active account's 5-hour usage percentages (Gemini & Claude/GPT) in Orca's bottom status bar, with a live-ticking tooltip showing all 4 windows, local reset clocks, and relative update time.
 - **Streamlined multi-account sidebar panel**:
   - Lists all saved Orca Antigravity accounts in clean, low-glare cards (dark & light themes, responsive 2-column grid on wider sidebars).
-  - **All-account health & quota checks**: Click **Check All** to verify every synced account in isolated sandboxes without changing your active login, or **Sync Accounts** to capture missing Orca tokens and inspect all accounts. Clearly surfaces account health badges and verbatim official errors (Terms-of-Service disabled, signed out / expired login, unsupported region, verification required, account ineligible, or official CLI/API errors), paired with live per-second reset countdowns (`4d 11h 51m`, `42m 18s`) and local reset clocks (`14:21`, `Tomorrow 02:14`, `12/05 21:12`).
+  - **Three-way view switcher (`All` / `Antigravity` / `OMP`)**: Switch between a combined stacked view and focused single-provider views; remembers your last selected tab locally.
+  - **All-account health & quota checks**: Click **Refresh All** to silently verify every tokenized account in isolated sandboxes without changing your active login, or **Capture N Tokens** / **Re-capture Tokens** when accounts are missing saved tokens (temporarily switches accounts to capture tokens, restores your active login, then refreshes all accounts). Clearly surfaces account health badges and verbatim official errors (Terms-of-Service disabled, signed out / expired login, unsupported region, verification required, account ineligible, or official CLI/API errors), paired with live per-second reset countdowns (`4d 11h 51m`, `42m 18s`) and local reset clocks (`14:21`, `Tomorrow 02:14`, `12/05 21:12`).
   - **One-click manual switching**: Click **Switch** on any Orca account to switch your active `agy` account directly via `orca account select` and inspect its live quota/status — manual switching never auto-hops to a different account behind your back.
-  - **Optional auto-switch (off by default)**: Disabled by default so it stays out of the way of Orca's native Antigravity auto-switching, with all auto-switch controls hidden from the panel UI. If you prefer plugin-managed rotation, opt in via **Settings → Plugins → Antigravity Usage → `autoSwitchEnabled`** (strategy `autoSwitchStrategy`, threshold `autoSwitchThresholdPercent`), which reveals the strategy dropdown (`Gemini only` by default, or `Opus exhausted` / `Gemini or Opus`) and per-account pool controls (`In Pool` / `Excluded`). Account blocks (`tos_disabled`, `region_unsupported`, `account_ineligible`) detected from agy logs or official errors are skipped during auto-switch; `region_unsupported` and `account_ineligible` clear immediately as soon as a refresh `/usage` passes agy's eligibility check (and non-fatal AICode CCPA fallback warnings are ignored), while `tos_disabled` requires a manual refresh probe to confirm recovery.
+  - **Optional auto-switch (off by default)**: Disabled by default so it stays out of the way of Orca's native Antigravity auto-switching. Toggle it directly from the sidebar panel's **Auto-switch** switch (persisted locally and synced when changed in **Settings → Plugins → Antigravity Usage → `autoSwitchEnabled`**), click **`?`** for an inline breakdown of all 3 strategies (`Gemini only`, `Opus exhausted`, `Gemini / Opus`), choose the strategy from the dropdown on the same row, and control per-account membership (`In Pool` / `Excluded`). Account blocks (`tos_disabled`, `region_unsupported`, `account_ineligible`) detected from agy logs or official errors are skipped during auto-switch; `region_unsupported` and `account_ineligible` clear immediately as soon as a refresh `/usage` passes agy's eligibility check (and non-fatal AICode CCPA fallback warnings are ignored), while `tos_disabled` requires a manual refresh probe to confirm recovery.
+  - **OMP (Google AI Ultra) monthly usage & pinning (optional)**: When the local `omp` CLI is installed, displays all Google AI Ultra accounts with monthly allowance percentages, per-model usage breakdown, reset countdowns, exhausted/disabled badges, and shared subscription plan/expiry tags. Includes one-click **Pin** / **Unpin** controls (via official `omp config set auth.accountPolicies`, preserving non-Ultra provider policies) with an inline confirmation notice and **`?`** help explaining auto-balancing vs. provider-wide pinning. Gracefully degrades if `omp` is not installed.
   - **Background Global Gemini Reset Sync (`ResetGemini`)**: Optionally watches `https://resetgemini.com/rss.xml` (configurable via `globalResetFeedUrl`) and locally clears stale cached Gemini windows on global resets without touching Claude/GPT usage.
 - **Isolated sandbox refreshes**: Non-active accounts are refreshed inside temporary `0700` HOME directories (`agy -p /usage --output-format json`) using file-backed tokens stored encrypted via Orca's `secrets:own` API, never clobbering your active Keychain login.
 - **Plan & expiry badges**: Click any account's badge or expiry text to set plan tier (`Ultra 20x`, `Ultra 20x (Family)`, `Ultra 5x`, `Pro`, `Free`) and renewal/expiry date, persisted in `storage:own`, or optionally pre-fill from a local CSV ledger via `subscriptionCsvPath` / `AGY_SUBSCRIPTION_CSV`.
@@ -23,6 +25,7 @@ An unofficial community plugin (Manifest v2) for [Orca](https://orca.dev) that m
 
 - [Orca](https://orca.dev) `>=1.4.248`
 - The official Antigravity CLI (`agy`) installed on your machine (`$AGY_BIN`, `~/.local/bin/agy`, `/opt/homebrew/bin/agy`, or `/usr/local/bin/agy`).
+- *(Optional)* Local `omp` CLI (`$OMP_BIN`, `~/.bun/bin/omp`, `~/.local/bin/omp`, `/opt/homebrew/bin/omp`, or `/usr/local/bin/omp`) for the OMP Google AI Ultra section.
 
 ## Install
 
@@ -57,7 +60,7 @@ If Orca's plugin worker does not inherit shell proxy variables, the plugin optio
 
 ## Permissions & Privacy
 
-- `trusted-worker`: Runs `agy -p /usage --output-format json` and `orca account list/select` locally on your machine.
+- `trusted-worker`: Runs `agy -p /usage --output-format json`, `orca account list/select`, and (when installed) `omp token google-ai-ultra --list`, `omp usage --json`, and `omp config get/set auth.accountPolicies` locally on your machine. Never reads raw OAuth token files directly for `omp` and never logs emails or credentials.
 - `settings:own`: Reads your plugin settings.
 - `storage:own`: Persists cached quota readings and manual plan/expiry tags across restarts.
 - `secrets:own`: Stores captured or plugin-authorized OAuth tokens encrypted via Orca's secret store. Tokens are never logged or sent to the panel.
