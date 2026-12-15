@@ -713,6 +713,30 @@
       .account.is-pinned {
         border-color: color-mix(in srgb, var(--mp-amber) 45%, var(--mp-line));
       }
+      .auto-switch-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        flex-wrap: wrap;
+        margin-bottom: 10px;
+      }
+      .help-list {
+        margin: 4px 0 0;
+        padding-left: 16px;
+        display: flex;
+        flex-direction: column;
+        gap: 3px;
+      }
+      .help-list li {
+        font-size: 11px;
+        color: var(--mp-muted);
+        line-height: 1.45;
+      }
+      .help-list strong {
+        color: var(--mp-fg-2);
+        font-weight: 600;
+      }
     </style>
   </head>
   <body>
@@ -750,14 +774,11 @@
       </div>
 
       <div id="toolbar" class="toolbar">
-        <button id="btn-refresh-all" type="button" class="btn-xs btn-primary">Check All</button>
-        <button id="btn-sync-orca" type="button" class="btn-xs">Sync Accounts</button>
-        <span class="toolbar-spacer"></span>
-        <select id="strategy-select" class="strategy-select" aria-label="Auto-switch strategy" hidden>
-          <option value="gemini">Gemini only</option>
-          <option value="opus">Opus exhausted</option>
-          <option value="either">Gemini / Opus</option>
-        </select>
+        <button id="btn-refresh-all" type="button" class="btn-xs btn-primary">Refresh All</button>
+        <button id="btn-sync-orca" type="button" class="btn-xs btn-ghost">Re-capture Tokens</button>
+      </div>
+
+      <div id="auto-switch-row" class="auto-switch-row">
         <div id="auto-switch-control" class="switch-control">
           <label class="switch-label" for="auto-switch-toggle">
             <span id="auto-switch-label">Auto-switch</span>
@@ -765,10 +786,16 @@
           </label>
           <button id="btn-auto-switch-help" type="button" class="help-icon-btn" aria-expanded="false" aria-label="Auto-switch help">?</button>
         </div>
+        <select id="strategy-select" class="strategy-select" aria-label="Auto-switch strategy" hidden>
+          <option value="gemini">Gemini only</option>
+          <option value="opus">Opus exhausted</option>
+          <option value="either">Gemini / Opus</option>
+        </select>
       </div>
 
       <div id="auto-switch-help-box" class="confirm-box" hidden>
         <div id="auto-switch-help-text" class="confirm-text"></div>
+        <ul id="auto-switch-help-list" class="help-list"></ul>
       </div>
 
       <div id="sync-confirm" class="confirm-box" hidden>
@@ -816,11 +843,17 @@
         <div class="section-title-group">
           <span class="section-title">OMP · Ultra</span>
           <span id="omp-mode-pill" class="pill ok">Auto</span>
+          <button id="btn-omp-pin-help" type="button" class="help-icon-btn" aria-expanded="false" aria-label="OMP pin help">?</button>
         </div>
         <div class="section-actions">
           <button id="btn-omp-clear-pin" type="button" class="btn-xs btn-ghost" hidden>Unpin</button>
           <button id="btn-omp-refresh" type="button" class="btn-xs">Refresh OMP</button>
         </div>
+      </div>
+
+      <div id="omp-pin-help-box" class="confirm-box" hidden>
+        <div id="omp-pin-help-text" class="confirm-text"></div>
+        <ul id="omp-pin-help-list" class="help-list"></ul>
       </div>
 
       <div id="omp-pin-confirm" class="confirm-box" hidden>
@@ -854,6 +887,10 @@
         var elAgySectionHead = document.getElementById('agy-section-head')
         var elOmpSection = document.getElementById('omp-section')
         var elOmpModePill = document.getElementById('omp-mode-pill')
+        var elBtnOmpPinHelp = document.getElementById('btn-omp-pin-help')
+        var elOmpPinHelpBox = document.getElementById('omp-pin-help-box')
+        var elOmpPinHelpText = document.getElementById('omp-pin-help-text')
+        var elOmpPinHelpList = document.getElementById('omp-pin-help-list')
         var elBtnOmpClearPin = document.getElementById('btn-omp-clear-pin')
         var elBtnOmpRefresh = document.getElementById('btn-omp-refresh')
         var elOmpPinConfirm = document.getElementById('omp-pin-confirm')
@@ -872,6 +909,7 @@
         var elBtnAutoSwitchHelp = document.getElementById('btn-auto-switch-help')
         var elAutoSwitchHelpBox = document.getElementById('auto-switch-help-box')
         var elAutoSwitchHelpText = document.getElementById('auto-switch-help-text')
+        var elAutoSwitchHelpList = document.getElementById('auto-switch-help-list')
         var elSyncConfirm = document.getElementById('sync-confirm')
         var elSyncConfirmText = document.getElementById('sync-confirm-text')
 
@@ -887,6 +925,7 @@
         }
         var pendingPinEmail = null
         var autoSwitchHelpOpen = false
+        var ompPinHelpOpen = false
         var elBtnSyncGo = document.getElementById('btn-sync-go')
         var elBtnSyncCancel = document.getElementById('btn-sync-cancel')
         var elSyncBanner = document.getElementById('sync-banner')
@@ -972,8 +1011,8 @@
           document.title = zh ? 'Antigravity & OMP 额度' : 'Antigravity & OMP Usage'
           elPanelTitle.textContent = zh ? 'Antigravity & OMP 额度' : 'Antigravity & OMP Usage'
           applyViewTab(zh)
-          elBtnRefreshAll.textContent = zh ? '检测全部' : 'Check All'
-          elBtnSyncOrca.textContent = zh ? '同步账号' : 'Sync Accounts'
+          elBtnRefreshAll.textContent = zh ? '刷新全部额度' : 'Refresh All'
+          elBtnSyncOrca.textContent = zh ? '重新录令牌' : 'Re-capture Tokens'
           elSyncConfirmText.textContent = zh
             ? '将依次短暂切换 Orca 已保存的 Antigravity 账号捕获令牌，完成后自动切回原当前号，再通过隔离沙箱检测全部账号状态与额度。同步期间请勿新开 agy 会话。'
             : 'Temporarily switches saved Orca Antigravity accounts to capture tokens, restores your active account, then checks all accounts in isolated sandboxes. Avoid starting new agy sessions during sync.'
@@ -1396,33 +1435,42 @@
           var refreshAllPrimary = uncapturedOrcaCount === 0 && authorizedCount > 0
           elBtnRefreshAll.disabled = globalBusy || authorizedCount === 0
           elBtnRefreshAll.className = 'btn-xs' + (refreshAllPrimary ? ' btn-primary' : '') + (syncing.running && syncing.kind === 'refresh-all' ? ' is-loading' : '')
+          elBtnRefreshAll.textContent = zh ? '刷新全部额度' : 'Refresh All'
           elBtnRefreshAll.title =
             authorizedCount === 0
               ? zh
-                ? '请先点击「同步账号」捕获令牌'
-                : 'Click Sync Accounts first to capture tokens'
+                ? '请先点击「补录令牌」捕获各账号令牌'
+                : 'Capture tokens first before refreshing all accounts'
               : zh
-                ? '通过隔离沙箱检测全部已同步账号状态与额度（不切换当前号）'
-                : 'Check status and quota of all synced accounts in isolated sandboxes'
+                ? '在隔离沙箱静默刷新全部已录令牌账号的额度（不切换当前登录号）'
+                : 'Silently refresh all tokenized accounts in isolated sandboxes without switching active login'
 
           elBtnSyncOrca.disabled = globalBusy || accounts.length === 0
           elBtnSyncOrca.className =
             'btn-xs' +
-            (uncapturedOrcaCount > 0 ? ' btn-primary' : '') +
+            (uncapturedOrcaCount > 0 ? ' btn-primary' : ' btn-ghost') +
             (syncing.running && syncing.kind === 'sync-orca' ? ' is-loading' : '')
           elBtnSyncOrca.textContent =
             uncapturedOrcaCount > 0
-              ? (zh ? '同步账号 (' : 'Sync Accounts (') + uncapturedOrcaCount + ')'
+              ? (zh ? '补录 ' + uncapturedOrcaCount + ' 个令牌' : 'Capture ' + uncapturedOrcaCount + ' Tokens')
               : zh
-                ? '同步账号'
-                : 'Sync Accounts'
-          elBtnSyncOrca.title = zh
-            ? '为未同步的 Orca 账号捕获令牌并检测全部状态'
-            : 'Capture tokens for saved Orca accounts and check all accounts'
+                ? '重新录令牌'
+                : 'Re-capture Tokens'
+          elBtnSyncOrca.title =
+            uncapturedOrcaCount > 0
+              ? zh
+                ? '有 ' +
+                  uncapturedOrcaCount +
+                  ' 个账号尚未录入令牌；点击后会短暂切换全局号读取钥匙串并自动切回原号'
+                : uncapturedOrcaCount +
+                  ' account(s) have no saved token yet; temporarily switches accounts to capture tokens and restores your active login'
+              : zh
+                ? '所有账号已录令牌，平时点「刷新全部额度」即可；仅在令牌失效或新增账号时重录（会短暂切号）'
+                : 'All tokens saved. Use Refresh All for daily checks; only re-capture if tokens expire or you add accounts (temporarily switches login)'
 
           var strategyLabels = zh
-            ? { gemini: '策略：仅 Gemini', opus: '策略：Opus 耗尽', either: '策略：Gemini/Opus' }
-            : { gemini: 'Gemini only', opus: 'Opus exhausted', either: 'Gemini or Opus' }
+            ? { gemini: '策略：仅 Gemini', opus: '策略：Opus 耗尽', either: '策略：Gemini / Opus' }
+            : { gemini: 'Gemini only', opus: 'Opus exhausted', either: 'Gemini / Opus' }
           if (elStrategySelect && elStrategySelect.options) {
             for (var sIdx = 0; sIdx < elStrategySelect.options.length; sIdx += 1) {
               var opt = elStrategySelect.options[sIdx]
@@ -1432,23 +1480,32 @@
             }
           }
           var autoSwitchShortTip = zh
-            ? '自动切号：开启后，当当前账号的所选额度达到 ' +
+            ? '自动切号（阈值 ' +
               autoSwitchThreshold +
-              '% 或遇到封禁/不可用时，自动切换到切号池中余量最充裕的备用账号（点击 ? 查看详细说明）。'
-            : 'Auto-switch: when enabled, automatically switches to the healthiest pooled account once selected quota reaches ' +
+              '%）：按所选策略在额度耗尽或账号异常时自动切到备用号。点击 ? 查看 3 种策略详解。'
+            : 'Auto-switch (threshold ' +
               autoSwitchThreshold +
-              '% or the active account is blocked (click ? for details).'
-          var autoSwitchFullHelp = zh
-            ? '自动切号说明：开启后，每轮检测发现当前账号的「' +
-              strategyLabels[autoSwitchStrategy] +
-              '」已用达到 ' +
+              '%): automatically switches to a healthy pooled account on exhaustion or block. Click ? for all 3 strategies.'
+          var autoSwitchSummary = zh
+            ? '触发条件：当前账号达到 ' +
               autoSwitchThreshold +
-              '%（或账号被限/封禁）时，插件会自动切换到切号池里余量最充裕的备用号；右侧下拉框可切策略，每张账号卡片上的「参与切号 / 不切」可单独控池。若你已启用 Orca 原生自动切号，可按需关闭本开关避免重复切换。'
-            : 'How Auto-switch works: when enabled, polling automatically switches to the healthiest account in your switch pool once ' +
-              strategyLabels[autoSwitchStrategy] +
-              ' reaches ' +
+              '% 已用，或遇到封禁 / 地区不支持 / 登出时自动切号（默认优先避开 5h ≥ 90% 的号，余量相近时优先消耗更快重置或更快到期的号）：'
+            : 'Triggers when the active account reaches ' +
               autoSwitchThreshold +
-              '% (or the active account is blocked). Use the strategy dropdown to choose Gemini/Opus and click each account pill to include/exclude it. Orca also supports native auto-switching, so keep this off if you prefer Orca native switching.'
+              '% used, or is blocked/signed out (avoids 5h ≥ 90% accounts and prefers sooner reset/expiry when similar):'
+          var autoSwitchBullets = zh
+            ? [
+                ['仅 Gemini（默认）', '仅看 Gemini 5h/周额度，Claude/GPT 用完不切；切到 Gemini 余量最高的备用号。'],
+                ['Opus 耗尽', '仅看 Claude/GPT（3p）5h/周额度，Gemini 用完不切；切到 Claude/GPT 余量最高的备用号。'],
+                ['Gemini / Opus', '两边任意一个耗尽即切；优先切到两边都有余量的备用号。'],
+                ['控池与原生切号', '每张账号卡上的「参与切号 / 不切」可单独控池；若已开 Orca 原生切号，可按需关掉本开关。']
+              ]
+            : [
+                ['Gemini only (default)', 'Watches Gemini 5h/weekly only; ignores Claude/GPT and picks the highest Gemini headroom.'],
+                ['Opus exhausted', 'Watches Claude/GPT (3p) 5h/weekly only; ignores Gemini and picks the highest Claude/GPT headroom.'],
+                ['Gemini / Opus', 'Switches when either bucket hits threshold; prefers accounts with headroom on both buckets.'],
+                ['Pool & Orca native', 'Use each account card pill to include/exclude from pool. Keep off if you prefer Orca native auto-switch.']
+              ]
 
           if (elAutoSwitchLabel) {
             setTextIfChanged(elAutoSwitchLabel, zh ? '自动切号' : 'Auto-switch')
@@ -1465,9 +1522,12 @@
             elBtnAutoSwitchHelp.title = autoSwitchShortTip
             elBtnAutoSwitchHelp.setAttribute('aria-expanded', autoSwitchHelpOpen ? 'true' : 'false')
           }
-          if (elAutoSwitchHelpBox && elAutoSwitchHelpText) {
+          if (elAutoSwitchHelpBox && elAutoSwitchHelpText && elAutoSwitchHelpList) {
             elAutoSwitchHelpBox.hidden = !autoSwitchHelpOpen
-            setTextIfChanged(elAutoSwitchHelpText, autoSwitchFullHelp)
+            if (autoSwitchHelpOpen) {
+              setTextIfChanged(elAutoSwitchHelpText, autoSwitchSummary)
+              renderHelpList(elAutoSwitchHelpList, autoSwitchBullets)
+            }
           }
           if (elStrategySelect) {
             elStrategySelect.hidden = !autoSwitchEnabled
@@ -1830,6 +1890,38 @@
             setTextIfChanged(elOmpModePill, zh ? '自动轮询' : 'Auto balance')
             elBtnOmpClearPin.hidden = true
           }
+          var ompPinShortTip = zh
+            ? 'OMP 钉住说明：默认在全部 Ultra 号间自动轮询；钉住单号会把 neon / carbon / hydrogen 全部优先路由到该号。点击 ? 查看说明。'
+            : 'OMP Pinning: auto-balances across all Ultra accounts by default; pinning forces neon/carbon/hydrogen to prefer one account. Click ? for details.'
+          if (elBtnOmpPinHelp) {
+            elBtnOmpPinHelp.title = ompPinShortTip
+            elBtnOmpPinHelp.setAttribute('aria-expanded', ompPinHelpOpen ? 'true' : 'false')
+          }
+          if (elOmpPinHelpBox && elOmpPinHelpText && elOmpPinHelpList) {
+            elOmpPinHelpBox.hidden = !ompPinHelpOpen
+            if (ompPinHelpOpen) {
+              setTextIfChanged(
+                elOmpPinHelpText,
+                zh
+                  ? 'OMP 账号调度与「钉住」功能说明：'
+                  : 'How OMP balancing and pinning work:'
+              )
+              renderHelpList(
+                elOmpPinHelpList,
+                zh
+                  ? [
+                      ['自动轮询（默认推荐）', '由 omp 在所有可用 Ultra 账号间自动分摊请求，防止单号撞 429 限额。'],
+                      ['钉住单号（priority=100）', '写入官方 auth.accountPolicies 策略，属 provider 级全局生效——neon / carbon / hydrogen 都会优先落到该单号。'],
+                      ['使用提醒', '适合临时消耗快到期或余量充裕的账号；用完请及时点「取消钉住」或「恢复轮询」，避免单号耗尽。']
+                    ]
+                  : [
+                      ['Auto balance (default)', 'OMP distributes requests across all healthy Ultra accounts to avoid hitting 429 limits on one account.'],
+                      ['Pin account (priority=100)', 'Writes auth.accountPolicies at the provider level — neon, carbon, and hydrogen all prefer the pinned account.'],
+                      ['Best practice', 'Useful for burning down an expiring or fresh account; unpin when done to resume multi-account balancing.']
+                    ]
+              )
+            }
+          }
           elBtnOmpRefresh.disabled = ompBusy
           elBtnOmpRefresh.textContent = omp && omp.refreshing ? (zh ? '刷新中…' : 'Refreshing…') : zh ? '刷新 OMP' : 'Refresh OMP'
 
@@ -2105,6 +2197,18 @@
           if (latest) render(latest)
         }
 
+        function renderHelpList(listEl, items) {
+          listEl.replaceChildren()
+          for (var i = 0; i < items.length; i += 1) {
+            var li = document.createElement('li')
+            var strong = document.createElement('strong')
+            strong.textContent = items[i][0] + '：'
+            var textNode = document.createTextNode(items[i][1])
+            li.append(strong, textNode)
+            listEl.append(li)
+          }
+        }
+
         function formatPctValue(value) {
           if (typeof value !== 'number' || !Number.isFinite(value)) return '--'
           return Number.isInteger(value) ? String(value) : value.toFixed(1)
@@ -2136,6 +2240,12 @@
         if (elBtnAutoSwitchHelp) {
           elBtnAutoSwitchHelp.addEventListener('click', function () {
             autoSwitchHelpOpen = !autoSwitchHelpOpen
+            if (latest) render(latest)
+          })
+        }
+        if (elBtnOmpPinHelp) {
+          elBtnOmpPinHelp.addEventListener('click', function () {
+            ompPinHelpOpen = !ompPinHelpOpen
             if (latest) render(latest)
           })
         }
