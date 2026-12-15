@@ -548,6 +548,171 @@
         font-size: 11px;
         font-variant-numeric: tabular-nums;
       }
+      .segmented {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: 3px;
+        padding: 3px;
+        margin-bottom: 10px;
+        border-radius: 9px;
+        border: 1px solid var(--mp-line);
+        background: var(--mp-pill);
+      }
+      .seg-btn {
+        border: 0;
+        background: transparent;
+        color: var(--mp-muted);
+        border-radius: 6px;
+        padding: 4px 8px;
+        font-size: 11.5px;
+        font-weight: 500;
+        text-align: center;
+      }
+      .seg-btn:hover:not(:disabled) {
+        background: transparent;
+        color: var(--mp-fg);
+      }
+      .seg-btn.is-active {
+        background: var(--mp-card);
+        color: var(--mp-fg);
+        box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+      }
+      .section-block[hidden] {
+        display: none;
+      }
+      .section-block + .section-block {
+        margin-top: 14px;
+        padding-top: 12px;
+        border-top: 1px solid var(--mp-line);
+      }
+      .section-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        margin-bottom: 8px;
+      }
+      .section-title-group {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        min-width: 0;
+        flex-wrap: wrap;
+      }
+      .section-title {
+        font-size: 12px;
+        font-weight: 600;
+        color: var(--mp-fg);
+      }
+      .section-actions {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        flex-shrink: 0;
+      }
+      .switch-control {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        padding: 2px 6px 2px 8px;
+        border-radius: 7px;
+        border: 1px solid var(--mp-line);
+        background: var(--mp-card);
+        color: var(--mp-fg-2);
+        font-size: 11px;
+        font-weight: 500;
+        flex-shrink: 0;
+      }
+      .switch-label {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        cursor: pointer;
+        user-select: none;
+      }
+      .switch-input {
+        position: relative;
+        appearance: none;
+        -webkit-appearance: none;
+        width: 26px;
+        height: 15px;
+        margin: 0;
+        border-radius: 999px;
+        background: var(--mp-line);
+        cursor: pointer;
+        transition: background 140ms ease;
+        flex-shrink: 0;
+      }
+      .switch-input::after {
+        content: '';
+        position: absolute;
+        top: 2px;
+        left: 2px;
+        width: 11px;
+        height: 11px;
+        border-radius: 50%;
+        background: #ffffff;
+        box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
+        transition: transform 140ms ease;
+      }
+      .switch-input:checked {
+        background: var(--mp-green);
+      }
+      .switch-input:checked::after {
+        transform: translateX(11px);
+      }
+      .switch-input:disabled {
+        opacity: 0.5;
+        cursor: default;
+      }
+      .help-icon-btn {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        width: 16px;
+        height: 16px;
+        padding: 0;
+        border-radius: 50%;
+        border: 1px solid var(--mp-line);
+        background: var(--mp-pill);
+        color: var(--mp-muted);
+        font-size: 10px;
+        font-weight: 700;
+        line-height: 1;
+      }
+      .help-icon-btn:hover:not(:disabled),
+      .help-icon-btn[aria-expanded='true'] {
+        background: var(--mp-accent-soft);
+        border-color: color-mix(in srgb, var(--mp-accent) 40%, var(--mp-line));
+        color: var(--mp-accent);
+      }
+      .pill.pinned {
+        color: var(--mp-amber);
+        background: var(--mp-amber-soft);
+      }
+      .pill.danger {
+        color: var(--mp-red);
+        background: var(--mp-red-soft);
+      }
+      .pill.ok {
+        color: var(--mp-green);
+        background: var(--mp-green-soft);
+      }
+      .omp-index {
+        font-size: 11px;
+        font-weight: 600;
+        color: var(--mp-muted);
+        font-variant-numeric: tabular-nums;
+        flex-shrink: 0;
+      }
+      .omp-models {
+        font-size: 10.5px;
+        color: var(--mp-muted);
+        font-variant-numeric: tabular-nums;
+      }
+      .account.is-pinned {
+        border-color: color-mix(in srgb, var(--mp-amber) 45%, var(--mp-line));
+      }
     </style>
   </head>
   <body>
@@ -567,60 +732,112 @@
       <select id="source-select" class="source-select" aria-label="Data source"></select>
     </div>
 
-    <div id="toolbar" class="toolbar">
-      <button id="btn-refresh-all" type="button" class="btn-xs btn-primary">Check All</button>
-      <button id="btn-sync-orca" type="button" class="btn-xs">Sync Accounts</button>
-      <span class="toolbar-spacer"></span>
-      <select id="strategy-select" class="strategy-select" aria-label="Auto-switch strategy" hidden>
-        <option value="gemini">Gemini only</option>
-        <option value="opus">Opus exhausted</option>
-        <option value="either">Gemini / Opus</option>
-      </select>
-      <span id="auto-switch-chip" class="pill auto-on" hidden>Auto-switch ON</span>
-    </div>
-
-    <div id="sync-confirm" class="confirm-box" hidden>
-      <div id="sync-confirm-text" class="confirm-text">
-        Temporarily switches saved Orca Antigravity accounts to capture tokens, restores your active account, then checks all accounts in isolated sandboxes. Avoid starting new agy sessions during sync.
-      </div>
-      <div class="confirm-actions">
-        <button id="btn-sync-go" type="button" class="btn-xs btn-primary">Start Sync</button>
-        <button id="btn-sync-cancel" type="button" class="btn-xs btn-ghost">Cancel</button>
-      </div>
-    </div>
-
-    <div id="sync-banner" class="banner info" hidden>
-      <div id="sync-banner-text"></div>
-    </div>
-
-    <div id="meta-drawer" class="drawer" hidden>
-      <div class="drawer-head">
-        <span id="meta-title" class="drawer-title">Plan & Expiry</span>
-        <button id="btn-meta-cancel" type="button" class="btn-xs btn-ghost">Cancel</button>
-      </div>
-      <div class="preset-row" id="meta-presets">
-        <button type="button" class="btn-xs" data-plan="Ultra 20x">Ultra 20x</button>
-        <button id="preset-ultra-family" type="button" class="btn-xs" data-plan="Ultra 20x（家庭组）">Ultra 20x (Family)</button>
-        <button type="button" class="btn-xs" data-plan="Ultra 5x">Ultra 5x</button>
-        <button type="button" class="btn-xs" data-plan="Pro">Pro</button>
-        <button type="button" class="btn-xs" data-plan="Free">Free</button>
-      </div>
-      <div class="input-row">
-        <input id="meta-plan" type="text" placeholder="Plan (e.g. Ultra 20x / Ultra 5x / Pro)" autocomplete="off" />
-        <input id="meta-expiry" type="date" aria-label="Expiry date" />
-      </div>
-      <div class="drawer-actions">
-        <button id="btn-meta-save" type="button" class="btn-xs btn-primary">Save</button>
-        <button id="btn-meta-reset" type="button" class="btn-xs btn-ghost" hidden>Reset to CSV</button>
-      </div>
-      <div id="meta-error" class="drawer-error" hidden></div>
+    <div id="view-tabs" class="segmented" role="tablist" aria-label="Quota view">
+      <button type="button" class="seg-btn is-active" data-tab="all" role="tab" aria-selected="true">All</button>
+      <button type="button" class="seg-btn" data-tab="agy" role="tab" aria-selected="false">Antigravity</button>
+      <button type="button" class="seg-btn" data-tab="omp" role="tab" aria-selected="false">OMP</button>
     </div>
 
     <div id="banner" class="banner" hidden>
       <div id="banner-text"></div>
     </div>
 
-    <div id="rows" class="rows"></div>
+    <div id="agy-section" class="section-block">
+      <div id="agy-section-head" class="section-head">
+        <div class="section-title-group">
+          <span class="section-title">Antigravity</span>
+        </div>
+      </div>
+
+      <div id="toolbar" class="toolbar">
+        <button id="btn-refresh-all" type="button" class="btn-xs btn-primary">Check All</button>
+        <button id="btn-sync-orca" type="button" class="btn-xs">Sync Accounts</button>
+        <span class="toolbar-spacer"></span>
+        <select id="strategy-select" class="strategy-select" aria-label="Auto-switch strategy" hidden>
+          <option value="gemini">Gemini only</option>
+          <option value="opus">Opus exhausted</option>
+          <option value="either">Gemini / Opus</option>
+        </select>
+        <div id="auto-switch-control" class="switch-control">
+          <label class="switch-label" for="auto-switch-toggle">
+            <span id="auto-switch-label">Auto-switch</span>
+            <input id="auto-switch-toggle" class="switch-input" type="checkbox" role="switch" aria-checked="false" />
+          </label>
+          <button id="btn-auto-switch-help" type="button" class="help-icon-btn" aria-expanded="false" aria-label="Auto-switch help">?</button>
+        </div>
+      </div>
+
+      <div id="auto-switch-help-box" class="confirm-box" hidden>
+        <div id="auto-switch-help-text" class="confirm-text"></div>
+      </div>
+
+      <div id="sync-confirm" class="confirm-box" hidden>
+        <div id="sync-confirm-text" class="confirm-text">
+          Temporarily switches saved Orca Antigravity accounts to capture tokens, restores your active account, then checks all accounts in isolated sandboxes. Avoid starting new agy sessions during sync.
+        </div>
+        <div class="confirm-actions">
+          <button id="btn-sync-go" type="button" class="btn-xs btn-primary">Start Sync</button>
+          <button id="btn-sync-cancel" type="button" class="btn-xs btn-ghost">Cancel</button>
+        </div>
+      </div>
+
+      <div id="sync-banner" class="banner info" hidden>
+        <div id="sync-banner-text"></div>
+      </div>
+
+      <div id="meta-drawer" class="drawer" hidden>
+        <div class="drawer-head">
+          <span id="meta-title" class="drawer-title">Plan & Expiry</span>
+          <button id="btn-meta-cancel" type="button" class="btn-xs btn-ghost">Cancel</button>
+        </div>
+        <div class="preset-row" id="meta-presets">
+          <button type="button" class="btn-xs" data-plan="Ultra 20x">Ultra 20x</button>
+          <button id="preset-ultra-family" type="button" class="btn-xs" data-plan="Ultra 20x（家庭组）">Ultra 20x (Family)</button>
+          <button type="button" class="btn-xs" data-plan="Ultra 5x">Ultra 5x</button>
+          <button type="button" class="btn-xs" data-plan="Pro">Pro</button>
+          <button type="button" class="btn-xs" data-plan="Free">Free</button>
+        </div>
+        <div class="input-row">
+          <input id="meta-plan" type="text" placeholder="Plan (e.g. Ultra 20x / Ultra 5x / Pro)" autocomplete="off" />
+          <input id="meta-expiry" type="date" aria-label="Expiry date" />
+        </div>
+        <div class="drawer-actions">
+          <button id="btn-meta-save" type="button" class="btn-xs btn-primary">Save</button>
+          <button id="btn-meta-reset" type="button" class="btn-xs btn-ghost" hidden>Reset to CSV</button>
+        </div>
+        <div id="meta-error" class="drawer-error" hidden></div>
+      </div>
+
+      <div id="rows" class="rows"></div>
+    </div>
+
+    <div id="omp-section" class="section-block">
+      <div class="section-head">
+        <div class="section-title-group">
+          <span class="section-title">OMP · Ultra</span>
+          <span id="omp-mode-pill" class="pill ok">Auto</span>
+        </div>
+        <div class="section-actions">
+          <button id="btn-omp-clear-pin" type="button" class="btn-xs btn-ghost" hidden>Unpin</button>
+          <button id="btn-omp-refresh" type="button" class="btn-xs">Refresh OMP</button>
+        </div>
+      </div>
+
+      <div id="omp-pin-confirm" class="confirm-box" hidden>
+        <div id="omp-pin-confirm-text" class="confirm-text"></div>
+        <div class="confirm-actions">
+          <button id="btn-omp-pin-go" type="button" class="btn-xs btn-primary">Confirm Pin</button>
+          <button id="btn-omp-pin-cancel" type="button" class="btn-xs btn-ghost">Cancel</button>
+        </div>
+      </div>
+
+      <div id="omp-error-banner" class="banner" hidden>
+        <div id="omp-error-text"></div>
+      </div>
+
+      <div id="omp-rows" class="rows"></div>
+    </div>
+
     <div id="meta" class="meta"></div>
 
     <script>
@@ -632,12 +849,44 @@
         var elSourceDot = document.getElementById('source-dot')
         var elSourceLabel = document.getElementById('source-label')
         var elSourceSelect = document.getElementById('source-select')
+        var elViewTabs = document.getElementById('view-tabs')
+        var elAgySection = document.getElementById('agy-section')
+        var elAgySectionHead = document.getElementById('agy-section-head')
+        var elOmpSection = document.getElementById('omp-section')
+        var elOmpModePill = document.getElementById('omp-mode-pill')
+        var elBtnOmpClearPin = document.getElementById('btn-omp-clear-pin')
+        var elBtnOmpRefresh = document.getElementById('btn-omp-refresh')
+        var elOmpPinConfirm = document.getElementById('omp-pin-confirm')
+        var elOmpPinConfirmText = document.getElementById('omp-pin-confirm-text')
+        var elBtnOmpPinGo = document.getElementById('btn-omp-pin-go')
+        var elBtnOmpPinCancel = document.getElementById('btn-omp-pin-cancel')
+        var elOmpErrorBanner = document.getElementById('omp-error-banner')
+        var elOmpErrorText = document.getElementById('omp-error-text')
+        var elOmpRows = document.getElementById('omp-rows')
         var elBtnRefreshAll = document.getElementById('btn-refresh-all')
         var elBtnSyncOrca = document.getElementById('btn-sync-orca')
         var elStrategySelect = document.getElementById('strategy-select')
-        var elAutoSwitchChip = document.getElementById('auto-switch-chip')
+        var elAutoSwitchControl = document.getElementById('auto-switch-control')
+        var elAutoSwitchLabel = document.getElementById('auto-switch-label')
+        var elAutoSwitchToggle = document.getElementById('auto-switch-toggle')
+        var elBtnAutoSwitchHelp = document.getElementById('btn-auto-switch-help')
+        var elAutoSwitchHelpBox = document.getElementById('auto-switch-help-box')
+        var elAutoSwitchHelpText = document.getElementById('auto-switch-help-text')
         var elSyncConfirm = document.getElementById('sync-confirm')
         var elSyncConfirmText = document.getElementById('sync-confirm-text')
+
+        var VIEW_TAB_STORAGE_KEY = 'antigravity-usage:viewTab'
+        var activeTab = 'all'
+        try {
+          var savedTab = window.localStorage && window.localStorage.getItem(VIEW_TAB_STORAGE_KEY)
+          if (savedTab === 'all' || savedTab === 'agy' || savedTab === 'omp') {
+            activeTab = savedTab
+          }
+        } catch (e) {
+          // Ignore storage restrictions.
+        }
+        var pendingPinEmail = null
+        var autoSwitchHelpOpen = false
         var elBtnSyncGo = document.getElementById('btn-sync-go')
         var elBtnSyncCancel = document.getElementById('btn-sync-cancel')
         var elSyncBanner = document.getElementById('sync-banner')
@@ -720,8 +969,9 @@
         function applyStaticLocale() {
           var zh = isZh()
           document.documentElement.lang = zh ? 'zh-CN' : 'en'
-          document.title = zh ? 'Antigravity 额度' : 'Antigravity Usage'
-          elPanelTitle.textContent = zh ? 'Antigravity 额度' : 'Antigravity Usage'
+          document.title = zh ? 'Antigravity & OMP 额度' : 'Antigravity & OMP Usage'
+          elPanelTitle.textContent = zh ? 'Antigravity & OMP 额度' : 'Antigravity & OMP Usage'
+          applyViewTab(zh)
           elBtnRefreshAll.textContent = zh ? '检测全部' : 'Check All'
           elBtnSyncOrca.textContent = zh ? '同步账号' : 'Sync Accounts'
           elSyncConfirmText.textContent = zh
@@ -943,7 +1193,9 @@
           name.className = 'row-label'
           name.textContent = localizeWindowLabel(windowRow)
           var value = document.createElement('span')
-          value.textContent = isZh() ? windowRow.usedPct + '% 已用' : windowRow.usedPct + '% used'
+          value.textContent = isZh()
+            ? formatPctValue(windowRow.usedPct) + '% 已用'
+            : formatPctValue(windowRow.usedPct) + '% used'
           head.append(name, value)
 
           var track = document.createElement('div')
@@ -1108,6 +1360,12 @@
             elUpdated.title = ''
           }
 
+          var zh = isZh()
+          applyViewTab(zh)
+          var omp = state && state.omp ? state.omp : null
+          var ompAccounts = omp && Array.isArray(omp.accounts) ? omp.accounts : []
+          var ompBusy = Boolean(omp && (omp.refreshing || omp.pinningEmail))
+
           var localSwitching = pendingSwitch.followActive === true
           var batchOrSwitchBusy = syncing.running === true || switchingAccountId !== null || localSwitching
           var globalBusy = busy || batchOrSwitchBusy
@@ -1126,8 +1384,14 @@
             }
           }
 
-          elRefresh.disabled = globalBusy
-          elRefresh.textContent = busy ? (zh ? '刷新中…' : 'Refreshing…') : zh ? '刷新' : 'Refresh'
+          elRefresh.disabled = activeTab === 'omp' ? ompBusy : globalBusy
+          elRefresh.textContent = (activeTab === 'omp' ? ompBusy : busy)
+            ? zh
+              ? '刷新中…'
+              : 'Refreshing…'
+            : zh
+              ? '刷新'
+              : 'Refresh'
 
           var refreshAllPrimary = uncapturedOrcaCount === 0 && authorizedCount > 0
           elBtnRefreshAll.disabled = globalBusy || authorizedCount === 0
@@ -1167,33 +1431,51 @@
               }
             }
           }
-          if (autoSwitchEnabled) {
-            elAutoSwitchChip.hidden = false
-            elAutoSwitchChip.textContent = zh ? '自动切号已开' : 'Auto-switch ON'
-            elAutoSwitchChip.title = zh
-              ? '已在插件设置中开启自动切号（' +
-                strategyLabels[autoSwitchStrategy] +
-                '，阈值 ' +
-                autoSwitchThreshold +
-                '%）。可在 Settings → Plugins → Antigravity Usage 关闭。'
-              : 'Auto-switch is enabled (' +
-                strategyLabels[autoSwitchStrategy] +
-                ', threshold ' +
-                autoSwitchThreshold +
-                '%). Disable it in Settings → Plugins → Antigravity Usage.'
-            if (elStrategySelect) {
-              elStrategySelect.hidden = false
-              elStrategySelect.disabled = globalBusy
-              elStrategySelect.value = autoSwitchStrategy
-              elStrategySelect.title = zh
-                ? '自动切号策略：默认仅看 Gemini 额度；也可切换为 Opus (Claude/GPT) 额度耗尽时切号。'
-                : 'Auto-switch strategy: defaults to Gemini quota only; can also switch when Opus (Claude/GPT) quota is exhausted.'
-            }
-          } else {
-            elAutoSwitchChip.hidden = true
-            if (elStrategySelect) {
-              elStrategySelect.hidden = true
-            }
+          var autoSwitchShortTip = zh
+            ? '自动切号：开启后，当当前账号的所选额度达到 ' +
+              autoSwitchThreshold +
+              '% 或遇到封禁/不可用时，自动切换到切号池中余量最充裕的备用账号（点击 ? 查看详细说明）。'
+            : 'Auto-switch: when enabled, automatically switches to the healthiest pooled account once selected quota reaches ' +
+              autoSwitchThreshold +
+              '% or the active account is blocked (click ? for details).'
+          var autoSwitchFullHelp = zh
+            ? '自动切号说明：开启后，每轮检测发现当前账号的「' +
+              strategyLabels[autoSwitchStrategy] +
+              '」已用达到 ' +
+              autoSwitchThreshold +
+              '%（或账号被限/封禁）时，插件会自动切换到切号池里余量最充裕的备用号；右侧下拉框可切策略，每张账号卡片上的「参与切号 / 不切」可单独控池。若你已启用 Orca 原生自动切号，可按需关闭本开关避免重复切换。'
+            : 'How Auto-switch works: when enabled, polling automatically switches to the healthiest account in your switch pool once ' +
+              strategyLabels[autoSwitchStrategy] +
+              ' reaches ' +
+              autoSwitchThreshold +
+              '% (or the active account is blocked). Use the strategy dropdown to choose Gemini/Opus and click each account pill to include/exclude it. Orca also supports native auto-switching, so keep this off if you prefer Orca native switching.'
+
+          if (elAutoSwitchLabel) {
+            setTextIfChanged(elAutoSwitchLabel, zh ? '自动切号' : 'Auto-switch')
+          }
+          if (elAutoSwitchControl) {
+            elAutoSwitchControl.title = autoSwitchShortTip
+          }
+          if (elAutoSwitchToggle) {
+            elAutoSwitchToggle.checked = autoSwitchEnabled
+            elAutoSwitchToggle.setAttribute('aria-checked', autoSwitchEnabled ? 'true' : 'false')
+            elAutoSwitchToggle.disabled = globalBusy
+          }
+          if (elBtnAutoSwitchHelp) {
+            elBtnAutoSwitchHelp.title = autoSwitchShortTip
+            elBtnAutoSwitchHelp.setAttribute('aria-expanded', autoSwitchHelpOpen ? 'true' : 'false')
+          }
+          if (elAutoSwitchHelpBox && elAutoSwitchHelpText) {
+            elAutoSwitchHelpBox.hidden = !autoSwitchHelpOpen
+            setTextIfChanged(elAutoSwitchHelpText, autoSwitchFullHelp)
+          }
+          if (elStrategySelect) {
+            elStrategySelect.hidden = !autoSwitchEnabled
+            elStrategySelect.disabled = globalBusy
+            elStrategySelect.value = autoSwitchStrategy
+            elStrategySelect.title = zh
+              ? '自动切号策略：默认仅看 Gemini 额度；也可切换为 Opus (Claude/GPT) 额度耗尽时切号。'
+              : 'Auto-switch strategy: defaults to Gemini quota only; can also switch when Opus (Claude/GPT) quota is exhausted.'
           }
 
           if (syncing.running && syncing.message) {
@@ -1536,10 +1818,213 @@
             }
           }
 
+          if (omp && omp.pinnedEmail) {
+            setClassIfChanged(elOmpModePill, 'pill pinned')
+            setTextIfChanged(elOmpModePill, zh ? '已钉住' : 'Pinned')
+            elBtnOmpClearPin.hidden = false
+            elBtnOmpClearPin.disabled = ompBusy
+            elBtnOmpClearPin.textContent =
+              omp.pinningEmail === '__clear__' ? (zh ? '恢复中…' : 'Unpinning…') : zh ? '恢复轮询' : 'Unpin'
+          } else {
+            setClassIfChanged(elOmpModePill, 'pill ok')
+            setTextIfChanged(elOmpModePill, zh ? '自动轮询' : 'Auto balance')
+            elBtnOmpClearPin.hidden = true
+          }
+          elBtnOmpRefresh.disabled = ompBusy
+          elBtnOmpRefresh.textContent = omp && omp.refreshing ? (zh ? '刷新中…' : 'Refreshing…') : zh ? '刷新 OMP' : 'Refresh OMP'
+
+          if (pendingPinEmail) {
+            elOmpPinConfirm.hidden = false
+            elOmpPinConfirmText.textContent = zh
+              ? '钉住 ' +
+                pendingPinEmail +
+                ' 后，auth.accountPolicies 为 provider 级全局生效（neon / carbon / hydrogen 均会优先落到该单号）。临时用完请及时点「恢复轮询」。'
+              : 'Pinning ' +
+                pendingPinEmail +
+                ' writes a provider-wide auth.accountPolicies rule (neon / carbon / hydrogen will all prefer this account). Unpin when done.'
+            elBtnOmpPinGo.textContent = zh ? '确认钉住' : 'Confirm Pin'
+            elBtnOmpPinCancel.textContent = zh ? '取消' : 'Cancel'
+            elBtnOmpPinGo.disabled = ompBusy
+          } else {
+            elOmpPinConfirm.hidden = true
+          }
+
+          if (omp && omp.lastError && omp.status !== 'ok') {
+            elOmpErrorBanner.hidden = false
+            elOmpErrorText.textContent = omp.lastError.message || (zh ? 'OMP 额度读取失败' : 'Failed to read OMP usage')
+          } else {
+            elOmpErrorBanner.hidden = true
+          }
+
+          elOmpRows.replaceChildren()
+          if (ompAccounts.length > 0) {
+            for (var o = 0; o < ompAccounts.length; o += 1) {
+              ;(function (acc) {
+                var card = document.createElement('section')
+                card.className = 'account' + (acc.pinned ? ' is-pinned' : '')
+
+                var head = document.createElement('div')
+                head.className = 'account-head'
+
+                var idBox = document.createElement('div')
+                idBox.className = 'account-id'
+                var idxSpan = document.createElement('span')
+                idxSpan.className = 'omp-index'
+                idxSpan.textContent = '#' + acc.index
+                var labelSpan = document.createElement('span')
+                labelSpan.className = 'account-label'
+                labelSpan.textContent = acc.email
+                labelSpan.title = acc.email
+                idBox.append(idxSpan, labelSpan)
+
+                if (acc.pinned) {
+                  var pinPill = document.createElement('span')
+                  pinPill.className = 'pill pinned'
+                  pinPill.textContent = zh ? '已钉住' : 'Pinned'
+                  idBox.append(pinPill)
+                }
+                if (acc.disabledCause) {
+                  var disPill = document.createElement('span')
+                  disPill.className = 'pill danger'
+                  disPill.textContent = zh ? '已禁用' : 'Disabled'
+                  idBox.append(disPill)
+                } else if (acc.exhausted) {
+                  var exhPill = document.createElement('span')
+                  exhPill.className = 'pill danger'
+                  exhPill.textContent = zh ? '已耗尽' : 'Exhausted'
+                  idBox.append(exhPill)
+                }
+                if (acc.plan) {
+                  var ompPlan = document.createElement('span')
+                  ompPlan.className = 'pill'
+                  ompPlan.style.color = 'var(--mp-fg-2)'
+                  ompPlan.style.background = 'var(--mp-pill)'
+                  ompPlan.textContent = acc.plan
+                  idBox.append(ompPlan)
+                }
+
+                var actions = document.createElement('div')
+                actions.className = 'account-actions'
+                var pinBtn = document.createElement('button')
+                pinBtn.type = 'button'
+                pinBtn.className = acc.pinned ? 'btn-xs btn-ghost' : 'btn-xs btn-primary'
+                if (acc.pinned) {
+                  pinBtn.textContent =
+                    omp && omp.pinningEmail === '__clear__' ? (zh ? '取消中…' : 'Unpinning…') : zh ? '取消钉住' : 'Unpin'
+                  pinBtn.disabled = ompBusy
+                  pinBtn.addEventListener('click', function () {
+                    pendingPinEmail = null
+                    void runAction('omp.clearPin', {}, 25000)
+                  })
+                } else {
+                  pinBtn.textContent =
+                    omp && omp.pinningEmail === acc.email ? (zh ? '钉住中…' : 'Pinning…') : zh ? '钉住' : 'Pin'
+                  pinBtn.disabled = ompBusy
+                  pinBtn.addEventListener('click', function () {
+                    pendingPinEmail = acc.email
+                    if (latest) render(latest)
+                  })
+                }
+                actions.append(pinBtn)
+                head.append(idBox, actions)
+                card.append(head)
+
+                var ompExpiry = formatExpiryInfo(acc.expiresAt, acc.expiryNote, nowMs)
+                var modelSummary = []
+                if (Array.isArray(acc.limits)) {
+                  for (var li = 0; li < acc.limits.length; li += 1) {
+                    var mus = Array.isArray(acc.limits[li].modelUsages) ? acc.limits[li].modelUsages : []
+                    for (var mi = 0; mi < mus.length; mi += 1) {
+                      modelSummary.push(
+                        formatShortModelName(mus[mi].modelId) + ' ' + formatPctValue(mus[mi].usedPercentage) + '%'
+                      )
+                    }
+                  }
+                }
+                if (ompExpiry || modelSummary.length > 0) {
+                  var sub = document.createElement('div')
+                  sub.className = 'account-sub'
+                  if (ompExpiry) {
+                    var expSpan = document.createElement('span')
+                    expSpan.className = 'expiry-text' + (ompExpiry.tone ? ' ' + ompExpiry.tone : '')
+                    expSpan.textContent = ompExpiry.text
+                    expSpan.title = ompExpiry.full
+                    sub.append(expSpan)
+                  }
+                  if (ompExpiry && modelSummary.length > 0) {
+                    var dot = document.createElement('span')
+                    dot.textContent = '·'
+                    sub.append(dot)
+                  }
+                  if (modelSummary.length > 0) {
+                    var msSpan = document.createElement('span')
+                    msSpan.className = 'omp-models'
+                    msSpan.textContent = (zh ? '模型占比 ' : 'Models ') + modelSummary.join(' / ')
+                    sub.append(msSpan)
+                  }
+                  card.append(sub)
+                }
+
+                if (acc.disabledCause) {
+                  var disErr = document.createElement('div')
+                  disErr.className = 'account-error'
+                  disErr.textContent = acc.disabledCause
+                  card.append(disErr)
+                }
+
+                var limits = Array.isArray(acc.limits) ? acc.limits : []
+                if (limits.length > 0) {
+                  var limBox = document.createElement('div')
+                  limBox.className = 'account-windows'
+                  var isOmpStale = Boolean(omp && omp.status === 'stale')
+                  for (var k = 0; k < limits.length; k += 1) {
+                    var lim = limits[k]
+                    appendWindow(
+                      limBox,
+                      {
+                        id: lim.id,
+                        label: zh ? lim.label : lim.id === 'monthly' ? 'Monthly allowance' : lim.label,
+                        usedPct: lim.usedPct,
+                        resetsAt: lim.resetsAt
+                      },
+                      warn,
+                      nowMs,
+                      isOmpStale
+                    )
+                  }
+                  card.append(limBox)
+                } else {
+                  var noUsage = document.createElement('div')
+                  noUsage.className = 'unread'
+                  noUsage.textContent = zh ? '暂无月度读数' : 'No monthly usage reported'
+                  card.append(noUsage)
+                }
+
+                elOmpRows.append(card)
+              })(ompAccounts[o])
+            }
+          } else {
+            var emptyNote = document.createElement('div')
+            emptyNote.className = 'unread'
+            if (omp && omp.refreshing) {
+              emptyNote.textContent = zh ? '正在读取 OMP 额度…' : 'Reading OMP usage…'
+            } else if (omp && omp.status === 'no_binary') {
+              emptyNote.textContent = zh ? '未检测到本机 omp CLI' : 'omp CLI not found on this machine'
+            } else {
+              emptyNote.textContent = zh
+                ? '暂无 OMP Ultra 账号数据，点击「刷新 OMP」读取'
+                : 'No OMP Ultra accounts yet. Click Refresh OMP.'
+            }
+            elOmpRows.append(emptyNote)
+          }
+
           function syncFooterMeta(currentMs) {
             var metaParts = []
             if (accounts.length > 0) {
-              metaParts.push((zh ? '已检测 ' : 'Checked ') + cachedCount + '/' + accounts.length)
+              metaParts.push((zh ? 'Agy 已检 ' : 'Agy ') + cachedCount + '/' + accounts.length)
+            }
+            if (ompAccounts.length > 0) {
+              metaParts.push((zh ? 'OMP ' : 'OMP ') + ompAccounts.length + (zh ? ' 号' : ''))
             }
             if (issueCount > 0) {
               metaParts.push(zh ? '异常 ' + issueCount : issueCount + (issueCount === 1 ? ' issue' : ' issues'))
@@ -1589,12 +2074,96 @@
           }
         }
 
+        function applyViewTab(zh) {
+          var buttons = elViewTabs.querySelectorAll('.seg-btn')
+          var labels = {
+            all: zh ? '全部' : 'All',
+            agy: 'Antigravity',
+            omp: 'OMP'
+          }
+          for (var i = 0; i < buttons.length; i += 1) {
+            var tabKey = buttons[i].dataset.tab
+            var isCurrent = tabKey === activeTab
+            buttons[i].classList.toggle('is-active', isCurrent)
+            buttons[i].setAttribute('aria-selected', isCurrent ? 'true' : 'false')
+            if (labels[tabKey]) setTextIfChanged(buttons[i], labels[tabKey])
+          }
+          elAgySection.hidden = activeTab === 'omp'
+          elOmpSection.hidden = activeTab === 'agy'
+          elAgySectionHead.hidden = activeTab !== 'all'
+        }
+
+        function setViewTab(tab) {
+          if (tab !== 'all' && tab !== 'agy' && tab !== 'omp') return
+          activeTab = tab
+          try {
+            if (window.localStorage) window.localStorage.setItem(VIEW_TAB_STORAGE_KEY, tab)
+          } catch (e) {
+            // Ignore storage restrictions.
+          }
+          applyViewTab(isZh())
+          if (latest) render(latest)
+        }
+
+        function formatPctValue(value) {
+          if (typeof value !== 'number' || !Number.isFinite(value)) return '--'
+          return Number.isInteger(value) ? String(value) : value.toFixed(1)
+        }
+
+        function formatShortModelName(modelId) {
+          return String(modelId || '')
+            .replace(/^gemini-\d+(?:\.\d+)?-/i, '')
+            .replace(/^google-ai-ultra\//i, '')
+        }
+
+        elViewTabs.addEventListener('click', function (event) {
+          var btn = event.target && event.target.closest ? event.target.closest('.seg-btn') : null
+          if (btn && btn.dataset && btn.dataset.tab) {
+            setViewTab(btn.dataset.tab)
+          }
+        })
         elRefresh.addEventListener('click', function () {
-          void loadQuota('quota.refresh')
+          void loadQuota(activeTab === 'omp' ? 'omp.refresh' : 'quota.refresh')
         })
         elSourceSelect.addEventListener('change', function () {
           void runAction('source.select', { target: elSourceSelect.value }, 30000)
         })
+        if (elAutoSwitchToggle) {
+          elAutoSwitchToggle.addEventListener('change', function () {
+            void runAction('autoSwitch.setEnabled', { enabled: Boolean(elAutoSwitchToggle.checked) }, 25000)
+          })
+        }
+        if (elBtnAutoSwitchHelp) {
+          elBtnAutoSwitchHelp.addEventListener('click', function () {
+            autoSwitchHelpOpen = !autoSwitchHelpOpen
+            if (latest) render(latest)
+          })
+        }
+        if (elBtnOmpRefresh) {
+          elBtnOmpRefresh.addEventListener('click', function () {
+            void runAction('omp.refresh', {}, 30000)
+          })
+        }
+        if (elBtnOmpClearPin) {
+          elBtnOmpClearPin.addEventListener('click', function () {
+            pendingPinEmail = null
+            void runAction('omp.clearPin', {}, 25000)
+          })
+        }
+        if (elBtnOmpPinCancel) {
+          elBtnOmpPinCancel.addEventListener('click', function () {
+            pendingPinEmail = null
+            if (latest) render(latest)
+          })
+        }
+        if (elBtnOmpPinGo) {
+          elBtnOmpPinGo.addEventListener('click', function () {
+            if (!pendingPinEmail) return
+            var target = pendingPinEmail
+            pendingPinEmail = null
+            void runAction('omp.pin', { email: target }, 30000)
+          })
+        }
         if (elStrategySelect) {
           elStrategySelect.addEventListener('change', function () {
             void runAction('autoSwitch.setStrategy', { strategy: elStrategySelect.value }, 25000)

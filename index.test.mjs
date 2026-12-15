@@ -536,10 +536,10 @@ test('panel html inline script parses cleanly and obeys Orca panel shell constra
   assert.match(html, /account\.setMeta/)
   assert.match(html, /formatExpiryInfo/)
   assert.match(html, /refreshActiveBtn/)
-  assert.match(html, /auto-switch-chip/)
-  // Streamlined UI: auto-switch toggle, Switch Next, Check Reset, standalone Sign In, and per-card plan prompts removed
+  assert.match(html, /auto-switch-toggle/)
+  assert.match(html, /btn-auto-switch-help/)
+  // Streamlined UI: Switch Next, Check Reset, standalone Sign In, and per-card plan prompts removed
   assert.doesNotMatch(html, /btn-switch-next/)
-  assert.doesNotMatch(html, /btn-auto-switch/)
   assert.doesNotMatch(html, /btn-check-reset/)
   assert.doesNotMatch(html, /btn-auth-add/)
   assert.doesNotMatch(html, /标套餐\/到期/)
@@ -1021,7 +1021,7 @@ test('public release manifest and subscription defaults contain no private paths
   const manifest = JSON.parse(readFileSync(join(PLUGIN_DIR, 'orca-plugin.json'), 'utf8'))
   assert.equal(manifest.manifestVersion, 2)
   assert.equal(manifest.id, 'antigravity-usage')
-  assert.equal(manifest.version, '1.4.1')
+  assert.equal(manifest.version, '1.5.0')
   const autoSwitchSetting = manifest.contributes.settings.find((item) => item.key === 'autoSwitchEnabled')
   assert.equal(autoSwitchSetting?.default, false)
   const strategySetting = manifest.contributes.settings.find((item) => item.key === 'autoSwitchStrategy')
@@ -4860,4 +4860,101 @@ test('autoSwitchStrategy defaults to gemini and supports switching to opus or ei
   } finally {
     controller.dispose()
   }
+})
+
+test('panel auto-switch toggle persists via autoSwitchPanelOverride while keeping legacy override ignored, and OMP pin/clear works with <=256 tooltip', async () => {
+  const { OMP_PROVIDER, parseOmpAccountList, parseOmpUsageOutput } = await import('./omp.mjs')
+  const backing = { storage: new Map(), secrets: new Map() }
+  const orca = createFakeOrca({ autoSwitchEnabled: false }, backing)
+  let policies = []
+  const writeCalls = []
+  const listed = parseOmpAccountList('1. alpha@example.com\n2. beta@example.com\n')
+  const usage = parseOmpUsageOutput(
+    JSON.stringify({
+      generatedAt: 1797330680548,
+      reports: [
+        {
+          provider: OMP_PROVIDER,
+          limits: [
+            {
+              id: 'monthly',
+              label: 'Monthly allowance',
+              window: { id: 'monthly', resetsAt: 1798790400000 },
+              amount: { used: 45.7, limit: 100, remaining: 54.3 },
+              status: 'ok',
+              modelUsages: [{ modelId: 'gemini-4-neon', usedPercentage: 100 }]
+            }
+          ],
+          metadata: { email: 'alpha@example.com', accountId: 'acc-a' }
+        }
+      ],
+      accountsWithoutUsage: [{ provider: OMP_PROVIDER, email: 'beta@example.com', accountId: 'acc-b' }]
+    })
+  )
+
+  const controller = createAgyQuotaController(orca, {
+    hasLocalAgy: async () => true,
+    listPairedServers: () => [],
+    fetchQuota: async () => ({ windows: parseAgyUsageOutput(JSON_FIXTURE).windows }),
+    fetchRoster: async () => ({ accounts: [], activeAccountId: null }),
+    fetchOmpStatus: async () => ({ listed, usage, policies }),
+    writeOmpPin: async (targetEmail) => {
+      writeCalls.push(targetEmail)
+      policies = targetEmail ? [{ provider: OMP_PROVIDER, account: { email: targetEmail }, priority: 100 }] : []
+      return { ok: true, policies }
+    },
+    setInterval: () => ({ unref() {} }),
+    clearInterval: () => {}
+  })
+
+  await controller.loadConfig()
+  await controller.hydrateFromCache()
+  assert.equal(controller.getPublicState().autoSwitchEnabled, false)
+
+  const toggledOn = await controller.setAutoSwitchEnabled({ enabled: true })
+  assert.equal(toggledOn.autoSwitchEnabled, true)
+
+  const ompInitial = await controller.refreshOmp({ reason: 'startup' })
+  assert.equal(ompInitial.omp.accountCount, 2)
+  assert.equal(ompInitial.omp.accounts[0].limits[0].usedPct, 45.7)
+
+  const pinned = await controller.pinOmpAccount({ email: 'beta@example.com' })
+  assert.deepEqual(writeCalls, ['beta@example.com'])
+  assert.equal(pinned.omp.pinnedEmail, 'beta@example.com')
+
+  const cleared = await controller.clearOmpPin()
+  assert.deepEqual(writeCalls, ['beta@example.com', null])
+  assert.equal(cleared.omp.pinnedEmail, null)
+
+  assert.equal(orca.logs.some((line) => line.includes('@example.com')), false)
+  assert.equal(orca.statusUpdates.every((patch) => patch.tooltip.length <= 256), true)
+  controller.dispose()
+
+  // Restart preserves panel auto-switch override and OMP cache
+  const orca2 = createFakeOrca({ autoSwitchEnabled: false }, backing)
+  const controller2 = createAgyQuotaController(orca2, {
+    hasLocalAgy: async () => true,
+    listPairedServers: () => [],
+    fetchRoster: async () => ({ accounts: [], activeAccountId: null }),
+    fetchOmpStatus: async () => ({ listed: [], usage: null, policies: [] }),
+    setInterval: () => ({ unref() {} }),
+    clearInterval: () => {}
+  })
+  await controller2.loadConfig()
+  const hydrated = await controller2.hydrateFromCache()
+  assert.equal(hydrated.autoSwitchEnabled, true)
+  assert.equal(hydrated.omp.accountCount, 2)
+  controller2.dispose()
+})
+
+test('panel HTML includes auto-switch toggle + help button, view tabs, and OMP pin controls', () => {
+  const html = readFileSync(join(PLUGIN_DIR, 'panel', 'index.html'), 'utf8')
+  assert.equal(html.includes('id="auto-switch-toggle"'), true)
+  assert.equal(html.includes('id="btn-auto-switch-help"'), true)
+  assert.equal(html.includes('id="auto-switch-help-box"'), true)
+  assert.equal(html.includes('id="view-tabs"'), true)
+  assert.equal(html.includes('id="omp-section"'), true)
+  assert.equal(html.includes('omp.pin'), true)
+  assert.equal(html.includes('omp.clearPin'), true)
+  assert.equal(html.includes('autoSwitch.setEnabled'), true)
 })

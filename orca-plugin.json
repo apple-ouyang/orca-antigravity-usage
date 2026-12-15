@@ -4,8 +4,8 @@
   "execution": "trusted-worker",
   "id": "antigravity-usage",
   "name": "Antigravity Usage",
-  "version": "1.4.1",
-  "description": "Monitor Antigravity (agy CLI) quota and account health across all accounts in Orca with manual account switching and optional opt-in auto-switch.",
+  "version": "1.5.0",
+  "description": "Monitor Antigravity (agy CLI) and OMP (Google AI Ultra) quota and account health in Orca with manual/auto switching and OMP account pinning.",
   "author": {
     "name": "apple-ouyang",
     "url": "https://github.com/apple-ouyang"
@@ -49,7 +49,7 @@
     "panels": [
       {
         "id": "agy-quota-panel",
-        "title": "Antigravity Usage",
+        "title": "Antigravity & OMP Usage",
         "icon": "gauge",
         "entry": "panel/index.html"
       }
