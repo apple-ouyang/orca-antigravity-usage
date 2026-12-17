@@ -530,6 +530,14 @@
         color: var(--mp-red);
         background: var(--mp-red-soft);
       }
+      .pill.paused {
+        color: var(--mp-muted);
+        background: var(--mp-pill);
+        border: 1px solid var(--mp-line);
+      }
+      .account.is-paused {
+        opacity: 0.88;
+      }
       .pill.official-error {
         color: var(--mp-amber);
         background: var(--mp-amber-soft);
@@ -800,7 +808,7 @@
 
       <div id="sync-confirm" class="confirm-box" hidden>
         <div id="sync-confirm-text" class="confirm-text">
-          Temporarily switches saved Orca Antigravity accounts to capture tokens, restores your active account, then checks all accounts in isolated sandboxes. Avoid starting new agy sessions during sync.
+          Captures tokens only for saved Orca accounts that do not have one yet, restores your active account, then checks just those new tokens in isolated sandboxes. The current account's quota is left unchanged. Avoid starting new agy sessions during sync.
         </div>
         <div class="confirm-actions">
           <button id="btn-sync-go" type="button" class="btn-xs btn-primary">Start Sync</button>
@@ -1014,8 +1022,8 @@
           elBtnRefreshAll.textContent = zh ? '刷新全部额度' : 'Refresh All'
           elBtnSyncOrca.textContent = zh ? '重新录令牌' : 'Re-capture Tokens'
           elSyncConfirmText.textContent = zh
-            ? '将依次短暂切换 Orca 已保存的 Antigravity 账号捕获令牌，完成后自动切回原当前号，再通过隔离沙箱检测全部账号状态与额度。同步期间请勿新开 agy 会话。'
-            : 'Temporarily switches saved Orca Antigravity accounts to capture tokens, restores your active account, then checks all accounts in isolated sandboxes. Avoid starting new agy sessions during sync.'
+            ? '只给还没有令牌的账号短暂切号并补录，然后切回当前号。只在隔离沙箱里刷新刚补录的号，不改当前号已有额度。同步期间请勿新开 agy 会话。'
+            : 'Captures tokens only for accounts that do not have one yet, restores the current account, then sandbox-checks only those new tokens. The current account quota stays as it is. Avoid starting new agy sessions during sync.'
           elBtnSyncGo.textContent = zh ? '开始同步' : 'Start Sync'
           elBtnSyncCancel.textContent = zh ? '取消' : 'Cancel'
           elBtnMetaCancel.textContent = zh ? '取消' : 'Cancel'
@@ -1461,12 +1469,12 @@
               ? zh
                 ? '有 ' +
                   uncapturedOrcaCount +
-                  ' 个账号尚未录入令牌；点击后会短暂切换全局号读取钥匙串并自动切回原号'
+                  ' 个账号尚未录入令牌。只会短暂切到这些号补录，切回后只在沙箱里刷新它们，不重读当前号已有额度。'
                 : uncapturedOrcaCount +
-                  ' account(s) have no saved token yet; temporarily switches accounts to capture tokens and restores your active login'
+                  ' account(s) have no saved token. Only those accounts are switched for capture, then sandbox-refreshed. The current account quota is not re-read.'
               : zh
-                ? '所有账号已录令牌，平时点「刷新全部额度」即可；仅在令牌失效或新增账号时重录（会短暂切号）'
-                : 'All tokens saved. Use Refresh All for daily checks; only re-capture if tokens expire or you add accounts (temporarily switches login)'
+                ? '只补录还没有令牌的号，并只刷新这些号。当前号额度不会被重读。'
+                : 'Captures only accounts missing a token, then refreshes only those. The current account quota is not re-read.'
 
           var strategyLabels = zh
             ? { gemini: '策略：仅 Gemini', opus: '策略：Opus 耗尽', either: '策略：Gemini / Opus' }
@@ -1597,6 +1605,7 @@
                   (tosOff ? ' is-tos-disabled' : '') +
                   (accountBlocked ? ' is-account-blocked' : '') +
                   (officialErr ? ' is-official-error' : '') +
+                  (account.paused ? ' is-paused' : '') +
                   (cardBusy ? ' is-busy' : '')
 
                 var accountHead = document.createElement('div')
@@ -1630,6 +1639,16 @@
                   accountIdBox.append(statusPill)
                 }
 
+                if (account.paused === true) {
+                  var pausedPill = document.createElement('span')
+                  pausedPill.className = 'pill paused'
+                  pausedPill.textContent = zh ? '已暂停' : 'Paused'
+                  pausedPill.title = zh
+                    ? 'Orca 已暂停该账号的原生自动切号；插件切号池与刷新全部会跳过它'
+                    : 'Paused in Orca native auto-switch; skipped by this plugin switch pool and Refresh All'
+                  accountIdBox.append(pausedPill)
+                }
+
                 if (account.active) {
                   var activePill = document.createElement('span')
                   activePill.className = 'pill'
@@ -1637,7 +1656,7 @@
                   accountIdBox.append(activePill)
                 }
 
-                if (autoSwitchEnabled && account.origin !== 'local') {
+                if (autoSwitchEnabled && account.origin !== 'local' && account.paused !== true) {
                   var inPool = account.inSwitchPool !== false
                   var poolBtn = document.createElement('button')
                   poolBtn.type = 'button'
@@ -1855,8 +1874,8 @@
                       ? '未读取 · 点击「刷新」检测状态与额度'
                       : 'Not loaded · click Refresh to check'
                     : zh
-                      ? '未读取 · 点击顶部「同步账号」检测'
-                      : 'Not loaded · click Sync Accounts above'
+                      ? '未读取 · 点击顶部「补录令牌」'
+                      : 'Not loaded · click Capture Tokens above'
                   section.append(note)
                 } else {
                   var accountRows = document.createElement('div')

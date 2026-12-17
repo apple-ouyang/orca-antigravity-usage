@@ -19,6 +19,7 @@ import {
   sanitizeStoredOmpCache,
   writeOmpPinPolicy
 } from './omp.mjs'
+import { collectStalePluginAccountIds, readOrcaPausedAntigravityIds } from './orca-host-state.mjs'
 import { isAmbiguousUltraPlan, loadSubscriptionLedger, sanitizeAccountMeta } from './subscriptions.mjs'
 import { invokeRemoteAntigravityAction, listPairedOrcaServers, resolveTargetServer } from './remote-bridge.mjs'
 import {
@@ -692,6 +693,7 @@ export function mergeAccountsWithCache(roster, activeWindows, options = {}) {
   const ledger = options.ledger ?? null
   const credentialIds = new Set(options.credentialIds ?? cache.credentialAccountIds ?? [])
   const switchPoolDisabledIds = new Set(options.switchPoolDisabledIds ?? cache.switchPoolDisabledIds ?? [])
+  const pausedAccountIds = new Set(options.pausedAccountIds ?? [])
   const refreshingIds = new Set(options.refreshingIds ?? [])
   const activeUpdatedAt = options.activeUpdatedAt ?? null
   const activeStatus = options.activeStatus ?? 'ok'
@@ -741,7 +743,8 @@ export function mergeAccountsWithCache(roster, activeWindows, options = {}) {
         updatedAt: activeUpdatedAt ?? fallbackCached?.updatedAt ?? null,
         lastError: activeStatus === 'ok' ? null : activeError ?? fallbackCached?.lastError ?? null,
         hasCredential: credentialIds.has('current'),
-        inSwitchPool: !switchPoolDisabledIds.has('current'),
+        paused: pausedAccountIds.has('current'),
+        inSwitchPool: !switchPoolDisabledIds.has('current') && !pausedAccountIds.has('current'),
         recommendedSwitch: false,
         refreshing: refreshingIds.has('current'),
         ...meta
@@ -756,7 +759,8 @@ export function mergeAccountsWithCache(roster, activeWindows, options = {}) {
     const isRefreshing = refreshingIds.has(account.id)
     const hasCredential = credentialIds.has(account.id)
     const origin = account.origin ?? 'orca'
-    const inSwitchPool = origin !== 'local' && !switchPoolDisabledIds.has(account.id)
+    const paused = origin !== 'local' && pausedAccountIds.has(account.id)
+    const inSwitchPool = origin !== 'local' && !switchPoolDisabledIds.has(account.id) && !paused
     const meta = resolveAccountMetaFields(
       { ...account, email: account.email ?? cached?.email ?? null },
       cache,
@@ -786,6 +790,7 @@ export function mergeAccountsWithCache(roster, activeWindows, options = {}) {
         updatedAt,
         lastError: visibleAccountError(activeStatus, activeError, cached?.lastError),
         hasCredential,
+        paused,
         inSwitchPool,
         recommendedSwitch: false,
         refreshing: isRefreshing,
@@ -814,6 +819,7 @@ export function mergeAccountsWithCache(roster, activeWindows, options = {}) {
       updatedAt: cached?.updatedAt ?? null,
       lastError: cached?.lastError ?? null,
       hasCredential,
+      paused,
       inSwitchPool,
       recommendedSwitch: false,
       refreshing: isRefreshing,
@@ -1435,6 +1441,7 @@ export function createAgyQuotaController(orca, options = {}) {
   const fetchQuotaWithCredential =
     options.fetchQuotaWithCredential ?? ((credentialContents) => readAgyQuotaWithCredential(credentialContents, options))
   const fetchRoster = options.fetchRoster ?? (async () => ({ accounts: [], activeAccountId: null, selectedAccountId: null, currentAccount: null }))
+  const fetchPausedAccountIds = options.fetchPausedAccountIds ?? (async () => [])
   const readHostCredential = options.readNativeCredential ?? (() => readNativeHostCredential(options))
   const selectOrcaAccount =
     options.selectOrcaAccount ??
@@ -1558,6 +1565,7 @@ export function createAgyQuotaController(orca, options = {}) {
   let remoteSyncTimer = null
   let remoteBusyTimer = null
   let lastRoster = { accounts: [], activeAccountId: null, selectedAccountId: null, currentAccount: null }
+  let lastPausedIds = []
   let state = { status: 'idle', windows: null, accounts: null, accountCount: 0, cachedCount: 0, updatedAt: null, lastError: null, omp: null }
   let ompState = {
     status: 'idle',
@@ -1824,10 +1832,12 @@ export function createAgyQuotaController(orca, options = {}) {
     return value
   }
 
-  async function deleteCredential(accountId) {
+  async function deleteCredential(accountId, { persist = true } = {}) {
     await hostCallSafe('secrets.delete', { key: secretKeyForAccount(accountId) })
     cache.credentialAccountIds = cache.credentialAccountIds.filter((id) => id !== accountId)
-    await persistCache()
+    if (persist) {
+      await persistCache()
+    }
   }
 
   function rebuildAccounts() {
@@ -1842,6 +1852,7 @@ export function createAgyQuotaController(orca, options = {}) {
       ledger,
       credentialIds: cache.credentialAccountIds,
       switchPoolDisabledIds: cache.switchPoolDisabledIds,
+      pausedAccountIds: lastPausedIds,
       refreshingIds,
       activeUpdatedAt: state.updatedAt,
       activeStatus: state.status,
@@ -1869,7 +1880,8 @@ export function createAgyQuotaController(orca, options = {}) {
       updatedAt: account.updatedAt ?? null,
       lastError: account.lastError ? { ...account.lastError } : null,
       hasCredential: account.hasCredential === true,
-      inSwitchPool: account.inSwitchPool !== false && (account.origin ?? 'orca') !== 'local',
+      paused: account.paused === true,
+      inSwitchPool: account.inSwitchPool !== false && (account.origin ?? 'orca') !== 'local' && account.paused !== true,
       recommendedSwitch: account.recommendedSwitch === true,
       refreshing: account.refreshing === true,
       plan: account.plan ?? null,
@@ -2460,13 +2472,65 @@ export function createAgyQuotaController(orca, options = {}) {
     return changed
   }
 
+  async function refreshPausedAccountIds() {
+    try {
+      const ids = await fetchPausedAccountIds()
+      if (Array.isArray(ids)) {
+        lastPausedIds = [...new Set(ids.filter((id) => typeof id === 'string' && id.trim()).map((id) => id.trim()))]
+      }
+    } catch {
+      // Keep the last successful pause list if Orca settings cannot be read.
+    }
+  }
+
+  async function pruneDeletedOrcaAccounts() {
+    const staleIds = collectStalePluginAccountIds({
+      liveAccountIds: (lastRoster.accounts ?? []).map((account) => account.id),
+      extraAccountIds: (cache.extraAccounts ?? []).map((item) => item.id),
+      cachedIds: [
+        ...Object.keys(cache.accounts ?? {}),
+        ...Object.keys(cache.accountMeta ?? {}),
+        ...(cache.credentialAccountIds ?? []),
+        ...(cache.switchPoolDisabledIds ?? []),
+        ...(cache.quotaNotifiedAccountIds ?? []),
+        ...Object.keys(cache.blockClearedAtByAccountId ?? {})
+      ]
+    })
+    if (staleIds.length === 0) {
+      return false
+    }
+    const stale = new Set(staleIds)
+    for (const id of stale) {
+      delete cache.accounts[id]
+      delete cache.accountMeta[id]
+      if (cache.blockClearedAtByAccountId) {
+        delete cache.blockClearedAtByAccountId[id]
+      }
+      await deleteCredential(id, { persist: false })
+    }
+    cache.switchPoolDisabledIds = (cache.switchPoolDisabledIds ?? []).filter((id) => !stale.has(id))
+    cache.quotaNotifiedAccountIds = (cache.quotaNotifiedAccountIds ?? []).filter((id) => !stale.has(id))
+    if (typeof cache.tosNotifiedFor === 'string' && stale.has(cache.tosNotifiedFor)) {
+      cache.tosNotifiedFor = null
+    }
+    return true
+  }
+
+  async function loadHostRoster() {
+    lastRoster = await fetchRoster()
+    await refreshPausedAccountIds()
+    const migrated = migrateExtraAccountsIntoRoster()
+    const pruned = await pruneDeletedOrcaAccounts()
+    if (migrated || pruned) {
+      await persistCache()
+    }
+    return lastRoster
+  }
+
   async function hydrateFromCache() {
     await loadCache()
     try {
-      lastRoster = await fetchRoster()
-      if (migrateExtraAccountsIntoRoster()) {
-        await persistCache()
-      }
+      await loadHostRoster()
     } catch {
       // Roster is optional at hydrate time.
     }
@@ -2569,16 +2633,15 @@ export function createAgyQuotaController(orca, options = {}) {
       let rosterBefore = lastRoster
       let rosterBeforeLive = false
       try {
-        rosterBefore = await fetchRoster()
+        await loadHostRoster()
         rosterBeforeLive = true
       } catch {
-        rosterBefore = lastRoster
+        // Keep last known roster.
       }
       if (disposed) {
         return getPublicState()
       }
-      lastRoster = rosterBefore
-      migrateExtraAccountsIntoRoster()
+      rosterBefore = lastRoster
       let active = lastRoster.accounts.find((account) => account.active) ?? lastRoster.accounts[0] ?? {
         id: 'current',
         label: '当前登录',
@@ -2619,7 +2682,8 @@ export function createAgyQuotaController(orca, options = {}) {
         if (hasSavedOrcaAccounts && rosterBeforeLive) {
           let rosterAfter = null
           try {
-            rosterAfter = await fetchRoster()
+            await loadHostRoster()
+            rosterAfter = lastRoster
           } catch {
             rosterAfter = null
           }
@@ -2636,8 +2700,6 @@ export function createAgyQuotaController(orca, options = {}) {
               (active.id !== 'current' &&
                 driftAfter.nativeActiveAccountId !== null &&
                 driftAfter.nativeActiveAccountId !== active.id)
-            lastRoster = rosterAfter
-            migrateExtraAccountsIntoRoster()
             active = lastRoster.accounts.find((account) => account.active) ?? active
             if (nativeChangedMidFetch) {
               nativeVerified = false
@@ -2778,7 +2840,7 @@ export function createAgyQuotaController(orca, options = {}) {
     return inFlightRefresh
   }
 
-  async function refreshAccount(accountId) {
+  async function refreshAccount(accountId, opts = {}) {
     await loadCache()
     const source = await resolveDataSource()
     if (source.mode === 'remote') {
@@ -2792,7 +2854,7 @@ export function createAgyQuotaController(orca, options = {}) {
     if (!target) {
       throw makeSafeError('not_found', '找不到该账号')
     }
-    if (target.active) {
+    if (target.active && opts.sandboxOnly !== true) {
       return refresh({ reason: 'account-refresh' })
     }
     if (refreshingIds.has(accountId)) {
@@ -2800,7 +2862,7 @@ export function createAgyQuotaController(orca, options = {}) {
     }
     const credential = await loadCredential(accountId)
     if (!credential) {
-      updateCachedAccountError(target, 'no_credential', '未保存令牌，请点顶部「同步账号」')
+      updateCachedAccountError(target, 'no_credential', '未保存令牌，请点顶部「补录令牌」')
       await persistCache()
       rebuildAccounts()
       postStateToPanels()
@@ -2853,6 +2915,12 @@ export function createAgyQuotaController(orca, options = {}) {
         }
       }
       updateCachedAccountQuota(target, windows, attemptIso, sticky)
+      if (target.active) {
+        state.status = 'ok'
+        state.windows = windows.map((window) => ({ ...window }))
+        state.updatedAt = attemptIso
+        state.lastError = sticky
+      }
       await persistCache()
       orca.log(`[agy-usage-status] sandbox refreshed account (${accountId.slice(0, 8)}): windows=${windows.length}`)
     } catch (error) {
@@ -2884,8 +2952,7 @@ export function createAgyQuotaController(orca, options = {}) {
       return proxyRemoteAction('account.captureCurrent')
     }
     try {
-      lastRoster = await fetchRoster()
-      migrateExtraAccountsIntoRoster()
+      await loadHostRoster()
     } catch {
       // Keep last known roster.
     }
@@ -2908,7 +2975,7 @@ export function createAgyQuotaController(orca, options = {}) {
   async function runBatchRefreshAll() {
     await loadCache()
     const accounts = rebuildAccounts()
-    const targets = accounts.filter((account) => !account.active && account.hasCredential)
+    const targets = accounts.filter((account) => !account.active && account.hasCredential && account.paused !== true)
     const total = 1 + targets.length
     syncing = { running: true, kind: 'refresh-all', done: 0, total, message: `正在刷新当前账号 (1/${total})…`, error: null }
     postStateToPanels()
@@ -2973,8 +3040,7 @@ export function createAgyQuotaController(orca, options = {}) {
   async function runSyncAllFromOrca(opts = {}) {
     await loadCache()
     const forceRecapture = opts.forceRecapture === true
-    lastRoster = await fetchRoster()
-    migrateExtraAccountsIntoRoster()
+    await loadHostRoster()
     const rosterAccounts = lastRoster.accounts ?? []
     if (rosterAccounts.length === 0) {
       syncing = { running: false, kind: null, done: 0, total: 0, message: null, error: 'Orca 账号列表里暂无已保存的 Antigravity 账号' }
@@ -2983,21 +3049,28 @@ export function createAgyQuotaController(orca, options = {}) {
     }
     const originalAccountId = lastRoster.activeAccountId ?? lastRoster.selectedAccountId ?? rosterAccounts[0]?.id ?? null
     const active = rosterAccounts.find((account) => account.id === originalAccountId) ?? rosterAccounts[0]
-    const needCapture = rosterAccounts.filter((account) => forceRecapture || !cache.credentialAccountIds.includes(account.id))
+    const pausedSet = new Set(lastPausedIds)
+    const needCapture = rosterAccounts.filter((account) => {
+      if (pausedSet.has(account.id) && account.id !== active?.id) {
+        return false
+      }
+      return forceRecapture || !cache.credentialAccountIds.includes(account.id)
+    })
 
     const totalCapture = needCapture.length
     syncing = {
       running: true,
       kind: 'sync-orca',
       done: 0,
-      total: totalCapture || rosterAccounts.length,
-      message: totalCapture > 0 ? `正在捕获已保存账号令牌 (0/${totalCapture})…` : '已全部持有令牌，开始刷新额度…',
+      total: totalCapture,
+      message: totalCapture > 0 ? `正在捕获已保存账号令牌 (0/${totalCapture})…` : '已全部持有令牌，无需补录',
       error: null
     }
     postStateToPanels()
 
     let switchedAway = false
     let capturedCount = 0
+    const capturedIds = []
     try {
       // 1. Capture active account first without switching, verifying Keychain has not drifted.
       if (active && (forceRecapture || !cache.credentialAccountIds.includes(active.id))) {
@@ -3014,6 +3087,7 @@ export function createAgyQuotaController(orca, options = {}) {
           }
           if (cred && !credentialConflictsWithAccount(cred, active) && (matchCredentialToAccount(cred, [active]) || (!active.subject && !active.email))) {
             await saveCredential(active.id, cred.contents)
+            capturedIds.push(active.id)
             capturedCount += 1
           } else if (cred) {
             updateCachedAccountError(active, 'identity_mismatch', '读取到的凭证身份与目标账号不一致，已跳过')
@@ -3056,6 +3130,7 @@ export function createAgyQuotaController(orca, options = {}) {
             const matched = matchCredentialToAccount(cred, [account])
             if (matched || (!account.subject && !account.email)) {
               await saveCredential(account.id, cred.contents)
+              capturedIds.push(account.id)
               capturedCount += 1
             } else {
               updateCachedAccountError(account, 'identity_mismatch', '读取到的凭证身份与目标账号不一致，已跳过')
@@ -3082,42 +3157,45 @@ export function createAgyQuotaController(orca, options = {}) {
         postStateToPanels()
         try {
           await selectOrcaAccount(originalAccountId)
-          lastRoster = await fetchRoster()
+          await loadHostRoster()
         } catch {
           orca.log('[agy-usage-status] failed to restore original account after sync')
         }
       }
     }
 
-    // 3. Now refresh all authorized accounts safely in isolated sandboxes (without touching active login).
+    // 3. Sandbox-refresh only the accounts captured in this run.
+    // Never call native agy here: the keychain can still belong to the last switched account
+    // and would overwrite the current account's quota.
     try {
-      const accounts = rebuildAccounts()
-      const nonActiveAuthorized = accounts.filter((account) => !account.active && account.hasCredential)
-      const refreshTotal = 1 + nonActiveAuthorized.length
+      const refreshIds = capturedIds.filter((id) => !pausedSet.has(id) || id === originalAccountId)
+      const refreshTotal = refreshIds.length
       syncing = {
         running: true,
         kind: 'sync-orca',
         done: 0,
         total: refreshTotal,
-        message: `原账号已恢复，正在刷新额度 (1/${refreshTotal})…`,
+        message:
+          refreshTotal > 0
+            ? `原账号已恢复，正在沙箱刷新刚补录的账号 (0/${refreshTotal})…`
+            : '原账号已恢复，没有新补录的账号需要刷新',
         error: null
       }
       postStateToPanels()
-      await refresh({ reason: 'sync-orca' })
-      let refreshed = 1
-      for (const account of nonActiveAuthorized) {
+      let refreshed = 0
+      for (const accountId of refreshIds) {
         if (disposed) break
         syncing = {
           running: true,
           kind: 'sync-orca',
           done: refreshed,
           total: refreshTotal,
-          message: `正在沙箱刷新第 ${refreshed + 1}/${refreshTotal} 个账号…`,
+          message: `正在沙箱刷新刚补录的账号 (${refreshed + 1}/${refreshTotal})…`,
           error: null
         }
         postStateToPanels()
         await sleep(batchStaggerMs)
-        await refreshAccount(account.id)
+        await refreshAccount(accountId, { sandboxOnly: true })
         refreshed += 1
       }
       syncing = { running: false, kind: null, done: 0, total: 0, message: null, error: null }
@@ -3194,8 +3272,7 @@ export function createAgyQuotaController(orca, options = {}) {
     await loadCache()
     const result = await authManager.submit(sessionId, code)
     try {
-      lastRoster = await fetchRoster()
-      migrateExtraAccountsIntoRoster()
+      await loadHostRoster()
     } catch {
       // Keep last known roster.
     }
@@ -3255,8 +3332,7 @@ export function createAgyQuotaController(orca, options = {}) {
     try {
       await selectOrcaAccount(accountId)
       try {
-        lastRoster = await fetchRoster()
-        migrateExtraAccountsIntoRoster()
+        await loadHostRoster()
       } catch {
         lastRoster = {
           ...lastRoster,
@@ -4080,7 +4156,11 @@ let activeController = null
 let activeDisposables = []
 
 export default async function activate(orca, options = {}) {
-  activeController = createAgyQuotaController(orca, { fetchRoster: () => listAntigravityAccounts(), ...options })
+  activeController = createAgyQuotaController(orca, {
+    fetchRoster: () => listAntigravityAccounts(),
+    fetchPausedAccountIds: readOrcaPausedAntigravityIds,
+    ...options
+  })
   activeDisposables = [
     orca.commands.register('refresh', (args) => {
       if (args && typeof args === 'object' && args.remoteRpc === true) {
