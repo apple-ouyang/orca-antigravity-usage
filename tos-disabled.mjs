@@ -18,6 +18,10 @@ const OFFICIAL_API_ERROR_PATTERN =
   /(?:PERMISSION_DENIED|FAILED_PRECONDITION|UNAUTHENTICATED|RESOURCE_EXHAUSTED|INVALID_ARGUMENT|ABORTED)\s*\(code\s*\d+\)\s*:\s*(.+)|transport error\s*\([^)]+\)\s*:\s*(.+)|Validation failed:\s*(.+)/i
 const OFFICIAL_CLI_ERROR_LINE_PATTERN =
   /^(?:error|fatal|failed|denied|unauthorized|forbidden)\b[:\s-]*(.+)/i
+const TRANSIENT_AGY_TRANSPORT_PATTERN =
+  /\bEOF\b|TLS handshake timeout|context deadline exceeded|connection reset(?: by peer)?|connection refused|(?:^|[\s:])i\/o timeout|Client\.Timeout|network is unreachable|no such host|http2: client connection (?:lost|closed)|use of closed network connection/i
+const REAL_ACCOUNT_STATUS_PATTERN =
+  /PERMISSION_DENIED|FAILED_PRECONDITION|UNAUTHENTICATED|RESOURCE_EXHAUSTED|INVALID_ARGUMENT|\bABORTED\b/
 const NOISE_LINE_PATTERN =
   /^(?:usage:|try\b|run\b|press\b|opening\b|listening\b|loading\b|starting\b|warning:\s*debugger|node:|at\s+)/i
 const LINE_STAMP = /\b[IWEF](\d{2})(\d{2})\s+(\d{2}):(\d{2}):(\d{2})/
@@ -53,6 +57,27 @@ const NON_FATAL_AICODE_FALLBACK_PATTERN =
 /** True when a log line or diagnostic is a non-fatal AICode shadow/CCPA fallback warning. */
 export function isNonFatalAiCodeFallbackText(text) {
   return NON_FATAL_AICODE_FALLBACK_PATTERN.test(String(text ?? ''))
+}
+
+/**
+ * True for a transport blip (EOF, TLS timeout, connection reset).
+ * A real account or API status in the same text still wins.
+ */
+export function isTransientAgyTransportError(text) {
+  const raw = String(text ?? '')
+  if (!TRANSIENT_AGY_TRANSPORT_PATTERN.test(raw)) {
+    return false
+  }
+  if (
+    TOS_DISABLED_PATTERN.test(raw) ||
+    REGION_UNSUPPORTED_PATTERN.test(raw) ||
+    VERIFICATION_REQUIRED_PATTERN.test(raw) ||
+    ACCOUNT_INELIGIBLE_PATTERN.test(raw) ||
+    REAL_ACCOUNT_STATUS_PATTERN.test(raw)
+  ) {
+    return false
+  }
+  return true
 }
 
 const LOG_AUTH_EMAIL_PATTERN =
@@ -201,22 +226,25 @@ export function classifyOfficialAgyError(text, options = {}) {
       rawMessage: sanitizeOfficialErrorText(detail)
     }
   }
+  if (isTransientAgyTransportError(blob)) {
+    return null
+  }
   const detail = extractOfficialDetailFromText(blob)
-  if (detail) {
+  if (detail && !isTransientAgyTransportError(detail)) {
     return {
       kind: 'official_error',
       message: detail,
       rawMessage: detail
     }
   }
-  if (options.allowFallbackText === true) {
+  if (options.allowFallbackText === true && !isTransientAgyTransportError(blob)) {
     const fallbackLines = blob
       .split(/\r?\n/)
       .map((line) => line.replace(GLOG_PREFIX_PATTERN, '').trim())
       .filter((line) => line && !line.startsWith('{') && !line.startsWith('}') && !NOISE_LINE_PATTERN.test(line))
     if (fallbackLines.length > 0) {
       const clean = sanitizeOfficialErrorText(fallbackLines[0])
-      if (clean.length >= 6) {
+      if (clean.length >= 6 && !isTransientAgyTransportError(clean)) {
         return {
           kind: 'official_error',
           message: clean,
@@ -375,7 +403,7 @@ export function latestOfficialErrorFromLog(fileName, text, options = {}) {
     }
     const stripped = line.replace(GLOG_PREFIX_PATTERN, '').trim()
     // Ignore transient network handshake / EOF retries so they don't overwrite real account blocks.
-    if (/TLS handshake timeout|context deadline exceeded|EOF$/i.test(stripped)) {
+    if (isTransientAgyTransportError(stripped)) {
       continue
     }
     const classified = classifyOfficialAgyError(stripped)

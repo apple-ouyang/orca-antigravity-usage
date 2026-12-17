@@ -51,6 +51,7 @@ import {
   isPersistentAccountBlock,
   isTosDisabled,
   isTosDisabledText,
+  isTransientAgyTransportError,
   requiresProbeToClearBlock
 } from './tos-disabled.mjs'
 
@@ -62,6 +63,7 @@ export const STORAGE_REMOTE_PREF_KEY = 'remoteSourcePrefV1'
 export const SECRET_CREDENTIAL_PREFIX = 'cred:'
 const REMOTE_SYNC_POLL_MS = 60_000
 const REMOTE_BUSY_POLL_MS = 2_500
+const ROSTER_SYNC_INTERVAL_MS = 30_000
 const FETCH_TIMEOUT_MS = 25_000
 const MAX_OUTPUT_BYTES = 512 * 1024
 const AGY_STDIO = ['ignore', 'pipe', 'pipe']
@@ -294,6 +296,9 @@ export function parseAgyUsageOutput(stdout, stderr = '') {
   if (envelope && typeof envelope.num_turns === 'number' && envelope.num_turns > 0) {
     return { kind: 'prompt' }
   }
+  if (isTransientAgyTransportError(`${out}\n${err}`)) {
+    return { kind: 'transient' }
+  }
   const fallbackOfficial =
     classified ?? classifyOfficialAgyError(err.trim().length > 0 ? err : out, { allowFallbackText: err.trim().length > 0 })
   if (fallbackOfficial) {
@@ -517,6 +522,10 @@ function sanitizeLastGlobalReset(raw) {
   }
 }
 
+function isTransientQuotaFailure(kind, message) {
+  return kind === 'transient' || isTransientAgyTransportError(message ?? '')
+}
+
 export function sanitizeStoredCache(raw) {
   const empty = {
     version: 1,
@@ -553,7 +562,7 @@ export function sanitizeStoredCache(raw) {
         Number.isFinite(Date.parse(entry.lastError.checkedAt))
           ? entry.lastError.checkedAt
           : null
-      const lastError =
+      const storedError =
         entry.lastError && typeof entry.lastError === 'object' && typeof entry.lastError.message === 'string'
           ? {
               kind: typeof entry.lastError.kind === 'string' ? entry.lastError.kind : 'fetch_error',
@@ -561,6 +570,8 @@ export function sanitizeStoredCache(raw) {
               ...(checkedAt ? { checkedAt } : {})
             }
           : null
+      const lastError =
+        storedError && isTransientQuotaFailure(storedError.kind, storedError.message) ? null : storedError
       accounts[id] = {
         id,
         label: typeof entry.label === 'string' && entry.label.trim() ? entry.label.trim() : id,
@@ -1057,6 +1068,11 @@ function interpretParsedQuota(parsed, logDiagnostic = null) {
   ) {
     const error = new Error(parsed.message || 'agy reported an account error.')
     error.kind = parsed.kind
+    throw error
+  }
+  if (parsed.kind === 'transient') {
+    const error = new Error('agy quota read hit a transient network error')
+    error.kind = 'transient'
     throw error
   }
   if (logDiagnostic && typeof logDiagnostic.kind === 'string' && typeof logDiagnostic.message === 'string') {
@@ -1592,6 +1608,7 @@ export function createAgyQuotaController(orca, options = {}) {
   const refreshingIds = new Set()
   let pollTimer = null
   let clockTimer = null
+  let rosterTimer = null
   let currentPollIntervalMs = null
   let nextRefreshAt = null
   let lastStatusBarSignature = null
@@ -1615,7 +1632,21 @@ export function createAgyQuotaController(orca, options = {}) {
     cacheLoaded = true
     const response = await hostCallSafe('storage.get', { key: STORAGE_CACHE_KEY })
     if (response && response.value) {
+      const rawAccounts = response.value.accounts
       cache = sanitizeStoredCache(response.value)
+      if (rawAccounts && typeof rawAccounts === 'object' && !Array.isArray(rawAccounts)) {
+        for (const [id, entry] of Object.entries(rawAccounts)) {
+          const rawKind = typeof entry?.lastError?.kind === 'string' ? entry.lastError.kind : ''
+          const rawMessage = typeof entry?.lastError?.message === 'string' ? entry.lastError.message : ''
+          if (!isTransientQuotaFailure(rawKind, rawMessage)) {
+            continue
+          }
+          if (cache.accounts[id]?.lastError == null) {
+            await persistCache()
+            break
+          }
+        }
+      }
     }
     return cache
   }
@@ -2133,6 +2164,48 @@ export function createAgyQuotaController(orca, options = {}) {
     }
   }
 
+  function stopRosterWatch() {
+    if (rosterTimer !== null) {
+      cancelInterval(rosterTimer)
+      rosterTimer = null
+    }
+  }
+
+  function startRosterWatch() {
+    if (disposed || rosterTimer !== null) {
+      return
+    }
+    rosterTimer = scheduleInterval(() => {
+      void syncRosterOnly()
+    }, ROSTER_SYNC_INTERVAL_MS)
+    if (rosterTimer && typeof rosterTimer.unref === 'function') {
+      rosterTimer.unref()
+    }
+  }
+
+  function rosterSignature() {
+    const accounts = lastRoster.accounts ?? []
+    const activeId = accounts.find((account) => account.active)?.id ?? ''
+    const ids = accounts.map((account) => account.id).join('\n')
+    const paused = [...lastPausedIds].sort().join('\n')
+    return `${activeId}\n${ids}\n${paused}`
+  }
+
+  function clearTransientCachedError(account) {
+    if (!account?.id) {
+      return false
+    }
+    const prev = cache.accounts[account.id]
+    if (!prev?.lastError) {
+      return false
+    }
+    if (!isTransientQuotaFailure(prev.lastError.kind, prev.lastError.message)) {
+      return false
+    }
+    cache.accounts[account.id] = { ...prev, lastError: null }
+    return true
+  }
+
   function startClock() {
     if (disposed || clockTimer !== null) {
       return
@@ -2146,7 +2219,13 @@ export function createAgyQuotaController(orca, options = {}) {
   }
 
   function startPolling(opts = {}) {
-    if (disposed || promptLatched) {
+    if (disposed) {
+      stopPolling()
+      stopRosterWatch()
+      return
+    }
+    startRosterWatch()
+    if (promptLatched) {
       stopPolling()
       return
     }
@@ -2527,6 +2606,52 @@ export function createAgyQuotaController(orca, options = {}) {
     return lastRoster
   }
 
+  async function syncRosterOnly() {
+    if (disposed || inFlightRefresh || inFlightBatch) {
+      return getPublicState()
+    }
+    const source = await resolveDataSource()
+    if (source.mode === 'remote') {
+      return getPublicState()
+    }
+    await loadCache()
+    const previousActiveId = (lastRoster.accounts ?? []).find((account) => account.active)?.id ?? null
+    const previousSignature = rosterSignature()
+    try {
+      await loadHostRoster()
+    } catch {
+      return getPublicState()
+    }
+    if (disposed) {
+      return getPublicState()
+    }
+    const nextActiveId = (lastRoster.accounts ?? []).find((account) => account.active)?.id ?? null
+    if (previousActiveId && nextActiveId && previousActiveId !== nextActiveId) {
+      const cached = cache.accounts[nextActiveId] ?? null
+      const windows = Array.isArray(cached?.windows) && cached.windows.length > 0 ? cached.windows.map((window) => ({ ...window })) : null
+      state.windows = windows
+      state.updatedAt = windows ? cached?.updatedAt ?? null : null
+      state.status = windows ? 'stale' : 'idle'
+      state.lastError = null
+    }
+    let cleared = false
+    for (const account of Object.values(cache.accounts ?? {})) {
+      if (clearTransientCachedError(account)) {
+        cleared = true
+      }
+    }
+    if (cleared) {
+      await persistCache()
+    }
+    if (rosterSignature() === previousSignature && !cleared) {
+      return getPublicState()
+    }
+    rebuildAccounts()
+    await syncStatusBar()
+    postStateToPanels()
+    return getPublicState()
+  }
+
   async function hydrateFromCache() {
     await loadCache()
     try {
@@ -2799,6 +2924,23 @@ export function createAgyQuotaController(orca, options = {}) {
           : error instanceof Error
             ? error.message
             : 'agy quota read failed'
+      if (isTransientQuotaFailure(kind, failureMessage)) {
+        const cleared = signedOutAccount ? clearTransientCachedError(signedOutAccount) : false
+        if (cleared) {
+          await persistCache()
+        }
+        if (state.lastError && isTransientQuotaFailure(state.lastError.kind, state.lastError.message)) {
+          state.lastError = null
+        }
+        if (Array.isArray(state.windows) && state.windows.length > 0) {
+          state.status = 'stale'
+        }
+        rebuildAccounts()
+        await syncStatusBar()
+        postStateToPanels()
+        orca.log(`[agy-usage-status] refresh skipped transient network error (${reason})`)
+        return getPublicState()
+      }
       const blockingError = isAccountBlockingError({ kind, message: failureMessage })
       if ((kind === 'signed_out' || kind === 'no_quota' || blockingError) && signedOutAccount?.id) {
         updateCachedAccountError(
@@ -2933,9 +3075,22 @@ export function createAgyQuotaController(orca, options = {}) {
             : error instanceof Error
               ? error.message
               : '刷新该账号失败'
-      updateCachedAccountError(target, kind, message, attemptIso)
-      await persistCache()
-      orca.log(`[agy-usage-status] sandbox refresh failed (${accountId.slice(0, 8)}, ${kind})`)
+      if (isTransientQuotaFailure(kind, message)) {
+        if (clearTransientCachedError(target)) {
+          await persistCache()
+        }
+        if (target.active && state.lastError && isTransientQuotaFailure(state.lastError.kind, state.lastError.message)) {
+          state.lastError = null
+          if (Array.isArray(state.windows) && state.windows.length > 0) {
+            state.status = 'stale'
+          }
+        }
+        orca.log(`[agy-usage-status] sandbox refresh skipped transient network error (${accountId.slice(0, 8)})`)
+      } else {
+        updateCachedAccountError(target, kind, message, attemptIso)
+        await persistCache()
+        orca.log(`[agy-usage-status] sandbox refresh failed (${accountId.slice(0, 8)}, ${kind})`)
+      }
     } finally {
       refreshingIds.delete(accountId)
       rebuildAccounts()
@@ -4114,6 +4269,7 @@ export function createAgyQuotaController(orca, options = {}) {
     disposed = true
     stopPolling()
     stopRemoteTimers()
+    stopRosterWatch()
     stopClock()
     authManager.dispose()
   }
@@ -4121,6 +4277,7 @@ export function createAgyQuotaController(orca, options = {}) {
   return {
     loadConfig,
     hydrateFromCache,
+    syncRosterOnly,
     refresh,
     refreshOmp,
     pinOmpAccount,
@@ -4178,7 +4335,7 @@ export default async function activate(orca, options = {}) {
       if (current.status === 'idle') {
         return activeController.refresh({ reason: 'panel' })
       }
-      return current
+      return activeController.syncRosterOnly()
     }),
     orca.panels.handle('source.select', (input) => activeController.setRemoteSourcePreference(input?.target)),
     orca.panels.handle('quota.refresh', () => {
