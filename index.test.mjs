@@ -1124,7 +1124,7 @@ test('public release manifest and subscription defaults contain no private paths
   const manifest = JSON.parse(readFileSync(join(PLUGIN_DIR, 'orca-plugin.json'), 'utf8'))
   assert.equal(manifest.manifestVersion, 2)
   assert.equal(manifest.id, 'antigravity-usage')
-  assert.equal(manifest.version, '1.5.2')
+  assert.equal(manifest.version, '1.5.3')
   const autoSwitchSetting = manifest.contributes.settings.find((item) => item.key === 'autoSwitchEnabled')
   assert.equal(autoSwitchSetting?.default, false)
   const strategySetting = manifest.contributes.settings.find((item) => item.key === 'autoSwitchStrategy')
@@ -4270,6 +4270,169 @@ test('classifies region-unsupported, verification-required, account-ineligible, 
   )
   assert.equal(best.candidate.id, 'healthy')
   assert.equal(best.eligibleCount, 1)
+})
+
+test('agy transport EOF is transient, dropped from cache, and does not become an official account error', async () => {
+  const { classifyOfficialAgyError } = await import('./tos-disabled.mjs')
+  const { sanitizeStoredCache } = await import('./index.mjs')
+  const sentence =
+    'error: Eligibility check failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": EOF'
+
+  assert.equal(classifyOfficialAgyError(sentence), null)
+  assert.equal(parseAgyUsageOutput('', sentence).kind, 'transient')
+  assert.equal(classifyOfficialAgyError('error: TLS handshake timeout'), null)
+  assert.equal(parseAgyUsageOutput('', 'context deadline exceeded').kind, 'transient')
+  assert.equal(parseAgyUsageOutput('', 'error: Eligibility check failed: account not allowed').kind, 'official_error')
+
+  const mixed = classifyOfficialAgyError(
+    `${sentence}\nPERMISSION_DENIED (code 403): Custom upstream policy block`
+  )
+  assert.equal(mixed.kind, 'official_error')
+  assert.match(mixed.message, /Custom upstream policy block/)
+
+  const cache = sanitizeStoredCache({
+    accounts: {
+      leo1: {
+        id: 'leo1',
+        label: 'leo1@example.com',
+        updatedAt: '2026-12-17T04:37:56.445Z',
+        windows: [
+          {
+            id: 'gemini-weekly',
+            group: 'Gemini',
+            groupShort: 'Gm',
+            window: 'weekly',
+            usedPct: 1,
+            resetsAt: '2026-12-24T02:23:00.000Z'
+          }
+        ],
+        lastError: { kind: 'official_error', message: sentence, checkedAt: '2026-12-17T04:37:56.445Z' }
+      },
+      dead: {
+        id: 'dead',
+        label: 'dead@example.com',
+        lastError: { kind: 'signed_out', message: '保存的令牌已失效，请重新登录或同步账号' }
+      }
+    }
+  })
+  assert.equal(cache.accounts.leo1.lastError, null)
+  assert.equal(cache.accounts.leo1.windows[0].usedPct, 1)
+  assert.equal(cache.accounts.dead.lastError.kind, 'signed_out')
+
+  await assert.rejects(
+    () =>
+      readAgyQuota({
+        bin: '/fake/agy',
+        run: async () => ({ stdout: '', stderr: sentence })
+      }),
+    (error) => error.kind === 'transient'
+  )
+})
+
+test('roster-only sync follows the Orca current account and keeps that account cache', async () => {
+  const storage = new Map()
+  const eof =
+    'error: Eligibility check failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": EOF'
+  const windowFor = (usedPct) => ({
+    id: 'gemini-weekly',
+    group: 'Gemini',
+    groupShort: 'Gm',
+    window: 'weekly',
+    windowLabel: '每周',
+    summary: false,
+    label: 'Gemini 每周',
+    usedPct,
+    resetsAt: '2026-12-24T02:23:00.000Z'
+  })
+  storage.set(STORAGE_CACHE_KEY, {
+    version: 1,
+    accounts: {
+      leo: {
+        id: 'leo',
+        label: 'old@example.com',
+        email: 'old@example.com',
+        updatedAt: '2026-12-17T04:38:51.454Z',
+        windows: [windowFor(96)]
+      },
+      leo1: {
+        id: 'leo1',
+        label: 'current@example.com',
+        email: 'current@example.com',
+        updatedAt: '2026-12-17T04:37:56.445Z',
+        windows: [windowFor(1)],
+        lastError: { kind: 'official_error', message: eof, checkedAt: '2026-12-17T04:37:56.445Z' }
+      }
+    }
+  })
+  let activeId = 'leo'
+  const switched = []
+  const orca = createFakeOrca({ autoSwitchEnabled: true, autoSwitchThresholdPercent: 80 }, { storage })
+  const controller = createAgyQuotaController(orca, {
+    fetchRoster: async () =>
+      parseAntigravityAccountList({
+        result: {
+          restoresSelectionAtLaunch: true,
+          selectedAccountId: activeId,
+          activeAccountId: activeId,
+          accounts: [
+            { id: 'leo', email: 'old@example.com' },
+            { id: 'leo1', email: 'current@example.com' },
+            { id: 'fresh', email: 'fresh@example.com' }
+          ]
+        }
+      }),
+    fetchQuota: async () => {
+      const error = new Error(eof)
+      error.kind = 'official_error'
+      throw error
+    },
+    selectOrcaAccount: async (id) => {
+      switched.push(id)
+    },
+    setInterval: () => ({ unref() {} }),
+    clearInterval: () => {}
+  })
+
+  const hydrated = await controller.hydrateFromCache()
+  assert.equal(hydrated.accounts.find((account) => account.active).id, 'leo')
+  assert.equal(hydrated.accounts.find((account) => account.active).windows[0].usedPct, 96)
+  const cachedCurrent = hydrated.accounts.find((account) => account.id === 'leo1')
+  assert.equal(cachedCurrent.lastError, null)
+  assert.equal(cachedCurrent.windows[0].usedPct, 1)
+  assert.equal(storage.get(STORAGE_CACHE_KEY).accounts.leo1.lastError, null)
+
+  activeId = 'leo1'
+  const postedBefore = orca.posted.length
+  const synced = await controller.syncRosterOnly()
+  const current = synced.accounts.find((account) => account.active)
+  assert.equal(current.id, 'leo1')
+  assert.equal(current.windows[0].usedPct, 1)
+  assert.equal(current.lastError, null)
+  assert.equal(synced.accounts.find((account) => account.id === 'leo').windows[0].usedPct, 96)
+  assert.ok(orca.posted.length > postedBefore)
+
+  const postedAfter = orca.posted.length
+  await controller.syncRosterOnly()
+  assert.equal(orca.posted.length, postedAfter)
+
+  activeId = 'fresh'
+  const freshState = await controller.syncRosterOnly()
+  const fresh = freshState.accounts.find((account) => account.active)
+  assert.equal(fresh.id, 'fresh')
+  assert.equal(fresh.windows, null)
+  assert.equal(freshState.accounts.find((account) => account.id === 'leo').windows[0].usedPct, 96)
+  assert.equal(freshState.accounts.find((account) => account.id === 'leo1').windows[0].usedPct, 1)
+
+  activeId = 'leo1'
+  await controller.syncRosterOnly()
+  const failed = await controller.refresh({ reason: 'poll' })
+  assert.equal(failed.accounts.find((account) => account.active).id, 'leo1')
+  assert.equal(failed.accounts.find((account) => account.active).windows[0].usedPct, 1)
+  assert.equal(failed.lastError, null)
+  assert.equal(failed.accounts.find((account) => account.active).lastError, null)
+  assert.deepEqual(switched, [])
+  assert.equal(storage.get(STORAGE_CACHE_KEY).accounts.leo1.lastError, null)
+  controller.dispose()
 })
 
 test('region-unsupported error on active account is saved verbatim and auto-switches to the next healthy Gemini account', async () => {
