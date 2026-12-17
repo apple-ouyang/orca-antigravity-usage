@@ -525,8 +525,8 @@ test('panel html inline script parses cleanly and obeys Orca panel shell constra
   assert.match(html, /formatLocalTime/)
   assert.match(html, /EARLIEST_RESET_MS/)
   assert.match(html, /未读取/)
-  assert.match(html, /检测全部/)
-  assert.match(html, /同步账号/)
+  assert.match(html, /刷新全部额度/)
+  assert.match(html, /补录令牌/)
   assert.match(html, /formatResetPassedCaption/)
   assert.match(html, /预计已在 /)
   assert.match(html, /account\.select/)
@@ -768,6 +768,7 @@ test('syncAllFromOrca captures all accounts, restores original account even on f
   }
 
   const sandboxCalls = []
+  let nativeQuotaCalls = 0
   const controller = createAgyQuotaController(orca, {
     sleep: async () => {},
     batchStaggerMs: 0,
@@ -791,7 +792,10 @@ test('syncAllFromOrca captures all accounts, restores original account even on f
       return { ok: true }
     },
     readNativeCredential: async () => parseNativeCredential(credsByAccount[currentOrcaId]),
-    fetchQuota: async () => ({ windows }),
+    fetchQuota: async () => {
+      nativeQuotaCalls += 1
+      return { windows }
+    },
     fetchQuotaWithCredential: async (contents) => {
       sandboxCalls.push(parseNativeCredential(contents).email)
       return { windows: windows.map((w) => ({ ...w, usedPct: 33 })) }
@@ -807,10 +811,109 @@ test('syncAllFromOrca captures all accounts, restores original account even on f
   assert.equal(orca.secrets.get(secretKeyForAccount('a')), credsByAccount.a)
   assert.equal(orca.secrets.get(secretKeyForAccount('b')), credsByAccount.b)
   assert.equal(orca.secrets.has(secretKeyForAccount('c')), false)
-  assert.deepEqual(sandboxCalls, ['two@example.com'])
+  assert.equal(nativeQuotaCalls, 0)
+  assert.deepEqual(sandboxCalls, ['one@example.com', 'two@example.com'])
+  assert.equal(finalState.accounts.find((acc) => acc.id === 'a').windows[0].usedPct, 33)
+  assert.equal(finalState.windows[0].usedPct, 33)
   assert.equal(finalState.accounts.find((acc) => acc.id === 'b').windows[0].usedPct, 33)
   assert.equal(finalState.accounts.find((acc) => acc.id === 'c').status, 'error')
   assert.equal(orca.logs.some((line) => line.includes('@') || line.includes('tok-')), false)
+  controller.dispose()
+})
+
+test('syncAllFromOrca refreshes only newly captured accounts and keeps the current account quota', async () => {
+  const orca = createFakeOrca()
+  const currentWindow = {
+    id: 'gemini-weekly',
+    group: 'Gemini',
+    groupShort: 'Gm',
+    window: 'weekly',
+    windowLabel: '每周',
+    summary: false,
+    label: 'Gemini 每周',
+    usedPct: 86,
+    resetsAt: '2026-12-23T09:54:00.000Z'
+  }
+  const credA = makeCredJson({ email: 'one@example.com', subject: 'sub-a', accessToken: 'tok-a' })
+  const credsByAccount = {
+    a: credA,
+    b: makeCredJson({ email: 'two@example.com', subject: 'sub-b', accessToken: 'tok-b' }),
+    c: makeCredJson({ email: 'three@example.com', subject: 'sub-c', accessToken: 'tok-c' })
+  }
+  orca.secrets.set(secretKeyForAccount('a'), credA)
+  orca.storage.set(STORAGE_CACHE_KEY, {
+    version: 1,
+    accounts: {
+      a: {
+        id: 'a',
+        label: 'one@example.com',
+        email: 'one@example.com',
+        subject: 'sub-a',
+        updatedAt: '2026-12-17T01:00:00.000Z',
+        windows: [currentWindow]
+      }
+    },
+    credentialAccountIds: ['a']
+  })
+
+  let currentOrcaId = 'a'
+  const selectHistory = []
+  const sandboxCalls = []
+  let nativeQuotaCalls = 0
+  const controller = createAgyQuotaController(orca, {
+    sleep: async () => {},
+    batchStaggerMs: 0,
+    fetchRoster: async () =>
+      parseAntigravityAccountList({
+        result: {
+          activeAccountId: currentOrcaId,
+          accounts: [
+            { id: 'a', email: 'one@example.com', subject: 'sub-a' },
+            { id: 'b', email: 'two@example.com', subject: 'sub-b' },
+            { id: 'c', email: 'three@example.com', subject: 'sub-c' }
+          ]
+        }
+      }),
+    selectOrcaAccount: async (id) => {
+      selectHistory.push(id)
+      currentOrcaId = id
+      return { ok: true }
+    },
+    readNativeCredential: async () => parseNativeCredential(credsByAccount[currentOrcaId]),
+    fetchQuota: async () => {
+      nativeQuotaCalls += 1
+      return {
+        windows: [{ ...currentWindow, usedPct: 100, resetsAt: '2026-12-19T04:56:00.000Z' }]
+      }
+    },
+    fetchQuotaWithCredential: async (contents) => {
+      sandboxCalls.push(parseNativeCredential(contents).email)
+      return {
+        windows: [{ ...currentWindow, usedPct: 7, resetsAt: '2026-12-24T02:39:00.000Z' }]
+      }
+    },
+    setInterval: () => ({ unref() {} }),
+    clearInterval: () => {}
+  })
+
+  const before = await controller.hydrateFromCache()
+  assert.equal(before.accounts.find((acc) => acc.id === 'a').windows[0].usedPct, 86)
+  const finalState = await controller.syncAllFromOrca({ awaitCompletion: true })
+  assert.deepEqual(selectHistory, ['b', 'c', 'a'])
+  assert.equal(currentOrcaId, 'a')
+  assert.equal(nativeQuotaCalls, 0)
+  assert.deepEqual(sandboxCalls, ['two@example.com', 'three@example.com'])
+  assert.equal(finalState.windows[0].usedPct, 86)
+  assert.equal(finalState.windows[0].resetsAt, '2026-12-23T09:54:00.000Z')
+  const current = finalState.accounts.find((acc) => acc.id === 'a')
+  assert.equal(current.windows[0].usedPct, 86)
+  assert.equal(current.windows[0].resetsAt, '2026-12-23T09:54:00.000Z')
+  assert.equal(finalState.accounts.find((acc) => acc.id === 'b').windows[0].usedPct, 7)
+  assert.equal(finalState.accounts.find((acc) => acc.id === 'c').windows[0].usedPct, 7)
+  const stored = orca.storage.get(STORAGE_CACHE_KEY)
+  assert.equal(stored.accounts.a.windows[0].usedPct, 86)
+  assert.equal(stored.accounts.a.windows[0].resetsAt, '2026-12-23T09:54:00.000Z')
+  assert.equal(orca.secrets.get(secretKeyForAccount('a')), credA)
   controller.dispose()
 })
 
@@ -1021,7 +1124,7 @@ test('public release manifest and subscription defaults contain no private paths
   const manifest = JSON.parse(readFileSync(join(PLUGIN_DIR, 'orca-plugin.json'), 'utf8'))
   assert.equal(manifest.manifestVersion, 2)
   assert.equal(manifest.id, 'antigravity-usage')
-  assert.equal(manifest.version, '1.5.1')
+  assert.equal(manifest.version, '1.5.2')
   const autoSwitchSetting = manifest.contributes.settings.find((item) => item.key === 'autoSwitchEnabled')
   assert.equal(autoSwitchSetting?.default, false)
   const strategySetting = manifest.contributes.settings.find((item) => item.key === 'autoSwitchStrategy')
@@ -4964,4 +5067,342 @@ test('panel HTML includes auto-switch toggle + help button, view tabs, and OMP p
   assert.equal(html.includes('omp.pin'), true)
   assert.equal(html.includes('omp.clearPin'), true)
   assert.equal(html.includes('autoSwitch.setEnabled'), true)
+  assert.equal(html.includes("zh ? '已暂停' : 'Paused'"), true)
+  assert.equal(html.includes('pill paused'), true)
+  assert.equal(html.includes('account.paused !== true'), true)
+})
+
+test('parsePausedAntigravityIdsFromSettings and collectStalePluginAccountIds guard empty roster', async () => {
+  const {
+    parsePausedAntigravityIdsFromSettings,
+    parseOrcaActiveProfileId,
+    collectStalePluginAccountIds
+  } = await import('./orca-host-state.mjs')
+
+  assert.deepEqual(parsePausedAntigravityIdsFromSettings(null), [])
+  assert.deepEqual(parsePausedAntigravityIdsFromSettings({}), [])
+  assert.deepEqual(parsePausedAntigravityIdsFromSettings({ pausedAccounts: { antigravity: 'nope' } }), [])
+  assert.deepEqual(
+    parsePausedAntigravityIdsFromSettings({
+      pausedAccounts: { antigravity: [' a ', '', 'a', 'b', 1, null] }
+    }),
+    ['a', 'b']
+  )
+
+  assert.equal(parseOrcaActiveProfileId({ activeProfileId: 'p1' }), 'p1')
+  assert.equal(parseOrcaActiveProfileId({ profiles: [{ id: 'first' }] }), 'first')
+  assert.equal(parseOrcaActiveProfileId(null), 'local-default')
+
+  assert.deepEqual(
+    collectStalePluginAccountIds({
+      liveAccountIds: [],
+      extraAccountIds: [],
+      cachedIds: ['gone']
+    }),
+    []
+  )
+  assert.deepEqual(
+    collectStalePluginAccountIds({
+      liveAccountIds: ['live'],
+      extraAccountIds: ['local-extra'],
+      cachedIds: ['live', 'local-extra', 'current', 'gone', 'gone', '']
+    }),
+    ['gone']
+  )
+})
+
+test('readOrcaPausedAntigravityIds prefers sqlite over stale json and does not fall back when db is unreadable', async () => {
+  const { mkdtempSync, mkdirSync, writeFileSync, rmSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const { readOrcaPausedAntigravityIds } = await import('./orca-host-state.mjs')
+
+  const root = mkdtempSync(join(tmpdir(), 'agy-orca-host-'))
+  try {
+    const profileDir = join(root, 'profiles', 'local-default')
+    mkdirSync(profileDir, { recursive: true })
+    writeFileSync(
+      join(root, 'orca-profile-index.json'),
+      JSON.stringify({ activeProfileId: 'local-default', profiles: [{ id: 'local-default' }] })
+    )
+    writeFileSync(
+      join(profileDir, 'orca-data.json'),
+      JSON.stringify({ settings: { pausedAccounts: { antigravity: ['from-json'] } } })
+    )
+
+    const sqlite = process.getBuiltinModule('node:sqlite')
+    assert.equal(typeof sqlite?.DatabaseSync, 'function')
+    const dbPath = join(profileDir, 'profile-state.db')
+    const db = new sqlite.DatabaseSync(dbPath)
+    db.exec('CREATE TABLE profile_state_documents (domain TEXT PRIMARY KEY, payload TEXT)')
+    db.prepare('INSERT INTO profile_state_documents (domain, payload) VALUES (?, ?)').run(
+      'settings',
+      JSON.stringify({ pausedAccounts: { antigravity: ['from-sqlite'] } })
+    )
+    db.close()
+
+    assert.deepEqual(readOrcaPausedAntigravityIds({ userDataDir: root }), ['from-sqlite'])
+
+    writeFileSync(dbPath, 'this is not sqlite')
+    assert.deepEqual(readOrcaPausedAntigravityIds({ userDataDir: root }), [])
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('readOrcaPausedAntigravityIds reads orca-data.json when profile-state.db is absent', async () => {
+  const { mkdtempSync, mkdirSync, writeFileSync, rmSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const { readOrcaPausedAntigravityIds } = await import('./orca-host-state.mjs')
+
+  const root = mkdtempSync(join(tmpdir(), 'agy-orca-json-'))
+  try {
+    const profileDir = join(root, 'profiles', 'work')
+    mkdirSync(profileDir, { recursive: true })
+    writeFileSync(
+      join(root, 'orca-profile-index.json'),
+      JSON.stringify({ activeProfileId: 'work', profiles: [{ id: 'work' }] })
+    )
+    writeFileSync(
+      join(profileDir, 'orca-data.json'),
+      JSON.stringify({ settings: { pausedAccounts: { antigravity: ['from-json'] } } })
+    )
+    assert.deepEqual(readOrcaPausedAntigravityIds({ userDataDir: root }), ['from-json'])
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('Orca-paused accounts leave the switch pool even if not in switchPoolDisabledIds', async () => {
+  const { mergeAccountsWithCache } = await import('./index.mjs')
+  const rows = mergeAccountsWithCache(
+    {
+      accounts: [
+        { id: 'live', label: 'live@example.com', active: true },
+        { id: 'paused', label: 'paused@example.com', active: false }
+      ]
+    },
+    [],
+    {
+      pausedAccountIds: ['paused'],
+      credentialIds: ['live', 'paused'],
+      cache: {
+        accounts: {},
+        extraAccounts: [],
+        credentialAccountIds: ['live', 'paused'],
+        accountMeta: {},
+        switchPoolDisabledIds: []
+      }
+    }
+  )
+  const paused = rows.find((row) => row.id === 'paused')
+  const live = rows.find((row) => row.id === 'live')
+  assert.equal(paused.paused, true)
+  assert.equal(paused.inSwitchPool, false)
+  assert.equal(live.paused, false)
+  assert.equal(live.inSwitchPool, true)
+})
+
+test('controller prunes Orca-deleted accounts, keeps extraAccounts, and does not wipe on empty roster', async () => {
+  const windows = parseAgyUsageOutput(JSON_FIXTURE).windows
+  const goneCred = makeCredJson({ email: 'gone@example.com', subject: 'sub-gone' })
+  const extraCred = makeCredJson({ email: 'extra@example.com', subject: 'sub-extra' })
+  const liveCred = makeCredJson({ email: 'live@example.com', subject: 'sub-live' })
+  const cacheValue = {
+    version: 1,
+    accounts: {
+      'acc-live': {
+        id: 'acc-live',
+        label: 'live@example.com',
+        email: 'live@example.com',
+        updatedAt: '2026-12-01T08:00:00.000Z',
+        windows
+      },
+      'acc-gone': {
+        id: 'acc-gone',
+        label: 'gone@example.com',
+        email: 'gone@example.com',
+        updatedAt: '2026-12-01T08:00:00.000Z',
+        windows
+      },
+      'acc-extra': {
+        id: 'acc-extra',
+        label: 'extra@example.com',
+        email: 'extra@example.com',
+        updatedAt: '2026-12-01T08:00:00.000Z',
+        windows
+      }
+    },
+    extraAccounts: [{ id: 'acc-extra', label: 'extra@example.com', email: 'extra@example.com', origin: 'local' }],
+    credentialAccountIds: ['acc-live', 'acc-gone', 'acc-extra'],
+    accountMeta: { 'acc-gone': { plan: 'Pro' } },
+    switchPoolDisabledIds: ['acc-gone'],
+    quotaNotifiedAccountIds: ['acc-gone'],
+    tosNotifiedFor: 'acc-gone'
+  }
+
+  const orca = createFakeOrca()
+  orca.storage.set(STORAGE_CACHE_KEY, cacheValue)
+  orca.secrets.set(secretKeyForAccount('acc-live'), liveCred)
+  orca.secrets.set(secretKeyForAccount('acc-gone'), goneCred)
+  orca.secrets.set(secretKeyForAccount('acc-extra'), extraCred)
+
+  const controller = createAgyQuotaController(orca, {
+    fetchRoster: async () => ({
+      activeAccountId: 'acc-live',
+      selectedAccountId: 'acc-live',
+      accounts: [{ id: 'acc-live', label: 'live@example.com', email: 'live@example.com', active: true, origin: 'orca' }]
+    }),
+    fetchQuota: async () => ({ windows }),
+    setInterval: () => ({ unref() {} }),
+    clearInterval: () => {}
+  })
+  const after = await controller.hydrateFromCache()
+  assert.equal(after.accounts.some((account) => account.id === 'acc-gone'), false)
+  assert.equal(after.accounts.some((account) => account.id === 'acc-extra'), true)
+  assert.equal(orca.secrets.has(secretKeyForAccount('acc-gone')), false)
+  assert.equal(orca.secrets.has(secretKeyForAccount('acc-extra')), true)
+  const stored = orca.storage.get(STORAGE_CACHE_KEY)
+  assert.equal(stored.accounts['acc-gone'], undefined)
+  assert.equal(stored.tosNotifiedFor, null)
+  assert.equal(stored.switchPoolDisabledIds.includes('acc-gone'), false)
+  controller.dispose()
+
+  const emptyOrca = createFakeOrca({}, { storage: orca.storage, secrets: orca.secrets })
+  const emptyController = createAgyQuotaController(emptyOrca, {
+    fetchRoster: async () => ({ accounts: [], activeAccountId: null, selectedAccountId: null }),
+    fetchQuota: async () => ({ windows }),
+    setInterval: () => ({ unref() {} }),
+    clearInterval: () => {}
+  })
+  await emptyController.hydrateFromCache()
+  const kept = emptyOrca.storage.get(STORAGE_CACHE_KEY)
+  assert.ok(kept.accounts['acc-live'])
+  assert.ok(kept.accounts['acc-extra'])
+  assert.equal(emptyOrca.secrets.has(secretKeyForAccount('acc-live')), true)
+  emptyController.dispose()
+})
+
+test('refreshAllAuthorized and syncAllFromOrca skip Orca-paused non-active accounts', async () => {
+  const windows = parseAgyUsageOutput(JSON_FIXTURE).windows
+  const orca = createFakeOrca()
+  const credActive = makeCredJson({ email: 'one@example.com', subject: 'sub-a', accessToken: 'tok-a' })
+  const credPaused = makeCredJson({ email: 'paused@example.com', subject: 'sub-p', accessToken: 'tok-p' })
+  const credOther = makeCredJson({ email: 'other@example.com', subject: 'sub-o', accessToken: 'tok-o' })
+  orca.secrets.set(secretKeyForAccount('acc-active'), credActive)
+  orca.secrets.set(secretKeyForAccount('acc-paused'), credPaused)
+  orca.secrets.set(secretKeyForAccount('acc-other'), credOther)
+  orca.storage.set(STORAGE_CACHE_KEY, {
+    version: 1,
+    credentialAccountIds: ['acc-active', 'acc-paused', 'acc-other']
+  })
+
+  const sandboxEmails = []
+  const selectHistory = []
+  let currentOrcaId = 'acc-active'
+  const controller = createAgyQuotaController(orca, {
+    sleep: async () => {},
+    batchStaggerMs: 0,
+    fetchPausedAccountIds: async () => ['acc-paused'],
+    fetchRoster: async () =>
+      parseAntigravityAccountList({
+        result: {
+          activeAccountId: currentOrcaId,
+          accounts: [
+            { id: 'acc-active', email: 'one@example.com', subject: 'sub-a' },
+            { id: 'acc-paused', email: 'paused@example.com', subject: 'sub-p' },
+            { id: 'acc-other', email: 'other@example.com', subject: 'sub-o' }
+          ]
+        }
+      }),
+    selectOrcaAccount: async (id) => {
+      selectHistory.push(id)
+      currentOrcaId = id
+      return { ok: true }
+    },
+    readNativeCredential: async () => parseNativeCredential(
+      currentOrcaId === 'acc-active' ? credActive : currentOrcaId === 'acc-paused' ? credPaused : credOther
+    ),
+    fetchQuota: async () => ({ windows }),
+    fetchQuotaWithCredential: async (contents) => {
+      sandboxEmails.push(parseNativeCredential(contents).email)
+      return { windows: windows.map((window) => ({ ...window, usedPct: 11 })) }
+    },
+    setInterval: () => ({ unref() {} }),
+    clearInterval: () => {}
+  })
+
+  await controller.hydrateFromCache()
+  const refreshed = await controller.refreshAllAuthorized({ awaitCompletion: true })
+  assert.equal(refreshed.accounts.find((account) => account.id === 'acc-paused').paused, true)
+  assert.equal(refreshed.accounts.find((account) => account.id === 'acc-paused').inSwitchPool, false)
+  assert.deepEqual(sandboxEmails, ['other@example.com'])
+
+  sandboxEmails.length = 0
+  selectHistory.length = 0
+  const synced = await controller.syncAllFromOrca({ forceRecapture: true, awaitCompletion: true })
+  assert.equal(selectHistory.includes('acc-paused'), false)
+  assert.equal(sandboxEmails.includes('paused@example.com'), false)
+  assert.equal(synced.accounts.find((account) => account.id === 'acc-paused').paused, true)
+  controller.dispose()
+})
+
+test('cli status marks Orca-paused accounts and excludes them from the switch pool', async () => {
+  const { runAgyQuotaCli } = await import('./cli.mjs')
+  const { mkdtempSync, rmSync, writeFileSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const dataDir = mkdtempSync(join(tmpdir(), 'agy-quota-cli-paused-'))
+  try {
+    writeFileSync(join(dataDir, 'settings.json'), JSON.stringify({ autoSwitchThresholdPercent: 98 }))
+    writeFileSync(
+      join(dataDir, 'storage.json'),
+      JSON.stringify({
+        quotaCacheV1: {
+          version: 1,
+          accounts: {
+            'acc-main': {
+              id: 'acc-main',
+              label: 'main@example.com',
+              email: 'main@example.com',
+              updatedAt: '2026-12-01T08:00:00.000Z',
+              windows: [
+                { id: 'gemini-weekly', group: 'Gemini', groupShort: 'Gm', window: 'weekly', usedPct: 10, resetsAt: '2026-12-08T00:00:00.000Z' }
+              ]
+            },
+            'acc-paused': {
+              id: 'acc-paused',
+              label: 'paused@example.com',
+              email: 'paused@example.com',
+              updatedAt: '2026-12-01T08:00:00.000Z',
+              windows: [
+                { id: 'gemini-weekly', group: 'Gemini', groupShort: 'Gm', window: 'weekly', usedPct: 1, resetsAt: '2026-12-08T00:00:00.000Z' }
+              ]
+            }
+          }
+        }
+      })
+    )
+    const result = await runAgyQuotaCli(['status', '--json'], {
+      dataDir,
+      now: () => Date.parse('2026-12-01T10:00:00.000Z'),
+      fetchPausedAccountIds: async () => ['acc-paused'],
+      listRoster: async () => ({
+        activeAccountId: 'acc-main',
+        selectedAccountId: 'acc-main',
+        accounts: [
+          { id: 'acc-main', label: 'main@example.com', email: 'main@example.com', active: true, origin: 'orca' },
+          { id: 'acc-paused', label: 'paused@example.com', email: 'paused@example.com', active: false, origin: 'orca' }
+        ]
+      })
+    })
+    assert.equal(result.exitCode, 0)
+    const paused = result.payload.accounts.find((account) => account.id === 'acc-paused')
+    assert.equal(paused.paused, true)
+    assert.equal(paused.inSwitchPool, false)
+    assert.match(result.text, /paused/)
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true })
+  }
 })

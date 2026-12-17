@@ -29,6 +29,7 @@ import {
   readAgyQuota,
   sanitizeStoredCache
 } from './index.mjs'
+import { readOrcaPausedAntigravityIds } from './orca-host-state.mjs'
 import { loadSubscriptionLedger } from './subscriptions.mjs'
 import { isAccountBlockingError, isTosDisabled } from './tos-disabled.mjs'
 
@@ -109,7 +110,8 @@ function sanitizeAccountForOutput(account, nowMs) {
     origin: account.origin ?? 'orca',
     active: account.active === true,
     status: account.status ?? 'unread',
-    inSwitchPool: account.inSwitchPool !== false,
+    paused: account.paused === true,
+    inSwitchPool: account.inSwitchPool !== false && account.paused !== true,
     recommendedSwitch: account.recommendedSwitch === true,
     hasCredential: account.hasCredential === true,
     plan: account.plan ?? null,
@@ -160,6 +162,17 @@ async function loadStateBundle(deps = {}) {
     typeof rawSettings.globalResetFeedUrl === 'string' && isSafeResetFeedUrl(rawSettings.globalResetFeedUrl)
       ? rawSettings.globalResetFeedUrl.trim()
       : DEFAULT_GLOBAL_RESET_FEED_URL
+  let pausedAccountIds = []
+  try {
+    const ids = deps.fetchPausedAccountIds
+      ? await deps.fetchPausedAccountIds()
+      : readOrcaPausedAntigravityIds()
+    if (Array.isArray(ids)) {
+      pausedAccountIds = [...new Set(ids.filter((id) => typeof id === 'string' && id.trim()).map((id) => id.trim()))]
+    }
+  } catch {
+    pausedAccountIds = []
+  }
 
   return {
     dataDir,
@@ -172,7 +185,8 @@ async function loadStateBundle(deps = {}) {
     ledger,
     thresholdPct,
     strategy,
-    feedUrl
+    feedUrl,
+    pausedAccountIds
   }
 }
 
@@ -187,6 +201,7 @@ function buildAccountsView(bundle, activeWindows, options = {}) {
   const rows = mergeAccountsWithCache(bundle.roster, windows, {
     cache: bundle.cache,
     ledger: bundle.ledger,
+    pausedAccountIds: options.pausedAccountIds ?? bundle.pausedAccountIds,
     activeUpdatedAt,
     activeStatus: windows ? 'ok' : cachedActive ? 'cached' : 'idle',
     activeError: options.activeError ?? cachedActive?.lastError ?? null,
@@ -796,7 +811,7 @@ function formatStatusText(payload) {
   )
   for (const acc of payload.accounts) {
     lines.push(
-      `  ${acc.active ? '*' : ' '} ${acc.email ?? acc.id} | pool=${acc.inSwitchPool ? 'in' : 'out'} | gem=${acc.gemini.maxUsedPct ?? '?'}% | plan=${acc.plan ?? '-'}`
+      `  ${acc.active ? '*' : ' '} ${acc.email ?? acc.id} | pool=${acc.inSwitchPool ? 'in' : 'out'}${acc.paused ? ' | paused' : ''} | gem=${acc.gemini.maxUsedPct ?? '?'}% | plan=${acc.plan ?? '-'}`
     )
   }
   return lines.join('\n')
