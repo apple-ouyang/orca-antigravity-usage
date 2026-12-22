@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process'
+import { readFileSync } from 'node:fs'
 import { access } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -6,6 +7,7 @@ import { join } from 'node:path'
 export const OMP_PROVIDER = 'google-ai-ultra'
 export const OMP_DEFAULT_PIN_PRIORITY = 100
 export const OMP_ENV_VARS_TO_STRIP = ['PI_CODING_AGENT_DIR', 'PI_CODING_AGENT', 'PI_SESSION_FILE']
+export const OMP_DEFAULT_COOLDOWN_STATE_FILE = '.cache/gemini-quota-switch/state.json'
 
 const OMP_TIMEOUT_MS = 25_000
 const OMP_MAX_OUTPUT_BYTES = 1024 * 1024
@@ -287,7 +289,75 @@ export function parseOmpUsageOutput(stdout, provider = OMP_PROVIDER) {
   }
 }
 
-export function buildOmpSnapshot({ listed = [], usage = null, policies = [], ledger = null, updatedAt = null, provider = OMP_PROVIDER } = {}) {
+export function loadOmpLocalCooldowns(options = {}) {
+  const home = options.home ?? homedir()
+  const stateFile = options.stateFile ?? join(home, OMP_DEFAULT_COOLDOWN_STATE_FILE)
+  const nowMs = typeof options.nowMs === 'number' && Number.isFinite(options.nowMs) ? options.nowMs : Date.now()
+  const readFile = options.readFile ?? ((filePath) => readFileSync(filePath, 'utf8'))
+  const byAccount = new Map()
+  let parsed = null
+  try {
+    parsed = JSON.parse(readFile(stateFile))
+  } catch {
+    return byAccount
+  }
+  const entries = parsed && Array.isArray(parsed.cooldowns) ? parsed.cooldowns : []
+  for (const entry of entries) {
+    if (!entry || typeof entry !== 'object' || entry.channel !== 'omp') {
+      continue
+    }
+    const untilIso = isoOrNull(entry.until)
+    if (!untilIso || Date.parse(untilIso) <= nowMs) {
+      continue
+    }
+    const rawAccount = typeof entry.account === 'string' && entry.account.trim() ? entry.account.trim().toLowerCase() : 'all'
+    const reason = typeof entry.reason === 'string' && entry.reason.trim() ? entry.reason.trim().slice(0, 200) : null
+    const existing = byAccount.get(rawAccount)
+    if (!existing || Date.parse(untilIso) > Date.parse(existing.until)) {
+      byAccount.set(rawAccount, { until: untilIso, reason })
+    }
+  }
+  return byAccount
+}
+
+export function resolveOmpPolicyMode(accounts = []) {
+  const prioritizedCount = accounts.filter(
+    (account) => typeof account?.priority === 'number' && Number.isFinite(account.priority) && account.priority > 0
+  ).length
+  if (prioritizedCount === 1) {
+    return 'pinned'
+  }
+  if (prioritizedCount > 1) {
+    return 'priority'
+  }
+  return 'auto'
+}
+
+export function sortOmpAccounts(accounts) {
+  accounts.sort((left, right) => {
+    if (left.pinned !== right.pinned) return Number(right.pinned) - Number(left.pinned)
+    const leftPrio = typeof left.priority === 'number' && Number.isFinite(left.priority) && left.priority > 0 ? left.priority : null
+    const rightPrio = typeof right.priority === 'number' && Number.isFinite(right.priority) && right.priority > 0 ? right.priority : null
+    if (leftPrio !== null && rightPrio !== null && leftPrio !== rightPrio) {
+      return rightPrio - leftPrio
+    }
+    if ((leftPrio !== null) !== (rightPrio !== null)) {
+      return leftPrio !== null ? -1 : 1
+    }
+    return left.index - right.index
+  })
+  return accounts
+}
+
+export function buildOmpSnapshot({
+  listed = [],
+  usage = null,
+  policies = [],
+  ledger = null,
+  cooldowns = null,
+  updatedAt = null,
+  provider = OMP_PROVIDER
+} = {}) {
   const byEmail = usage?.byEmail instanceof Map ? usage.byEmail : new Map()
   const ordered = []
   const seen = new Set()
@@ -322,8 +392,10 @@ export function buildOmpSnapshot({ listed = [], usage = null, policies = [], led
   }
 
   const providerPolicies = policies.filter((policy) => policy && typeof policy === 'object' && policy.provider === provider)
+  const cooldownMap = cooldowns instanceof Map ? cooldowns : new Map()
+  const globalCooldown = cooldownMap.get('all') ?? null
 
-  const accounts = ordered.map((row) => {
+  const rawAccounts = ordered.map((row) => {
     const key = row.email.toLowerCase()
     const detail = byEmail.get(key) ?? null
     const accountForMatch = {
@@ -332,18 +404,20 @@ export function buildOmpSnapshot({ listed = [], usage = null, policies = [], led
     }
     const matchedPolicy = providerPolicies.find((policy) => policyMatchesOmpAccount(policy, accountForMatch, provider)) ?? null
     const priority = typeof matchedPolicy?.priority === 'number' && Number.isFinite(matchedPolicy.priority) ? matchedPolicy.priority : null
-    const pinned = priority !== null && priority > 0
     const limits = Array.isArray(detail?.limits) ? detail.limits.map((limit) => ({ ...limit, modelUsages: [...(limit.modelUsages ?? [])] })) : []
     const exhausted = limits.some((limit) => limit.status === 'exhausted' || limit.usedPct >= 100)
     const fromCsv = ledger instanceof Map ? ledger.get(key) ?? null : null
+    const cooldown = cooldownMap.get(key) ?? globalCooldown
     return {
       index: row.index,
       email: row.email,
       org: row.org,
       accountId: detail?.accountId ?? null,
-      pinned,
+      pinned: false,
       priority,
       disabledCause: detail?.disabledCause ?? null,
+      cooldownUntil: cooldown?.until ?? null,
+      cooldownReason: cooldown?.reason ?? null,
       withoutUsage: detail ? detail.withoutUsage === true && limits.length === 0 : limits.length === 0,
       exhausted,
       limits,
@@ -354,16 +428,20 @@ export function buildOmpSnapshot({ listed = [], usage = null, policies = [], led
     }
   })
 
-  accounts.sort((left, right) => {
-    if (left.pinned !== right.pinned) return Number(right.pinned) - Number(left.pinned)
-    return left.index - right.index
-  })
+  const policyMode = resolveOmpPolicyMode(rawAccounts)
+  const accounts = sortOmpAccounts(
+    rawAccounts.map((account) => ({
+      ...account,
+      pinned: policyMode === 'pinned' && account.priority !== null && account.priority > 0
+    }))
+  )
 
   const pinnedAccounts = accounts.filter((account) => account.pinned)
   const pinnedEmail = pinnedAccounts.length > 0 ? pinnedAccounts[0].email : null
 
   return {
     provider,
+    policyMode,
     accounts,
     accountCount: accounts.length,
     pinnedEmail,
@@ -378,7 +456,7 @@ export function sanitizeStoredOmpCache(raw) {
     return null
   }
   const updatedAt = typeof raw.updatedAt === 'string' && Number.isFinite(Date.parse(raw.updatedAt)) ? raw.updatedAt : null
-  const accounts = []
+  const rawAccounts = []
   if (Array.isArray(raw.accounts)) {
     for (const item of raw.accounts) {
       if (!item || typeof item !== 'object') {
@@ -406,29 +484,52 @@ export function sanitizeStoredOmpCache(raw) {
             .filter(Boolean)
         : []
       const priority = typeof item.priority === 'number' && Number.isFinite(item.priority) ? item.priority : null
-      const pinned = item.pinned === true || (priority !== null && priority > 0)
-      accounts.push({
-        index: typeof item.index === 'number' && Number.isFinite(item.index) ? item.index : accounts.length + 1,
+      rawAccounts.push({
+        index: typeof item.index === 'number' && Number.isFinite(item.index) ? item.index : rawAccounts.length + 1,
         email,
         org: typeof item.org === 'string' && item.org.trim() ? item.org.trim() : null,
         accountId: typeof item.accountId === 'string' && item.accountId.trim() ? item.accountId.trim() : null,
-        pinned,
+        pinned: item.pinned === true,
         priority,
         disabledCause: typeof item.disabledCause === 'string' && item.disabledCause.trim() ? item.disabledCause.trim().slice(0, 200) : null,
+        cooldownUntil: isoOrNull(item.cooldownUntil),
+        cooldownReason: typeof item.cooldownReason === 'string' && item.cooldownReason.trim() ? item.cooldownReason.trim().slice(0, 200) : null,
         withoutUsage: item.withoutUsage === true && limits.length === 0,
         exhausted: item.exhausted === true || limits.some((limit) => limit.status === 'exhausted' || limit.usedPct >= 100),
         limits
       })
     }
   }
+  const hasAnyPriority = rawAccounts.some((account) => account.priority !== null && account.priority > 0)
+  const policyMode = hasAnyPriority
+    ? resolveOmpPolicyMode(rawAccounts)
+    : raw.policyMode === 'pinned' || raw.policyMode === 'priority' || raw.policyMode === 'auto'
+      ? raw.policyMode
+      : rawAccounts.filter((account) => account.pinned).length === 1
+        ? 'pinned'
+        : rawAccounts.filter((account) => account.pinned).length > 1
+          ? 'priority'
+          : 'auto'
+  const accounts = sortOmpAccounts(
+    rawAccounts.map((account) => ({
+      ...account,
+      pinned:
+        policyMode === 'pinned'
+          ? hasAnyPriority
+            ? account.priority !== null && account.priority > 0
+            : account.pinned === true
+          : false
+    }))
+  )
   const pinnedAccounts = accounts.filter((account) => account.pinned)
   return {
     provider: typeof raw.provider === 'string' && raw.provider.trim() ? raw.provider.trim() : OMP_PROVIDER,
+    policyMode,
     accounts,
     accountCount: accounts.length,
     pinnedEmail: pinnedAccounts.length > 0 ? pinnedAccounts[0].email : null,
     pinnedCount: pinnedAccounts.length,
-    policyCount: typeof raw.policyCount === 'number' && Number.isFinite(raw.policyCount) ? raw.policyCount : pinnedAccounts.length,
+    policyCount: typeof raw.policyCount === 'number' && Number.isFinite(raw.policyCount) ? raw.policyCount : accounts.filter((account) => account.priority !== null && account.priority > 0).length,
     updatedAt
   }
 }
@@ -509,10 +610,17 @@ export async function readOmpStatus(options = {}) {
     throw error
   }
 
+  const cooldowns = loadOmpLocalCooldowns({
+    home: options.home ?? ctx.env?.HOME ?? homedir(),
+    stateFile: options.cooldownStateFile,
+    nowMs: options.nowMs
+  })
+
   return {
     listed,
     usage,
-    policies
+    policies,
+    cooldowns
   }
 }
 

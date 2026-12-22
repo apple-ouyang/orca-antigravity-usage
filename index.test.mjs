@@ -5213,6 +5213,118 @@ test('panel auto-switch toggle persists via autoSwitchPanelOverride while keepin
   controller2.dispose()
 })
 
+test('omp snapshot distinguishes auto, single pinned, and multi-account priority gradient, sanitizes legacy cache, and attaches active cooldowns', async () => {
+  const {
+    OMP_PROVIDER,
+    buildOmpSnapshot,
+    loadOmpLocalCooldowns,
+    parseOmpAccountList,
+    parseOmpUsageOutput,
+    sanitizeStoredOmpCache
+  } = await import('./omp.mjs')
+  const listed = parseOmpAccountList('1. alpha@example.com\n2. beta@example.com\n3. gamma@example.com\n')
+  const usage = parseOmpUsageOutput(
+    JSON.stringify({
+      generatedAt: Date.parse('2026-12-22T03:00:00.000Z'),
+      reports: [],
+      accountsWithoutUsage: [
+        { provider: OMP_PROVIDER, email: 'alpha@example.com', accountId: 'a1' },
+        { provider: OMP_PROVIDER, email: 'beta@example.com', accountId: 'b2' },
+        { provider: OMP_PROVIDER, email: 'gamma@example.com', accountId: 'c3' }
+      ]
+    })
+  )
+
+  const autoSnap = buildOmpSnapshot({ listed, usage, policies: [] })
+  assert.equal(autoSnap.policyMode, 'auto')
+  assert.equal(autoSnap.pinnedEmail, null)
+  assert.equal(autoSnap.pinnedCount, 0)
+  assert.deepEqual(
+    autoSnap.accounts.map((a) => [a.email, a.pinned]),
+    [
+      ['alpha@example.com', false],
+      ['beta@example.com', false],
+      ['gamma@example.com', false]
+    ]
+  )
+
+  const singleSnap = buildOmpSnapshot({
+    listed,
+    usage,
+    policies: [{ provider: OMP_PROVIDER, account: { email: 'beta@example.com' }, priority: 100 }]
+  })
+  assert.equal(singleSnap.policyMode, 'pinned')
+  assert.equal(singleSnap.pinnedEmail, 'beta@example.com')
+  assert.equal(singleSnap.pinnedCount, 1)
+  assert.equal(singleSnap.accounts[0].email, 'beta@example.com')
+  assert.equal(singleSnap.accounts[0].pinned, true)
+  assert.equal(singleSnap.accounts[1].pinned, false)
+
+  const cooldowns = loadOmpLocalCooldowns({
+    stateFile: '/virtual/state.json',
+    nowMs: Date.parse('2026-12-22T03:00:00.000Z'),
+    readFile: () =>
+      JSON.stringify({
+        cooldowns: [
+          {
+            channel: 'omp',
+            account: 'beta@example.com',
+            until: '2027-01-01T08:00:00Z',
+            reason: 'monthly limit reached'
+          },
+          {
+            channel: 'omp',
+            account: 'alpha@example.com',
+            until: '2026-12-20T00:00:00Z',
+            reason: 'expired'
+          }
+        ]
+      })
+  })
+  const gradSnap = buildOmpSnapshot({
+    listed,
+    usage,
+    cooldowns,
+    policies: [
+      { provider: OMP_PROVIDER, account: { email: 'gamma@example.com' }, priority: 1000 },
+      { provider: OMP_PROVIDER, account: { email: 'beta@example.com' }, priority: 900 },
+      { provider: OMP_PROVIDER, account: { email: 'alpha@example.com' }, priority: 800 }
+    ]
+  })
+  assert.equal(gradSnap.policyMode, 'priority')
+  assert.equal(gradSnap.pinnedEmail, null)
+  assert.equal(gradSnap.pinnedCount, 0)
+  assert.equal(gradSnap.policyCount, 3)
+  assert.deepEqual(
+    gradSnap.accounts.map((a) => [a.email, a.priority, a.pinned, Boolean(a.cooldownUntil)]),
+    [
+      ['gamma@example.com', 1000, false, false],
+      ['beta@example.com', 900, false, true],
+      ['alpha@example.com', 800, false, false]
+    ]
+  )
+  assert.equal(gradSnap.accounts[1].cooldownReason, 'monthly limit reached')
+
+  // Legacy cache stored pinned=true for every priority>0 account; sanitizer normalizes it immediately.
+  const migrated = sanitizeStoredOmpCache({
+    provider: OMP_PROVIDER,
+    accounts: [
+      { index: 1, email: 'alpha@example.com', priority: 500, pinned: true, limits: [] },
+      { index: 2, email: 'beta@example.com', priority: 1000, pinned: true, limits: [] }
+    ]
+  })
+  assert.equal(migrated.policyMode, 'priority')
+  assert.equal(migrated.pinnedEmail, null)
+  assert.equal(migrated.pinnedCount, 0)
+  assert.deepEqual(
+    migrated.accounts.map((a) => [a.email, a.priority, a.pinned]),
+    [
+      ['beta@example.com', 1000, false],
+      ['alpha@example.com', 500, false]
+    ]
+  )
+})
+
 test('panel HTML includes auto-switch toggle + help button, view tabs, and OMP pin controls', () => {
   const html = readFileSync(join(PLUGIN_DIR, 'panel', 'index.html'), 'utf8')
   assert.equal(html.includes('id="auto-switch-row"'), true)
@@ -5229,6 +5341,8 @@ test('panel HTML includes auto-switch toggle + help button, view tabs, and OMP p
   assert.equal(html.includes('id="omp-section"'), true)
   assert.equal(html.includes('omp.pin'), true)
   assert.equal(html.includes('omp.clearPin'), true)
+  assert.equal(html.includes('优先级排序'), true)
+  assert.equal(html.includes('冷却中'), true)
   assert.equal(html.includes('autoSwitch.setEnabled'), true)
   assert.equal(html.includes("zh ? '已暂停' : 'Paused'"), true)
   assert.equal(html.includes('pill paused'), true)

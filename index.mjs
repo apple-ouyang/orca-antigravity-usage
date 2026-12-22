@@ -1413,7 +1413,9 @@ export function formatStatusBarState(
     lines.push(
       state.omp.pinnedCount > 0
         ? `OMP 已钉 (${state.omp.accountCount}号)`
-        : `OMP 轮询 (${state.omp.accountCount}号)`
+        : state.omp.policyMode === 'priority'
+          ? `OMP 按序 (${state.omp.accountCount}号)`
+          : `OMP 轮询 (${state.omp.accountCount}号)`
     )
   }
   if (stale && lastError?.message) {
@@ -1586,6 +1588,7 @@ export function createAgyQuotaController(orca, options = {}) {
   let ompState = {
     status: 'idle',
     provider: OMP_PROVIDER,
+    policyMode: 'auto',
     accounts: [],
     accountCount: 0,
     pinnedEmail: null,
@@ -1956,6 +1959,8 @@ export function createAgyQuotaController(orca, options = {}) {
         pinned: account.pinned === true,
         priority: account.priority ?? null,
         disabledCause: account.disabledCause ?? null,
+        cooldownUntil: account.cooldownUntil ?? null,
+        cooldownReason: account.cooldownReason ?? null,
         withoutUsage: account.withoutUsage === true,
         exhausted: account.exhausted === true,
         limits: Array.isArray(account.limits)
@@ -1976,6 +1981,7 @@ export function createAgyQuotaController(orca, options = {}) {
     return {
       status: ompState.status,
       provider: ompState.provider,
+      policyMode: ompState.policyMode ?? 'auto',
       accounts: enrichOmpAccounts(ompState.accounts, null),
       accountCount: ompState.accountCount,
       pinnedEmail: ompState.pinnedEmail,
@@ -1991,6 +1997,7 @@ export function createAgyQuotaController(orca, options = {}) {
   function syncStateOmpSummary() {
     state.omp = {
       status: ompState.status,
+      policyMode: ompState.policyMode ?? 'auto',
       accountCount: ompState.accountCount,
       pinnedCount: ompState.pinnedCount
     }
@@ -2677,6 +2684,7 @@ export function createAgyQuotaController(orca, options = {}) {
         ...ompState,
         status: cache.ompCache.accounts.length > 0 ? 'stale' : 'idle',
         provider: cache.ompCache.provider ?? OMP_PROVIDER,
+        policyMode: cache.ompCache.policyMode ?? 'auto',
         accounts: enrichOmpAccounts(cache.ompCache.accounts, ledger),
         accountCount: cache.ompCache.accountCount,
         pinnedEmail: cache.ompCache.pinnedEmail,
@@ -4145,11 +4153,13 @@ export function createAgyQuotaController(orca, options = {}) {
         usage: raw?.usage ?? null,
         policies: raw?.policies ?? [],
         ledger,
+        cooldowns: raw?.cooldowns ?? null,
         updatedAt: attemptIso
       })
       ompState = {
         status: 'ok',
         provider: snapshot.provider,
+        policyMode: snapshot.policyMode,
         accounts: snapshot.accounts,
         accountCount: snapshot.accountCount,
         pinnedEmail: snapshot.pinnedEmail,
@@ -4162,6 +4172,7 @@ export function createAgyQuotaController(orca, options = {}) {
       }
       cache.ompCache = {
         provider: snapshot.provider,
+        policyMode: snapshot.policyMode,
         accounts: snapshot.accounts.map(({ plan, expiresAt, expiryNote, autoRenew, ...rest }) => rest),
         accountCount: snapshot.accountCount,
         pinnedEmail: snapshot.pinnedEmail,
@@ -4174,7 +4185,7 @@ export function createAgyQuotaController(orca, options = {}) {
       await syncStatusBar({ onlyIfChanged: true })
       postStateToPanels()
       orca.log(
-        `[agy-usage-status] omp refreshed (${reason}): accounts=${snapshot.accountCount} pinned=${snapshot.pinnedCount}`
+        `[agy-usage-status] omp refreshed (${reason}): accounts=${snapshot.accountCount} mode=${snapshot.policyMode} pinned=${snapshot.pinnedCount} policies=${snapshot.policyCount}`
       )
     } catch (error) {
       if (disposed) {

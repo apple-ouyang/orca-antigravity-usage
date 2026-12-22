@@ -698,6 +698,11 @@
         color: var(--mp-amber);
         background: var(--mp-amber-soft);
       }
+      .pill.priority {
+        color: var(--mp-accent);
+        background: var(--mp-accent-soft);
+        font-variant-numeric: tabular-nums;
+      }
       .pill.danger {
         color: var(--mp-red);
         background: var(--mp-red-soft);
@@ -1897,21 +1902,34 @@
             }
           }
 
-          if (omp && omp.pinnedEmail) {
+          var ompPolicyMode =
+            omp && (omp.policyMode === 'pinned' || omp.policyMode === 'priority' || omp.policyMode === 'auto')
+              ? omp.policyMode
+              : omp && omp.pinnedEmail
+                ? 'pinned'
+                : 'auto'
+          if (ompPolicyMode === 'pinned' && omp && omp.pinnedEmail) {
             setClassIfChanged(elOmpModePill, 'pill pinned')
             setTextIfChanged(elOmpModePill, zh ? '已钉住' : 'Pinned')
             elBtnOmpClearPin.hidden = false
             elBtnOmpClearPin.disabled = ompBusy
             elBtnOmpClearPin.textContent =
               omp.pinningEmail === '__clear__' ? (zh ? '恢复中…' : 'Unpinning…') : zh ? '恢复轮询' : 'Unpin'
+          } else if (ompPolicyMode === 'priority') {
+            setClassIfChanged(elOmpModePill, 'pill priority')
+            setTextIfChanged(elOmpModePill, zh ? '优先级排序' : 'Priority')
+            elBtnOmpClearPin.hidden = false
+            elBtnOmpClearPin.disabled = ompBusy
+            elBtnOmpClearPin.textContent =
+              omp.pinningEmail === '__clear__' ? (zh ? '清除中…' : 'Clearing…') : zh ? '清除排序' : 'Clear'
           } else {
             setClassIfChanged(elOmpModePill, 'pill ok')
             setTextIfChanged(elOmpModePill, zh ? '自动轮询' : 'Auto balance')
             elBtnOmpClearPin.hidden = true
           }
           var ompPinShortTip = zh
-            ? 'OMP 钉住说明：默认在全部 Ultra 号间自动轮询；钉住单号会把 neon / carbon / hydrogen 全部优先路由到该号。点击 ? 查看说明。'
-            : 'OMP Pinning: auto-balances across all Ultra accounts by default; pinning forces neon/carbon/hydrogen to prefer one account. Click ? for details.'
+            ? 'OMP 调度说明：支持自动轮询、多号优先级排序（如按到期梯度）与临时钉住单号。点击 ? 查看说明。'
+            : 'OMP Routing: supports auto-balance, multi-account priority ordering, and single-account pinning. Click ? for details.'
           if (elBtnOmpPinHelp) {
             elBtnOmpPinHelp.title = ompPinShortTip
             elBtnOmpPinHelp.setAttribute('aria-expanded', ompPinHelpOpen ? 'true' : 'false')
@@ -1929,14 +1947,14 @@
                 elOmpPinHelpList,
                 zh
                   ? [
-                      ['自动轮询（默认推荐）', '由 omp 在所有可用 Ultra 账号间自动分摊请求，防止单号撞 429 限额。'],
-                      ['钉住单号（priority=100）', '写入官方 auth.accountPolicies 策略，属 provider 级全局生效——neon / carbon / hydrogen 都会优先落到该单号。'],
-                      ['使用提醒', '适合临时消耗快到期或余量充裕的账号；用完请及时点「取消钉住」或「恢复轮询」，避免单号耗尽。']
+                      ['自动轮询（无策略）', '由 omp 在所有可用 Ultra 账号间自动分摊请求，防止单号撞 429 限额。'],
+                      ['优先级排序（多号 priority）', '为多个账号设置递减 priority（例如按到期顺序 P1000→P300），高优先级可用号先消耗，耗尽或冷却后自动顺延。点「清除排序」会清空全部策略。'],
+                      ['钉住单号（仅 1 条策略）', '写入单条 provider 级 auth.accountPolicies 策略——neon / carbon / hydrogen 都会优先落到该单号；用完请及时点「取消钉住」或「恢复轮询」。']
                     ]
                   : [
-                      ['Auto balance (default)', 'OMP distributes requests across all healthy Ultra accounts to avoid hitting 429 limits on one account.'],
-                      ['Pin account (priority=100)', 'Writes auth.accountPolicies at the provider level — neon, carbon, and hydrogen all prefer the pinned account.'],
-                      ['Best practice', 'Useful for burning down an expiring or fresh account; unpin when done to resume multi-account balancing.']
+                      ['Auto balance (no policies)', 'OMP distributes requests across all healthy Ultra accounts to avoid hitting 429 limits on one account.'],
+                      ['Priority order (multi-account)', 'Assigns descending priorities (e.g. P1000→P300 by expiry) so soonest-expiring healthy accounts drain first and automatically fall through. "Clear" removes all rules.'],
+                      ['Pin account (single rule)', 'Writes one provider-wide auth.accountPolicies rule — neon, carbon, and hydrogen all prefer that account. Unpin when done.']
                     ]
               )
             }
@@ -1947,12 +1965,12 @@
           if (pendingPinEmail) {
             elOmpPinConfirm.hidden = false
             elOmpPinConfirmText.textContent = zh
-              ? '钉住 ' +
+              ? (ompPolicyMode === 'priority' ? '当前是多号优先级排序；改钉 ' : '钉住 ') +
                 pendingPinEmail +
-                ' 后，auth.accountPolicies 为 provider 级全局生效（neon / carbon / hydrogen 均会优先落到该单号）。临时用完请及时点「恢复轮询」。'
-              : 'Pinning ' +
+                ' 后，auth.accountPolicies 将替换为单号全局策略（neon / carbon / hydrogen 均会优先落到该单号）。临时用完请及时点「恢复轮询」。'
+              : (ompPolicyMode === 'priority' ? 'This replaces multi-account priority rules. Pinning ' : 'Pinning ') +
                 pendingPinEmail +
-                ' writes a provider-wide auth.accountPolicies rule (neon / carbon / hydrogen will all prefer this account). Unpin when done.'
+                ' writes a single provider-wide auth.accountPolicies rule (neon / carbon / hydrogen will all prefer this account). Unpin when done.'
             elBtnOmpPinGo.textContent = zh ? '确认钉住' : 'Confirm Pin'
             elBtnOmpPinCancel.textContent = zh ? '取消' : 'Cancel'
             elBtnOmpPinGo.disabled = ompBusy
@@ -1988,17 +2006,34 @@
                 labelSpan.title = acc.email
                 idBox.append(idxSpan, labelSpan)
 
+                var hasPriorityBadge =
+                  ompPolicyMode === 'priority' && typeof acc.priority === 'number' && Number.isFinite(acc.priority) && acc.priority > 0
+                var cooldownActive =
+                  typeof acc.cooldownUntil === 'string' &&
+                  Number.isFinite(Date.parse(acc.cooldownUntil)) &&
+                  Date.parse(acc.cooldownUntil) > nowMs
                 if (acc.pinned) {
                   var pinPill = document.createElement('span')
                   pinPill.className = 'pill pinned'
                   pinPill.textContent = zh ? '已钉住' : 'Pinned'
                   idBox.append(pinPill)
+                } else if (hasPriorityBadge) {
+                  var prioPill = document.createElement('span')
+                  prioPill.className = 'pill priority'
+                  prioPill.textContent = 'P' + acc.priority
+                  prioPill.title = 'auth.accountPolicies priority=' + acc.priority
+                  idBox.append(prioPill)
                 }
                 if (acc.disabledCause) {
                   var disPill = document.createElement('span')
                   disPill.className = 'pill danger'
                   disPill.textContent = zh ? '已禁用' : 'Disabled'
                   idBox.append(disPill)
+                } else if (cooldownActive) {
+                  var cdPill = document.createElement('span')
+                  cdPill.className = 'pill danger'
+                  cdPill.textContent = zh ? '冷却中' : 'Cooldown'
+                  idBox.append(cdPill)
                 } else if (acc.exhausted) {
                   var exhPill = document.createElement('span')
                   exhPill.className = 'pill danger'
@@ -2081,6 +2116,16 @@
                   disErr.className = 'account-error'
                   disErr.textContent = acc.disabledCause
                   card.append(disErr)
+                } else if (cooldownActive) {
+                  var cdErr = document.createElement('div')
+                  cdErr.className = 'account-error'
+                  var cdTime = formatLocalTime(acc.cooldownUntil, nowMs)
+                  cdErr.textContent =
+                    (zh ? '本机冷却至 ' : 'Local cooldown until ') +
+                    (cdTime || acc.cooldownUntil) +
+                    (acc.cooldownReason ? ' · ' + acc.cooldownReason : '')
+                  cdErr.title = formatLocalFull(acc.cooldownUntil)
+                  card.append(cdErr)
                 }
 
                 var limits = Array.isArray(acc.limits) ? acc.limits : []
