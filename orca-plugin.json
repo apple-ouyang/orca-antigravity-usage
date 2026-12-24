@@ -4,7 +4,7 @@
   "execution": "trusted-worker",
   "id": "antigravity-usage",
   "name": "Antigravity Usage",
-  "version": "1.5.4",
+  "version": "1.5.5",
   "description": "Monitor Antigravity (agy CLI) and OMP (Google AI Ultra) quota and account health in Orca with manual/auto switching and OMP account pinning.",
   "author": {
     "name": "apple-ouyang",
@@ -153,6 +153,28 @@
         "type": "string",
         "default": "https://resetgemini.com/rss.xml",
         "placeholder": "https://resetgemini.com/rss.xml"
+      },
+      {
+        "key": "autoWakeupEnabled",
+        "title": "Auto wake-up after weekly reset (experimental)",
+        "description": "Off by default. Sends one lightweight 'ping' via the official agy CLI in an isolated sandbox 1–60 minutes (randomized) after a pooled account's weekly quota resets (or is unstarted at 0% used) to start the next 7-day cycle immediately. Unattended prompts carry a small Terms of Service risk; requires saved tokens.",
+        "type": "boolean",
+        "default": false
+      },
+      {
+        "key": "autoWakeupScope",
+        "title": "Auto wake-up bucket scope",
+        "description": "Which weekly quota bucket to wake after reset. Defaults to Gemini only (gemini-helium-low); choose 'both' to also wake Claude/GPT (claude-sonnet-5-5-low).",
+        "type": "string",
+        "default": "gemini",
+        "enum": [
+          "gemini",
+          "both"
+        ],
+        "enumLabels": [
+          "Gemini weekly only (default)",
+          "Both Gemini and Claude/GPT weekly"
+        ]
       }
     ]
   },

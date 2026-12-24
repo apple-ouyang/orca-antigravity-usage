@@ -825,6 +825,10 @@
         <div id="sync-banner-text"></div>
       </div>
 
+      <div id="wakeup-banner" class="banner info" hidden>
+        <div id="wakeup-banner-text"></div>
+      </div>
+
       <div id="meta-drawer" class="drawer" hidden>
         <div class="drawer-head">
           <span id="meta-title" class="drawer-title">Plan & Expiry</span>
@@ -943,6 +947,8 @@
         var elBtnSyncCancel = document.getElementById('btn-sync-cancel')
         var elSyncBanner = document.getElementById('sync-banner')
         var elSyncBannerText = document.getElementById('sync-banner-text')
+        var elWakeupBanner = document.getElementById('wakeup-banner')
+        var elWakeupBannerText = document.getElementById('wakeup-banner-text')
         var elMetaDrawer = document.getElementById('meta-drawer')
         var elMetaTitle = document.getElementById('meta-title')
         var elMetaPresets = document.getElementById('meta-presets')
@@ -1556,6 +1562,24 @@
             elSyncBannerText.textContent = syncing.message
           } else {
             elSyncBanner.hidden = true
+          }
+
+          if (elWakeupBanner && elWakeupBannerText) {
+            var wakeupOn = state && state.autoWakeupEnabled === true
+            var wakeupPending =
+              state && state.weeklyWakeup && Array.isArray(state.weeklyWakeup.pending) ? state.weeklyWakeup.pending : []
+            if (wakeupOn && wakeupPending.length > 0) {
+              var nextClock = formatLocalTime(wakeupPending[0].plannedRunAt, currentMs)
+              elWakeupBanner.hidden = false
+              setTextIfChanged(
+                elWakeupBannerText,
+                zh
+                  ? '自动点亮：' + wakeupPending.length + ' 个待发 ping（最早 ' + nextClock + '）'
+                  : 'Auto wake-up: ' + wakeupPending.length + ' pending ping (next ' + nextClock + ')'
+              )
+            } else {
+              elWakeupBanner.hidden = true
+            }
           }
 
           var bannerMsg = null

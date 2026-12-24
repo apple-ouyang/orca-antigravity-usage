@@ -1124,9 +1124,14 @@ test('public release manifest and subscription defaults contain no private paths
   const manifest = JSON.parse(readFileSync(join(PLUGIN_DIR, 'orca-plugin.json'), 'utf8'))
   assert.equal(manifest.manifestVersion, 2)
   assert.equal(manifest.id, 'antigravity-usage')
-  assert.equal(manifest.version, '1.5.3')
+  assert.equal(manifest.version, '1.5.5')
   const autoSwitchSetting = manifest.contributes.settings.find((item) => item.key === 'autoSwitchEnabled')
   assert.equal(autoSwitchSetting?.default, false)
+  const autoWakeupSetting = manifest.contributes.settings.find((item) => item.key === 'autoWakeupEnabled')
+  assert.equal(autoWakeupSetting?.default, false)
+  const autoWakeupScopeSetting = manifest.contributes.settings.find((item) => item.key === 'autoWakeupScope')
+  assert.equal(autoWakeupScopeSetting?.default, 'gemini')
+  assert.deepEqual(autoWakeupScopeSetting?.enum, ['gemini', 'both'])
   const strategySetting = manifest.contributes.settings.find((item) => item.key === 'autoSwitchStrategy')
   assert.equal(strategySetting?.default, 'gemini')
   assert.deepEqual(strategySetting?.enum, ['gemini', 'opus', 'either'])
@@ -5682,4 +5687,248 @@ test('cli status marks Orca-paused accounts and excludes them from the switch po
   } finally {
     rmSync(dataDir, { recursive: true, force: true })
   }
+})
+
+test('weekly wakeup helpers enforce 1-60m jitter, safety margin, scope filtering, and cross-cycle cooldown', async () => {
+  const {
+    buildWeeklyWakeupArgs,
+    evaluateWeeklyWindowForWakeup,
+    findWeeklyWakeupWindows,
+    pickRandomWakeupDelayMs,
+    reconcileWeeklyWakeups
+  } = await import('./weekly-wakeup.mjs')
+
+  assert.equal(pickRandomWakeupDelayMs(() => 0), 60_000)
+  assert.equal(pickRandomWakeupDelayMs(() => 1), 60 * 60_000)
+  assert.equal(pickRandomWakeupDelayMs(() => Number.NaN), 30.5 * 60_000)
+
+  const geminiArgs = buildWeeklyWakeupArgs('gemini')
+  assert.deepEqual(geminiArgs.slice(0, 4), ['-p', 'ping', '--model', 'gemini-helium-low'])
+  assert.ok(geminiArgs.includes('--no-server'))
+  assert.ok(geminiArgs.includes('--disable-slash-commands'))
+  const claudeArgs = buildWeeklyWakeupArgs('claude')
+  assert.deepEqual(claudeArgs.slice(0, 4), ['-p', 'ping', '--model', 'claude-sonnet-5-5-low'])
+
+  const nowMs = Date.parse('2026-12-24T10:00:00.000Z')
+  assert.equal(
+    evaluateWeeklyWindowForWakeup(
+      { id: 'gemini-weekly', group: 'Gemini', window: 'weekly', usedPct: 0, resetsAt: '2026-12-31T10:00:00.000Z' },
+      nowMs
+    ).eligible,
+    false
+  )
+  assert.equal(
+    evaluateWeeklyWindowForWakeup(
+      { id: 'gemini-weekly', group: 'Gemini', window: 'weekly', usedPct: 98, resetsAt: '2026-12-24T09:59:30.000Z' },
+      nowMs
+    ).eligible,
+    false
+  )
+  assert.deepEqual(
+    evaluateWeeklyWindowForWakeup(
+      { id: 'gemini-weekly', group: 'Gemini', window: 'weekly', usedPct: 98, resetsAt: '2026-12-24T09:58:00.000Z' },
+      nowMs
+    ),
+    {
+      eligible: true,
+      reason: 'reset_passed',
+      cycleKey: 'reset:2026-12-24T09:58:00.000Z'
+    }
+  )
+  assert.equal(
+    evaluateWeeklyWindowForWakeup(
+      { id: '3p-weekly', group: 'Claude/GPT', window: 'weekly', usedPct: 0, resetsAt: null },
+      nowMs
+    ).reason,
+    'unstarted'
+  )
+  assert.equal(
+    evaluateWeeklyWindowForWakeup(
+      { id: '3p-weekly', group: 'Claude/GPT', window: 'weekly', usedPct: 40, resetsAt: null },
+      nowMs
+    ).eligible,
+    false
+  )
+
+  const windows = [
+    { id: 'gemini-weekly', group: 'Gemini', window: 'weekly', usedPct: 0, resetsAt: null },
+    { id: 'gemini-5h', group: 'Gemini', window: '5h', usedPct: 0, resetsAt: null },
+    { id: '3p-weekly', group: 'Claude/GPT', window: 'weekly', usedPct: 0, resetsAt: null }
+  ]
+  assert.deepEqual(findWeeklyWakeupWindows(windows, 'gemini').map((item) => item.bucket), ['gemini'])
+  assert.deepEqual(findWeeklyWakeupWindows(windows, 'both').map((item) => item.bucket), ['gemini', 'claude'])
+
+  const accounts = [
+    { id: 'acc-ok', origin: 'orca', inSwitchPool: true, orcaPaused: false, status: 'ok', windows },
+    { id: 'acc-paused', origin: 'orca', inSwitchPool: false, orcaPaused: true, status: 'ok', windows },
+    { id: 'acc-dead', origin: 'orca', inSwitchPool: true, orcaPaused: false, status: 'error', lastError: { kind: 'signed_out', message: 'out' }, windows },
+    { id: 'acc-tos', origin: 'orca', inSwitchPool: true, orcaPaused: false, status: 'error', lastError: { kind: 'tos_disabled', message: 'tos' }, windows }
+  ]
+
+  const first = reconcileWeeklyWakeups({ accounts, wakeupState: null, scope: 'gemini', nowMs, randomFn: () => 0.5 })
+  assert.equal(Object.keys(first.state.pendingByKey).length, 1)
+  assert.equal(first.state.pendingByKey['acc-ok::gemini'].plannedRunAt, '2026-12-24T10:30:30.000Z')
+  assert.equal(first.due.length, 0)
+
+  // Regression: a reset:* success followed immediately by unstarted:* still respects the 10-minute cooldown.
+  const cooled = reconcileWeeklyWakeups({
+    accounts,
+    wakeupState: {
+      pendingByKey: {},
+      historyByKey: {
+        'acc-ok::gemini': {
+          cycleKey: 'reset:2026-12-24T09:58:00.000Z',
+          lastTriggeredAt: '2026-12-24T09:55:00.000Z',
+          lastStatus: 'ok'
+        }
+      }
+    },
+    scope: 'gemini',
+    nowMs,
+    randomFn: () => 0
+  })
+  assert.equal(Object.keys(cooled.state.pendingByKey).length, 0)
+})
+
+test('createAgyQuotaController keeps auto wake-up off by default and verifies live quota before pinging', async () => {
+  let currentNowMs = Date.parse('2026-12-24T10:00:00.000Z')
+  const storage = new Map()
+  const secrets = new Map()
+  const credJson = JSON.stringify({
+    auth_method: 'google',
+    id_token_email: 'pool@example.com',
+    token: { access_token: 'tok-test' }
+  })
+  secrets.set(secretKeyForAccount('acc-pool'), credJson)
+  storage.set(STORAGE_CACHE_KEY, {
+    version: 1,
+    credentialAccountIds: ['acc-pool'],
+    accounts: {
+      'acc-pool': {
+        id: 'acc-pool',
+        label: 'pool@example.com',
+        email: 'pool@example.com',
+        updatedAt: '2026-12-24T08:00:00.000Z',
+        windows: [
+          { id: 'gemini-weekly', group: 'Gemini', groupShort: 'Gm', window: 'weekly', usedPct: 98, resetsAt: '2026-12-24T09:50:00.000Z' }
+        ]
+      }
+    }
+  })
+
+  const settings = { autoWakeupEnabled: false, autoWakeupScope: 'gemini', globalResetFeedEnabled: false }
+  const pingCalls = []
+  let sandboxQuotaReads = 0
+  let sandboxQuotaMode = 'still_exhausted'
+  const orca = {
+    log() {},
+    host: {
+      async call(method, params) {
+        if (method === 'settings.get') return { settings }
+        if (method === 'storage.get') return { value: storage.get(params.key) }
+        if (method === 'storage.set') {
+          storage.set(params.key, params.value)
+          return { ok: true }
+        }
+        if (method === 'secrets.get') return { value: secrets.get(params.key) ?? null }
+        if (method === 'secrets.set') {
+          secrets.set(params.key, params.value)
+          return { ok: true }
+        }
+        if (method === 'statusBar.update') return { ok: true }
+        return null
+      }
+    },
+    panels: { post() {} }
+  }
+
+  const controller = createAgyQuotaController(orca, {
+    now: () => currentNowMs,
+    weeklyWakeupRandom: () => 0,
+    weeklyWakeupPollMs: 0,
+    fetchRoster: async () => ({
+      activeAccountId: 'acc-pool',
+      selectedAccountId: 'acc-pool',
+      currentAccount: { email: 'pool@example.com', identityKnown: true, unread: false },
+      accounts: [{ id: 'acc-pool', label: 'pool@example.com', email: 'pool@example.com', active: true, origin: 'orca' }]
+    }),
+    fetchPausedAccountIds: async () => [],
+    fetchQuota: async () => ({
+      windows: [
+        { id: 'gemini-weekly', group: 'Gemini', groupShort: 'Gm', window: 'weekly', usedPct: 98, resetsAt: '2026-12-24T09:50:00.000Z' }
+      ]
+    }),
+    fetchQuotaWithCredential: async () => {
+      sandboxQuotaReads += 1
+      if (sandboxQuotaMode === 'still_exhausted') {
+        return {
+          windows: [
+            { id: 'gemini-weekly', group: 'Gemini', groupShort: 'Gm', window: 'weekly', usedPct: 100, resetsAt: '2026-12-24T09:50:00.000Z' }
+          ]
+        }
+      }
+      if (sandboxQuotaMode === 'ready') {
+        sandboxQuotaMode = 'ticking'
+        return {
+          windows: [{ id: 'gemini-weekly', group: 'Gemini', groupShort: 'Gm', window: 'weekly', usedPct: 0, resetsAt: null }]
+        }
+      }
+      return {
+        windows: [
+          { id: 'gemini-weekly', group: 'Gemini', groupShort: 'Gm', window: 'weekly', usedPct: 0, resetsAt: '2026-12-31T10:15:00.000Z' }
+        ]
+      }
+    },
+    runWeeklyWakeupPing: async (args) => {
+      pingCalls.push(args)
+      return { ok: true }
+    },
+    listPairedServers: () => []
+  })
+
+  await controller.loadConfig()
+  await controller.hydrateFromCache()
+  assert.equal(controller.getPublicState().autoWakeupEnabled, false)
+  assert.equal((await controller.runWeeklyWakeupTick()).executed, 0)
+  assert.equal(pingCalls.length, 0)
+
+  // Enable wake-up: first tick schedules 1m later (randomFn=0), does not fire immediately.
+  settings.autoWakeupEnabled = true
+  await controller.loadConfig()
+  const scheduled = await controller.runWeeklyWakeupTick()
+  assert.equal(scheduled.scheduled, 1)
+  assert.equal(scheduled.executed, 0)
+  assert.equal(pingCalls.length, 0)
+
+  // Advance past 1m while live /usage still says 100% used: must NOT ping!
+  currentNowMs += 2 * 60_000
+  const skipped = await controller.runWeeklyWakeupTick()
+  assert.equal(skipped.executed, 0)
+  assert.equal(pingCalls.length, 0)
+  assert.equal(sandboxQuotaReads, 1)
+  assert.equal(controller.getPublicState().weeklyWakeup.recent[0].lastStatus, 'skipped_not_reset')
+
+  // Advance past 10m cooldown, flip live /usage to reset (0% used, unstarted): schedules then pings once and refreshes timer.
+  currentNowMs += 11 * 60_000
+  sandboxQuotaMode = 'ready'
+  const rescheduled = await controller.runWeeklyWakeupTick()
+  assert.equal(rescheduled.scheduled, 1)
+  assert.equal(pingCalls.length, 0)
+
+  currentNowMs += 2 * 60_000
+  const fired = await controller.runWeeklyWakeupTick()
+  assert.equal(fired.executed, 1)
+  assert.equal(pingCalls.length, 1)
+  assert.equal(pingCalls[0].bucket, 'gemini')
+  assert.equal(pingCalls[0].model, 'gemini-helium-low')
+  assert.equal(controller.getPublicState().weeklyWakeup.recent[0].lastStatus, 'ok')
+  assert.equal(controller.getPublicState().windows[0].resetsAt, '2026-12-31T10:15:00.000Z')
+
+  // Once the 7-day countdown is ticking, subsequent ticks do nothing.
+  currentNowMs += 30 * 60_000
+  const idle = await controller.runWeeklyWakeupTick()
+  assert.equal(idle.scheduled, 0)
+  assert.equal(pingCalls.length, 1)
+
+  controller.dispose()
 })
