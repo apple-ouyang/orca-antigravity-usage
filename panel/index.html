@@ -811,6 +811,25 @@
         <ul id="auto-switch-help-list" class="help-list"></ul>
       </div>
 
+      <div id="auto-wakeup-row" class="auto-switch-row">
+        <div id="auto-wakeup-control" class="switch-control">
+          <label class="switch-label" for="auto-wakeup-toggle">
+            <span id="auto-wakeup-label">Auto wake-up</span>
+            <input id="auto-wakeup-toggle" class="switch-input" type="checkbox" role="switch" aria-checked="false" />
+          </label>
+          <button id="btn-auto-wakeup-help" type="button" class="help-icon-btn" aria-expanded="false" aria-label="Auto wake-up help">?</button>
+        </div>
+        <select id="wakeup-scope-select" class="strategy-select" aria-label="Auto wake-up bucket scope" hidden>
+          <option value="gemini">Gemini only</option>
+          <option value="both">Gemini + Claude</option>
+        </select>
+      </div>
+
+      <div id="auto-wakeup-help-box" class="confirm-box" hidden>
+        <div id="auto-wakeup-help-text" class="confirm-text"></div>
+        <ul id="auto-wakeup-help-list" class="help-list"></ul>
+      </div>
+
       <div id="sync-confirm" class="confirm-box" hidden>
         <div id="sync-confirm-text" class="confirm-text">
           Captures tokens only for saved Orca accounts that do not have one yet, restores your active account, then checks just those new tokens in isolated sandboxes. The current account's quota is left unchanged. Avoid starting new agy sessions during sync.
@@ -927,6 +946,14 @@
         var elAutoSwitchHelpBox = document.getElementById('auto-switch-help-box')
         var elAutoSwitchHelpText = document.getElementById('auto-switch-help-text')
         var elAutoSwitchHelpList = document.getElementById('auto-switch-help-list')
+        var elAutoWakeupControl = document.getElementById('auto-wakeup-control')
+        var elAutoWakeupLabel = document.getElementById('auto-wakeup-label')
+        var elAutoWakeupToggle = document.getElementById('auto-wakeup-toggle')
+        var elBtnAutoWakeupHelp = document.getElementById('btn-auto-wakeup-help')
+        var elAutoWakeupHelpBox = document.getElementById('auto-wakeup-help-box')
+        var elAutoWakeupHelpText = document.getElementById('auto-wakeup-help-text')
+        var elAutoWakeupHelpList = document.getElementById('auto-wakeup-help-list')
+        var elWakeupScopeSelect = document.getElementById('wakeup-scope-select')
         var elSyncConfirm = document.getElementById('sync-confirm')
         var elSyncConfirmText = document.getElementById('sync-confirm-text')
 
@@ -942,6 +969,7 @@
         }
         var pendingPinEmail = null
         var autoSwitchHelpOpen = false
+        var autoWakeupHelpOpen = false
         var ompPinHelpOpen = false
         var elBtnSyncGo = document.getElementById('btn-sync-go')
         var elBtnSyncCancel = document.getElementById('btn-sync-cancel')
@@ -1555,6 +1583,68 @@
             elStrategySelect.title = zh
               ? '自动切号策略：默认仅看 Gemini 额度；也可切换为 Opus (Claude/GPT) 额度耗尽时切号。'
               : 'Auto-switch strategy: defaults to Gemini quota only; can also switch when Opus (Claude/GPT) quota is exhausted.'
+          }
+
+          var wakeupOn = state && state.autoWakeupEnabled === true
+          var wakeupScope = state && state.autoWakeupScope === 'both' ? 'both' : 'gemini'
+          var wakeupScopeLabels = zh
+            ? { gemini: '点亮：仅 Gemini', both: '点亮：Gemini + Claude' }
+            : { gemini: 'Gemini only', both: 'Gemini + Claude' }
+          if (elWakeupScopeSelect && elWakeupScopeSelect.options) {
+            for (var wsIdx = 0; wsIdx < elWakeupScopeSelect.options.length; wsIdx += 1) {
+              var wsOpt = elWakeupScopeSelect.options[wsIdx]
+              if (wsOpt && wakeupScopeLabels[wsOpt.value]) {
+                wsOpt.textContent = wakeupScopeLabels[wsOpt.value]
+              }
+            }
+          }
+          var wakeupTip = zh
+            ? '自动点亮（默认关）：周额度重置到 0% 后，随机延迟 1–60 分钟用官方 agy 沙箱发 1 条 ping，立即启动下一个 7 天周期。'
+            : 'Auto wake-up (off by default): waits 1–60m (random) after weekly reset to 0%, then sends one lightweight ping via official agy sandbox.'
+          if (elAutoWakeupLabel) {
+            setTextIfChanged(elAutoWakeupLabel, zh ? '自动点亮' : 'Auto wake-up')
+          }
+          if (elAutoWakeupControl) {
+            elAutoWakeupControl.title = wakeupTip
+          }
+          if (elAutoWakeupToggle) {
+            elAutoWakeupToggle.checked = wakeupOn
+            elAutoWakeupToggle.setAttribute('aria-checked', wakeupOn ? 'true' : 'false')
+            elAutoWakeupToggle.disabled = globalBusy
+          }
+          if (elBtnAutoWakeupHelp) {
+            elBtnAutoWakeupHelp.title = wakeupTip
+            elBtnAutoWakeupHelp.setAttribute('aria-expanded', autoWakeupHelpOpen ? 'true' : 'false')
+          }
+          if (elAutoWakeupHelpBox && elAutoWakeupHelpText && elAutoWakeupHelpList) {
+            elAutoWakeupHelpBox.hidden = !autoWakeupHelpOpen
+            if (autoWakeupHelpOpen) {
+              setTextIfChanged(
+                elAutoWakeupHelpText,
+                zh
+                  ? '实验功能（默认关闭）：仅在周额度恢复到 0% 且未起表时触发，用官方 agy 独立沙箱发 1 条 ping：'
+                  : 'Experimental (off by default): triggers only when weekly usage is back to 0% without an active reset countdown:'
+              )
+              renderHelpList(
+                elAutoWakeupHelpList,
+                zh
+                  ? [
+                      ['触发保护', '发前二次查 /usage；已用过或已在倒计时则跳过。'],
+                      ['范围过滤', '仅作用于切号池内健康且已存令牌的账号，跳过暂停/停用/登出号。'],
+                      ['随机与冷却', '1–60 分钟随机延迟，同号同池至少间隔 10 分钟；无人值守请求有小概率风控。']
+                    ]
+                  : [
+                      ['Live check', 'Re-checks /usage before pinging; skips exhausted or active timers.'],
+                      ['Pool filter', 'Only healthy, tokenized accounts in the switch pool; skips paused/blocked/signed-out.'],
+                      ['Jitter & risk', '1–60m random delay, 10m cooldown per bucket. Small ToS risk for unattended prompts.']
+                    ]
+              )
+            }
+          }
+          if (elWakeupScopeSelect) {
+            elWakeupScopeSelect.hidden = !wakeupOn
+            elWakeupScopeSelect.disabled = globalBusy
+            elWakeupScopeSelect.value = wakeupScope
           }
 
           if (syncing.running && syncing.message) {
@@ -2329,6 +2419,22 @@
           elBtnAutoSwitchHelp.addEventListener('click', function () {
             autoSwitchHelpOpen = !autoSwitchHelpOpen
             if (latest) render(latest)
+          })
+        }
+        if (elAutoWakeupToggle) {
+          elAutoWakeupToggle.addEventListener('change', function () {
+            void runAction('autoWakeup.setEnabled', { enabled: Boolean(elAutoWakeupToggle.checked) }, 25000)
+          })
+        }
+        if (elBtnAutoWakeupHelp) {
+          elBtnAutoWakeupHelp.addEventListener('click', function () {
+            autoWakeupHelpOpen = !autoWakeupHelpOpen
+            if (latest) render(latest)
+          })
+        }
+        if (elWakeupScopeSelect) {
+          elWakeupScopeSelect.addEventListener('change', function () {
+            void runAction('autoWakeup.setScope', { scope: elWakeupScopeSelect.value }, 25000)
           })
         }
         if (elBtnOmpPinHelp) {

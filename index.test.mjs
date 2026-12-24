@@ -1124,7 +1124,7 @@ test('public release manifest and subscription defaults contain no private paths
   const manifest = JSON.parse(readFileSync(join(PLUGIN_DIR, 'orca-plugin.json'), 'utf8'))
   assert.equal(manifest.manifestVersion, 2)
   assert.equal(manifest.id, 'antigravity-usage')
-  assert.equal(manifest.version, '1.5.5')
+  assert.equal(manifest.version, '1.5.6')
   const autoSwitchSetting = manifest.contributes.settings.find((item) => item.key === 'autoSwitchEnabled')
   assert.equal(autoSwitchSetting?.default, false)
   const autoWakeupSetting = manifest.contributes.settings.find((item) => item.key === 'autoWakeupEnabled')
@@ -5930,5 +5930,52 @@ test('createAgyQuotaController keeps auto wake-up off by default and verifies li
   assert.equal(idle.scheduled, 0)
   assert.equal(pingCalls.length, 1)
 
+  controller.dispose()
+})
+
+test('panel auto wake-up switch and scope persist via cache overrides and reset on settings change', async () => {
+  const html = readFileSync(join(PLUGIN_DIR, 'panel/index.html'), 'utf8')
+  assert.match(html, /id="auto-wakeup-toggle"/)
+  assert.match(html, /id="wakeup-scope-select"/)
+  assert.match(html, /autoWakeup\.setEnabled/)
+  assert.match(html, /autoWakeup\.setScope/)
+
+  const storage = new Map()
+  const settings = { autoWakeupEnabled: false, autoWakeupScope: 'gemini', globalResetFeedEnabled: false }
+  const orca = {
+    log() {},
+    host: {
+      async call(method, params) {
+        if (method === 'settings.get') return { settings }
+        if (method === 'storage.get') return { value: storage.get(params.key) }
+        if (method === 'storage.set') {
+          storage.set(params.key, params.value)
+          return { ok: true }
+        }
+        if (method === 'statusBar.update') return { ok: true }
+        return null
+      }
+    },
+    panels: { post() {} }
+  }
+  const controller = createAgyQuotaController(orca, {
+    weeklyWakeupPollMs: 0,
+    fetchRoster: async () => ({ activeAccountId: null, selectedAccountId: null, currentAccount: null, accounts: [] }),
+    fetchPausedAccountIds: async () => [],
+    listPairedServers: () => []
+  })
+  await controller.loadConfig()
+  await controller.hydrateFromCache()
+  assert.equal(controller.getPublicState().autoWakeupEnabled, false)
+  assert.equal(controller.getPublicState().autoWakeupScope, 'gemini')
+
+  const onState = await controller.setAutoWakeupEnabled({ enabled: true })
+  assert.equal(onState.autoWakeupEnabled, true)
+  const bothState = await controller.setAutoWakeupScope({ scope: 'both' })
+  assert.equal(bothState.autoWakeupScope, 'both')
+
+  await controller.handleSettingsChanged()
+  assert.equal(controller.getPublicState().autoWakeupEnabled, false)
+  assert.equal(controller.getPublicState().autoWakeupScope, 'gemini')
   controller.dispose()
 })
