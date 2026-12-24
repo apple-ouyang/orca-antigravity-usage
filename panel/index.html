@@ -1681,8 +1681,8 @@
             }
           }
           var wakeupTip = zh
-            ? '自动唤醒（默认关）：周额度重置到 0% 后，随机延迟 1–60 分钟用官方 agy 沙箱发 1 条 ping，立即启动下一个 7 天周期。'
-            : 'Auto wake-up (off by default): waits 1–60m (random) after weekly reset to 0%, then sends one lightweight ping via official agy sandbox.'
+            ? '周额度一重置，自动发一条消息帮你把下一个 7 天倒计时立刻开启，免得白白浪费时间。'
+            : 'Automatically sends one ping after weekly quota resets so your next 7-day cycle starts ticking right away.'
           if (elAutoWakeupLabel) {
             setTextIfChanged(elAutoWakeupLabel, zh ? '自动唤醒' : 'Auto wake-up')
           }
@@ -1704,21 +1704,23 @@
               setTextIfChanged(
                 elAutoWakeupHelpText,
                 zh
-                  ? '实验功能（默认关闭）：仅在周额度恢复到 0% 且未起表时触发，用官方 agy 独立沙箱发 1 条 ping：'
-                  : 'Experimental (off by default): triggers only when weekly usage is back to 0% without an active reset countdown:'
+                  ? '作用：周额度一重置（或还没开始倒计时），就自动帮你发一条消息，让下一个 7 天周期马上开始计时，免得忘了用白白浪费时间。'
+                  : 'Starts your next 7-day quota cycle automatically by sending one quick ping right after a weekly reset, so you do not lose time waiting for your first prompt.'
               )
               renderHelpList(
                 elAutoWakeupHelpList,
                 zh
                   ? [
-                      ['触发保护', '发前二次查 /usage；已用过或已在倒计时则跳过。'],
-                      ['范围过滤', '仅作用于切号池内健康且已存令牌的账号，跳过暂停/停用/登出号。'],
-                      ['随机与冷却', '1–60 分钟随机延迟，同号同池至少间隔 10 分钟；无人值守请求有小概率风控。']
+                      ['怎么发', '随机等 1–60 分钟后，用官方 agy 在后台发一句 ping（不切号、不改当前登录）。'],
+                      ['不会乱发', '发之前会再查一次额度；已经用过或已经在倒计时的会跳过，同一周期不会连发。'],
+                      ['只管好号', '只对切号池里正常、且已录令牌的账号生效；暂停、失效、封禁的号自动跳过。'],
+                      ['风险提示', '默认关闭；后台自动发消息有小概率触发风控。']
                     ]
                   : [
-                      ['Live check', 'Re-checks /usage before pinging; skips exhausted or active timers.'],
-                      ['Pool filter', 'Only healthy, tokenized accounts in the switch pool; skips paused/blocked/signed-out.'],
-                      ['Jitter & risk', '1–60m random delay, 10m cooldown per bucket. Small ToS risk for unattended prompts.']
+                      ['How it runs', 'Waits 1–60 minutes (random), then sends one "ping" via official agy in the background without touching your active login.'],
+                      ['No spam', 'Re-checks live quota first; skips if already used or already counting down, with a 10-minute cooldown.'],
+                      ['Which accounts', 'Only healthy, tokenized accounts in the switch pool; skips paused, blocked, and signed-out accounts.'],
+                      ['Heads-up', 'Off by default. Unattended automated prompts carry a small Terms of Service risk.']
                     ]
               )
             }
