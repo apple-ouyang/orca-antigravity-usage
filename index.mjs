@@ -554,6 +554,8 @@ export function sanitizeStoredCache(raw) {
     autoSwitchOverride: null,
     autoSwitchPanelOverride: null,
     autoSwitchStrategyOverride: null,
+    autoWakeupPanelOverride: null,
+    autoWakeupScopeOverride: null,
     ompCache: null,
     lastGlobalReset: null,
     serviceWatchSince: null,
@@ -644,6 +646,11 @@ export function sanitizeStoredCache(raw) {
     typeof raw.autoSwitchStrategyOverride === 'string' && raw.autoSwitchStrategyOverride.trim()
       ? normalizeAutoSwitchStrategy(raw.autoSwitchStrategyOverride)
       : null
+  const autoWakeupPanelOverride = typeof raw.autoWakeupPanelOverride === 'boolean' ? raw.autoWakeupPanelOverride : null
+  const autoWakeupScopeOverride =
+    typeof raw.autoWakeupScopeOverride === 'string' && raw.autoWakeupScopeOverride.trim()
+      ? normalizeWeeklyWakeupScope(raw.autoWakeupScopeOverride)
+      : null
   const ompCache = sanitizeStoredOmpCache(raw.ompCache)
   const lastGlobalReset = sanitizeLastGlobalReset(raw.lastGlobalReset)
   const serviceWatchSince =
@@ -672,6 +679,8 @@ export function sanitizeStoredCache(raw) {
     autoSwitchOverride,
     autoSwitchPanelOverride,
     autoSwitchStrategyOverride,
+    autoWakeupPanelOverride,
+    autoWakeupScopeOverride,
     ompCache,
     lastGlobalReset,
     serviceWatchSince,
@@ -2040,6 +2049,23 @@ export function createAgyQuotaController(orca, options = {}) {
     return cache.autoSwitchStrategyOverride ?? config.autoSwitchStrategy ?? DEFAULT_AUTO_SWITCH_STRATEGY
   }
 
+  function effectiveAutoWakeupEnabled() {
+    if (remoteModeState.mode === 'remote') {
+      return remoteAutoWakeupEnabled
+    }
+    if (typeof cache.autoWakeupPanelOverride === 'boolean') {
+      return cache.autoWakeupPanelOverride
+    }
+    return config.autoWakeupEnabled === true
+  }
+
+  function effectiveAutoWakeupScope() {
+    if (remoteModeState.mode === 'remote') {
+      return remoteAutoWakeupScope
+    }
+    return cache.autoWakeupScopeOverride ?? config.autoWakeupScope ?? DEFAULT_WEEKLY_WAKEUP_SCOPE
+  }
+
   function enrichOmpAccounts(accounts, ledger) {
     if (!Array.isArray(accounts)) {
       return []
@@ -2159,8 +2185,8 @@ export function createAgyQuotaController(orca, options = {}) {
             ? { ...cache.lastGlobalReset }
             : null,
       resetChecking: remoteModeState.mode === 'remote' ? remoteResetChecking : resetChecking,
-      autoWakeupEnabled: remoteModeState.mode === 'remote' ? remoteAutoWakeupEnabled : config.autoWakeupEnabled === true,
-      autoWakeupScope: remoteModeState.mode === 'remote' ? remoteAutoWakeupScope : config.autoWakeupScope,
+      autoWakeupEnabled: effectiveAutoWakeupEnabled(),
+      autoWakeupScope: effectiveAutoWakeupScope(),
       weeklyWakeup:
         remoteModeState.mode === 'remote'
           ? remoteWeeklyWakeup
@@ -2294,7 +2320,7 @@ export function createAgyQuotaController(orca, options = {}) {
       disposed ||
       promptLatched ||
       remoteModeState.mode !== 'local' ||
-      config.autoWakeupEnabled !== true ||
+      effectiveAutoWakeupEnabled() !== true ||
       weeklyWakeupPollMs <= 0
     ) {
       stopWeeklyWakeupWatch()
@@ -3061,7 +3087,7 @@ export function createAgyQuotaController(orca, options = {}) {
       if (config.globalResetFeedEnabled && !disposed) {
         await checkGlobalReset({ force: false, silent: true }).catch(() => {})
       }
-      if (config.autoWakeupEnabled && !disposed) {
+      if (effectiveAutoWakeupEnabled() && !disposed) {
         await runWeeklyWakeupTick().catch(() => {})
       }
       if (reason !== 'account-switch' && reason !== 'auto-switch' && !disposed) {
@@ -3910,6 +3936,48 @@ export function createAgyQuotaController(orca, options = {}) {
     return getPublicState()
   }
 
+  async function setAutoWakeupEnabled({ enabled } = {}) {
+    await loadConfig()
+    await loadCache()
+    const source = await resolveDataSource()
+    if (source.mode === 'remote') {
+      return proxyRemoteAction('autoWakeup.setEnabled', { enabled: Boolean(enabled) })
+    }
+    cache.autoWakeupPanelOverride = Boolean(enabled)
+    await persistCache()
+    if (cache.autoWakeupPanelOverride) {
+      startWeeklyWakeupWatch()
+    } else {
+      stopWeeklyWakeupWatch()
+    }
+    rebuildAccounts()
+    postStateToPanels()
+    orca.log(`[agy-usage-status] auto-wakeup set to ${cache.autoWakeupPanelOverride}`)
+    if (cache.autoWakeupPanelOverride) {
+      await runWeeklyWakeupTick().catch(() => {})
+    }
+    return getPublicState()
+  }
+
+  async function setAutoWakeupScope({ scope } = {}) {
+    await loadConfig()
+    await loadCache()
+    const next = normalizeWeeklyWakeupScope(scope)
+    const source = await resolveDataSource()
+    if (source.mode === 'remote') {
+      return proxyRemoteAction('autoWakeup.setScope', { scope: next })
+    }
+    cache.autoWakeupScopeOverride = next
+    await persistCache()
+    rebuildAccounts()
+    postStateToPanels()
+    orca.log(`[agy-usage-status] auto-wakeup scope set to ${next}`)
+    if (effectiveAutoWakeupEnabled()) {
+      await runWeeklyWakeupTick().catch(() => {})
+    }
+    return getPublicState()
+  }
+
   async function switchToNextAccount(opts = {}) {
     await loadConfig()
     await loadCache()
@@ -4261,6 +4329,12 @@ export function createAgyQuotaController(orca, options = {}) {
     if (op === 'autoSwitch.setStrategy') {
       return setAutoSwitchStrategy({ strategy: args.strategy })
     }
+    if (op === 'autoWakeup.setEnabled') {
+      return setAutoWakeupEnabled({ enabled: args.enabled === true })
+    }
+    if (op === 'autoWakeup.setScope') {
+      return setAutoWakeupScope({ scope: args.scope })
+    }
     if (op === 'reset.check') {
       return checkGlobalReset({ force: args.force === true })
     }
@@ -4404,15 +4478,16 @@ export function createAgyQuotaController(orca, options = {}) {
 
   async function executeWeeklyWakeupTick() {
     await loadCache()
-    if (disposed || promptLatched || remoteModeState.mode !== 'local' || config.autoWakeupEnabled !== true) {
+    if (disposed || promptLatched || remoteModeState.mode !== 'local' || effectiveAutoWakeupEnabled() !== true) {
       return { executed: 0, scheduled: 0 }
     }
+    const scope = effectiveAutoWakeupScope()
     const accounts = rebuildAccounts()
     const currentNowMs = now()
     const reconciled = reconcileWeeklyWakeups({
       accounts,
       wakeupState: cache.weeklyWakeupState,
-      scope: config.autoWakeupScope,
+      scope,
       nowMs: currentNowMs,
       randomFn: weeklyWakeupRandom,
       cooldownMs: weeklyWakeupCooldownMs,
@@ -4424,7 +4499,7 @@ export function createAgyQuotaController(orca, options = {}) {
     let executed = 0
 
     for (const task of reconciled.due) {
-      if (disposed || config.autoWakeupEnabled !== true || promptLatched) {
+      if (disposed || effectiveAutoWakeupEnabled() !== true || promptLatched) {
         break
       }
       const key = weeklyWakeupKey(task.accountId, task.bucket)
@@ -4472,7 +4547,7 @@ export function createAgyQuotaController(orca, options = {}) {
           }
           dirty = true
         }
-        const match = findWeeklyWakeupWindows(freshWindows, config.autoWakeupScope).find((item) => item.bucket === task.bucket)
+        const match = findWeeklyWakeupWindows(freshWindows, scope).find((item) => item.bucket === task.bucket)
         if (!match) {
           skipStatus = 'skipped_no_bucket'
         } else {
@@ -4599,6 +4674,8 @@ export function createAgyQuotaController(orca, options = {}) {
     cache.autoSwitchOverride = null
     cache.autoSwitchPanelOverride = null
     cache.autoSwitchStrategyOverride = null
+    cache.autoWakeupPanelOverride = null
+    cache.autoWakeupScopeOverride = null
     await persistCache()
     await resolveDataSource()
     if (remoteModeState.mode !== prevMode || (remoteModeState.activeServer?.id ?? null) !== prevServerId) {
@@ -4608,7 +4685,7 @@ export function createAgyQuotaController(orca, options = {}) {
     if (remoteModeState.mode === 'local') {
       rebuildAccounts()
       startPolling()
-      if (config.autoWakeupEnabled === true) {
+      if (effectiveAutoWakeupEnabled()) {
         void runWeeklyWakeupTick().catch(() => {})
       } else {
         stopWeeklyWakeupWatch()
@@ -4646,6 +4723,8 @@ export function createAgyQuotaController(orca, options = {}) {
     setAccountSwitchPool,
     setAutoSwitchEnabled,
     setAutoSwitchStrategy,
+    setAutoWakeupEnabled,
+    setAutoWakeupScope,
     checkGlobalReset,
     runWeeklyWakeupTick,
     syncAllFromOrca,
@@ -4710,6 +4789,8 @@ export default async function activate(orca, options = {}) {
     orca.panels.handle('account.setSwitchPool', (input) => activeController.setAccountSwitchPool(input ?? {})),
     orca.panels.handle('autoSwitch.setEnabled', (input) => activeController.setAutoSwitchEnabled(input ?? {})),
     orca.panels.handle('autoSwitch.setStrategy', (input) => activeController.setAutoSwitchStrategy(input ?? {})),
+    orca.panels.handle('autoWakeup.setEnabled', (input) => activeController.setAutoWakeupEnabled(input ?? {})),
+    orca.panels.handle('autoWakeup.setScope', (input) => activeController.setAutoWakeupScope(input ?? {})),
     orca.panels.handle('reset.check', (input) => activeController.checkGlobalReset({ force: input?.force !== false })),
     orca.panels.handle('account.setMeta', (input) => activeController.setAccountMeta(input ?? {})),
     orca.panels.handle('accounts.syncAllFromOrca', (input) =>
