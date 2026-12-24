@@ -41,6 +41,23 @@ import {
   selectBestSwitchCandidate
 } from './global-reset.mjs'
 import {
+  DEFAULT_WEEKLY_WAKEUP_DELAY_MAX_MINUTES,
+  DEFAULT_WEEKLY_WAKEUP_DELAY_MIN_MINUTES,
+  DEFAULT_WEEKLY_WAKEUP_SCOPE,
+  WEEKLY_WAKEUP_COOLDOWN_MS,
+  WEEKLY_WAKEUP_POLL_MS,
+  buildWeeklyWakeupArgs,
+  evaluateWeeklyWindowForWakeup,
+  findWeeklyWakeupWindows,
+  isAccountEligibleForWakeup,
+  normalizeWeeklyWakeupScope,
+  publicWeeklyWakeupSummary,
+  reconcileWeeklyWakeups,
+  sanitizeWeeklyWakeupState,
+  weeklyWakeupKey,
+  weeklyWakeupModelForBucket
+} from './weekly-wakeup.mjs'
+import {
   TOS_DISABLED_MESSAGE,
   agyCliLogDir,
   classifyOfficialAgyError,
@@ -542,7 +559,8 @@ export function sanitizeStoredCache(raw) {
     serviceWatchSince: null,
     tosNotifiedFor: null,
     quotaNotifiedAccountIds: [],
-    blockClearedAtByAccountId: {}
+    blockClearedAtByAccountId: {},
+    weeklyWakeupState: sanitizeWeeklyWakeupState(null)
   }
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return empty
@@ -643,6 +661,7 @@ export function sanitizeStoredCache(raw) {
       }
     }
   }
+  const weeklyWakeupState = sanitizeWeeklyWakeupState(raw.weeklyWakeupState)
   return {
     version: 1,
     accounts,
@@ -658,7 +677,8 @@ export function sanitizeStoredCache(raw) {
     serviceWatchSince,
     tosNotifiedFor,
     quotaNotifiedAccountIds,
-    blockClearedAtByAccountId
+    blockClearedAtByAccountId,
+    weeklyWakeupState
   }
 }
 
@@ -1536,6 +1556,66 @@ export function createAgyQuotaController(orca, options = {}) {
         return null
       }
     })
+  const weeklyWakeupRandom = options.weeklyWakeupRandom ?? Math.random
+  const weeklyWakeupPollMs = options.weeklyWakeupPollMs ?? WEEKLY_WAKEUP_POLL_MS
+  const weeklyWakeupCooldownMs = options.weeklyWakeupCooldownMs ?? WEEKLY_WAKEUP_COOLDOWN_MS
+  const runWeeklyWakeupPing =
+    options.runWeeklyWakeupPing ??
+    (async ({ credentialContents, bucket }) => {
+      if (!credentialContents) {
+        return { ok: false, kind: 'no_credential', message: '未保存令牌' }
+      }
+      const bin = options.bin ?? (await findAgyBinary(options))
+      if (!bin) {
+        return { ok: false, kind: 'no_binary', message: '找不到 agy' }
+      }
+      const prepared = envForAgy(options.env ?? process.env, options)
+      try {
+        const output = await runAgyInSandbox({
+          bin,
+          credentialContents,
+          env: prepared.env,
+          proxySource: prepared.proxySource,
+          args: buildWeeklyWakeupArgs(bucket),
+          timeoutMs: 35_000
+        })
+        const blob = `${output.stdout ?? ''}\n${output.stderr ?? ''}`
+        if (isTosDisabledText(blob)) {
+          return {
+            ok: false,
+            kind: 'tos_disabled',
+            message: TOS_DISABLED_MESSAGE,
+            refreshedCredential: output.refreshedCredential
+          }
+        }
+        const classified = classifyOfficialAgyError(blob)
+        if (classified && isPersistentAccountBlock(classified)) {
+          return {
+            ok: false,
+            kind: classified.kind,
+            message: classified.message,
+            refreshedCredential: output.refreshedCredential
+          }
+        }
+        if (/"status"\s*:\s*"SUCCESS"/.test(blob)) {
+          return { ok: true, refreshedCredential: output.refreshedCredential }
+        }
+        const fallback = output.logDiagnostic ?? classified
+        return {
+          ok: false,
+          kind: fallback?.kind ?? 'wakeup_error',
+          message: fallback?.message ?? 'agy ping 未返回 SUCCESS',
+          refreshedCredential: output.refreshedCredential
+        }
+      } catch (error) {
+        const kind = typeof error?.kind === 'string' ? error.kind : 'wakeup_error'
+        return {
+          ok: false,
+          kind,
+          message: error instanceof Error ? error.message.slice(0, 180) : 'agy ping 失败'
+        }
+      }
+    })
   const remoteSyncPollMs = options.remoteSyncPollMs ?? REMOTE_SYNC_POLL_MS
   const remoteBusyPollMs = options.remoteBusyPollMs ?? REMOTE_BUSY_POLL_MS
   const fetchOmpStatus =
@@ -1558,7 +1638,9 @@ export function createAgyQuotaController(orca, options = {}) {
     autoSwitchStrategy: DEFAULT_AUTO_SWITCH_STRATEGY,
     autoSwitchThresholdPercent: DEFAULT_AUTO_SWITCH_THRESHOLD_PERCENT,
     globalResetFeedEnabled: true,
-    globalResetFeedUrl: DEFAULT_GLOBAL_RESET_FEED_URL
+    globalResetFeedUrl: DEFAULT_GLOBAL_RESET_FEED_URL,
+    autoWakeupEnabled: false,
+    autoWakeupScope: DEFAULT_WEEKLY_WAKEUP_SCOPE
   }
   let cache = sanitizeStoredCache(null)
   let cacheLoaded = false
@@ -1577,6 +1659,9 @@ export function createAgyQuotaController(orca, options = {}) {
   let remoteLastAutoSwitch = null
   let remoteLastGlobalReset = null
   let remoteResetChecking = false
+  let remoteAutoWakeupEnabled = false
+  let remoteAutoWakeupScope = DEFAULT_WEEKLY_WAKEUP_SCOPE
+  let remoteWeeklyWakeup = { pending: [], recent: [] }
   let remoteRecommendedSwitchAccountId = null
   let remoteRecommendedSwitchLabel = null
   let remoteRecommendedSwitchGeminiUsedPct = null
@@ -1612,6 +1697,8 @@ export function createAgyQuotaController(orca, options = {}) {
   let pollTimer = null
   let clockTimer = null
   let rosterTimer = null
+  let wakeupTimer = null
+  let inFlightWakeupTick = null
   let currentPollIntervalMs = null
   let nextRefreshAt = null
   let lastStatusBarSignature = null
@@ -1805,6 +1892,15 @@ export function createAgyQuotaController(orca, options = {}) {
         : null
     remoteLastGlobalReset = sanitizeLastGlobalReset(remotePayload.lastGlobalReset)
     remoteResetChecking = remotePayload.resetChecking === true
+    remoteAutoWakeupEnabled = remotePayload.autoWakeupEnabled === true
+    remoteAutoWakeupScope = normalizeWeeklyWakeupScope(remotePayload.autoWakeupScope)
+    remoteWeeklyWakeup =
+      remotePayload.weeklyWakeup && typeof remotePayload.weeklyWakeup === 'object'
+        ? {
+            pending: Array.isArray(remotePayload.weeklyWakeup.pending) ? remotePayload.weeklyWakeup.pending : [],
+            recent: Array.isArray(remotePayload.weeklyWakeup.recent) ? remotePayload.weeklyWakeup.recent : []
+          }
+        : { pending: [], recent: [] }
     remoteRecommendedSwitchAccountId =
       typeof remotePayload.recommendedSwitchAccountId === 'string' ? remotePayload.recommendedSwitchAccountId : null
     remoteRecommendedSwitchLabel =
@@ -2063,6 +2159,12 @@ export function createAgyQuotaController(orca, options = {}) {
             ? { ...cache.lastGlobalReset }
             : null,
       resetChecking: remoteModeState.mode === 'remote' ? remoteResetChecking : resetChecking,
+      autoWakeupEnabled: remoteModeState.mode === 'remote' ? remoteAutoWakeupEnabled : config.autoWakeupEnabled === true,
+      autoWakeupScope: remoteModeState.mode === 'remote' ? remoteAutoWakeupScope : config.autoWakeupScope,
+      weeklyWakeup:
+        remoteModeState.mode === 'remote'
+          ? remoteWeeklyWakeup
+          : publicWeeklyWakeupSummary(cache.weeklyWakeupState),
       recommendedSwitchAccountId,
       recommendedSwitchLabel,
       recommendedSwitchGeminiUsedPct,
@@ -2150,7 +2252,9 @@ export function createAgyQuotaController(orca, options = {}) {
         100
       ),
       globalResetFeedEnabled: settings.globalResetFeedEnabled !== false,
-      globalResetFeedUrl
+      globalResetFeedUrl,
+      autoWakeupEnabled: settings.autoWakeupEnabled === true,
+      autoWakeupScope: normalizeWeeklyWakeupScope(settings.autoWakeupScope)
     }
     return { ...config }
   }
@@ -2175,6 +2279,35 @@ export function createAgyQuotaController(orca, options = {}) {
     if (rosterTimer !== null) {
       cancelInterval(rosterTimer)
       rosterTimer = null
+    }
+  }
+
+  function stopWeeklyWakeupWatch() {
+    if (wakeupTimer !== null) {
+      cancelInterval(wakeupTimer)
+      wakeupTimer = null
+    }
+  }
+
+  function startWeeklyWakeupWatch() {
+    if (
+      disposed ||
+      promptLatched ||
+      remoteModeState.mode !== 'local' ||
+      config.autoWakeupEnabled !== true ||
+      weeklyWakeupPollMs <= 0
+    ) {
+      stopWeeklyWakeupWatch()
+      return
+    }
+    if (wakeupTimer !== null) {
+      return
+    }
+    wakeupTimer = scheduleInterval(() => {
+      void runWeeklyWakeupTick()
+    }, weeklyWakeupPollMs)
+    if (wakeupTimer && typeof wakeupTimer.unref === 'function') {
+      wakeupTimer.unref()
     }
   }
 
@@ -2229,14 +2362,17 @@ export function createAgyQuotaController(orca, options = {}) {
     if (disposed) {
       stopPolling()
       stopRosterWatch()
+      stopWeeklyWakeupWatch()
       return
     }
     startRosterWatch()
     if (promptLatched) {
       stopPolling()
+      stopWeeklyWakeupWatch()
       return
     }
     startClock()
+    startWeeklyWakeupWatch()
     const intervalMs = config.pollIntervalMinutes * 60_000
     if (pollTimer !== null && currentPollIntervalMs === intervalMs && !opts.resetSchedule) {
       if (!nextRefreshAt) {
@@ -2592,6 +2728,17 @@ export function createAgyQuotaController(orca, options = {}) {
       if (cache.blockClearedAtByAccountId) {
         delete cache.blockClearedAtByAccountId[id]
       }
+      if (cache.weeklyWakeupState) {
+        for (const mapName of ['pendingByKey', 'historyByKey']) {
+          const map = cache.weeklyWakeupState[mapName]
+          if (!map || typeof map !== 'object') continue
+          for (const key of Object.keys(map)) {
+            if (key.startsWith(`${id}::`)) {
+              delete map[key]
+            }
+          }
+        }
+      }
       await deleteCredential(id, { persist: false })
     }
     cache.switchPoolDisabledIds = (cache.switchPoolDisabledIds ?? []).filter((id) => !stale.has(id))
@@ -2913,6 +3060,9 @@ export function createAgyQuotaController(orca, options = {}) {
       )
       if (config.globalResetFeedEnabled && !disposed) {
         await checkGlobalReset({ force: false, silent: true }).catch(() => {})
+      }
+      if (config.autoWakeupEnabled && !disposed) {
+        await runWeeklyWakeupTick().catch(() => {})
       }
       if (reason !== 'account-switch' && reason !== 'auto-switch' && !disposed) {
         await maybeAutoSwitch(reason).catch(() => {})
@@ -4252,6 +4402,193 @@ export function createAgyQuotaController(orca, options = {}) {
     return refreshOmp({ reason: 'omp-clear-pin' })
   }
 
+  async function executeWeeklyWakeupTick() {
+    await loadCache()
+    if (disposed || promptLatched || remoteModeState.mode !== 'local' || config.autoWakeupEnabled !== true) {
+      return { executed: 0, scheduled: 0 }
+    }
+    const accounts = rebuildAccounts()
+    const currentNowMs = now()
+    const reconciled = reconcileWeeklyWakeups({
+      accounts,
+      wakeupState: cache.weeklyWakeupState,
+      scope: config.autoWakeupScope,
+      nowMs: currentNowMs,
+      randomFn: weeklyWakeupRandom,
+      cooldownMs: weeklyWakeupCooldownMs,
+      minDelayMinutes: DEFAULT_WEEKLY_WAKEUP_DELAY_MIN_MINUTES,
+      maxDelayMinutes: DEFAULT_WEEKLY_WAKEUP_DELAY_MAX_MINUTES
+    })
+    cache.weeklyWakeupState = reconciled.state
+    let dirty = reconciled.changed
+    let executed = 0
+
+    for (const task of reconciled.due) {
+      if (disposed || config.autoWakeupEnabled !== true || promptLatched) {
+        break
+      }
+      const key = weeklyWakeupKey(task.accountId, task.bucket)
+      const latestAccounts = rebuildAccounts()
+      const target = latestAccounts.find((account) => account.id === task.accountId)
+      if (!isAccountEligibleForWakeup(target)) {
+        delete cache.weeklyWakeupState.pendingByKey[key]
+        dirty = true
+        continue
+      }
+      const credential = await loadCredential(task.accountId)
+      if (!credential) {
+        cache.weeklyWakeupState.historyByKey[key] = {
+          cycleKey: task.cycleKey,
+          lastTriggeredAt: new Date(now()).toISOString(),
+          lastStatus: 'skipped_no_credential',
+          lastModel: weeklyWakeupModelForBucket(task.bucket),
+          lastError: '未保存令牌'
+        }
+        delete cache.weeklyWakeupState.pendingByKey[key]
+        dirty = true
+        continue
+      }
+
+      // Always verify live quota in sandbox before sending a ping so we never fire on exhausted or already-ticking windows.
+      let verifiedOk = false
+      let skipStatus = null
+      let skipError = null
+      let currentCredential = credential
+      try {
+        const fresh = await fetchQuotaWithCredential(currentCredential)
+        if (fresh?.refreshedCredential) {
+          currentCredential = fresh.refreshedCredential
+          await saveCredential(task.accountId, currentCredential).catch(() => {})
+        }
+        const freshWindows = Array.isArray(fresh?.windows) ? fresh.windows : []
+        if (freshWindows.length > 0) {
+          const sticky = storedPersistentBlockError(cache.accounts[target.id]?.lastError)
+          updateCachedAccountQuota(target, freshWindows, new Date(now()).toISOString(), sticky)
+          if (target.active) {
+            state.status = 'ok'
+            state.windows = freshWindows.map((w) => ({ ...w }))
+            state.updatedAt = new Date(now()).toISOString()
+            state.lastError = sticky
+          }
+          dirty = true
+        }
+        const match = findWeeklyWakeupWindows(freshWindows, config.autoWakeupScope).find((item) => item.bucket === task.bucket)
+        if (!match) {
+          skipStatus = 'skipped_no_bucket'
+        } else {
+          const check = evaluateWeeklyWindowForWakeup(match.window, now())
+          if (!check.eligible) {
+            skipStatus = check.reason === 'active_countdown' ? 'skipped_active' : 'skipped_not_reset'
+          } else if (match.window.usedPct !== 0) {
+            skipStatus = 'skipped_not_reset'
+          } else {
+            verifiedOk = true
+          }
+        }
+      } catch (error) {
+        const kind = typeof error?.kind === 'string' ? error.kind : 'fetch_error'
+        skipStatus = 'skipped_verify_failed'
+        skipError = error instanceof Error ? error.message.slice(0, 180) : kind
+        if (isAccountBlockingError({ kind, message: skipError })) {
+          updateCachedAccountError(target, kind, skipError, new Date(now()).toISOString())
+        }
+      }
+
+      if (!verifiedOk) {
+        cache.weeklyWakeupState.historyByKey[key] = {
+          cycleKey: task.cycleKey,
+          lastTriggeredAt: new Date(now()).toISOString(),
+          lastStatus: skipStatus ?? 'skipped_not_reset',
+          lastModel: weeklyWakeupModelForBucket(task.bucket),
+          lastError: skipError
+        }
+        delete cache.weeklyWakeupState.pendingByKey[key]
+        dirty = true
+        continue
+      }
+
+      const model = weeklyWakeupModelForBucket(task.bucket)
+      const pingResult = await runWeeklyWakeupPing({
+        accountId: task.accountId,
+        bucket: task.bucket,
+        model,
+        credentialContents: currentCredential
+      })
+      if (pingResult?.refreshedCredential) {
+        currentCredential = pingResult.refreshedCredential
+        await saveCredential(task.accountId, currentCredential).catch(() => {})
+      }
+      const triggeredAtIso = new Date(now()).toISOString()
+      delete cache.weeklyWakeupState.pendingByKey[key]
+      if (pingResult?.ok === true) {
+        executed += 1
+        cache.weeklyWakeupState.historyByKey[key] = {
+          cycleKey: task.cycleKey,
+          lastTriggeredAt: triggeredAtIso,
+          lastStatus: 'ok',
+          lastModel: model,
+          lastError: null
+        }
+        orca.log(`[agy-usage-status] weekly wakeup ping ok (${task.accountId.slice(0, 8)}, ${task.bucket}, ${model})`)
+        try {
+          const after = await fetchQuotaWithCredential(currentCredential)
+          if (after?.refreshedCredential) {
+            await saveCredential(task.accountId, after.refreshedCredential).catch(() => {})
+          }
+          const afterWindows = Array.isArray(after?.windows) ? after.windows : []
+          if (afterWindows.length > 0) {
+            const sticky = storedPersistentBlockError(cache.accounts[target.id]?.lastError)
+            const afterIso = new Date(now()).toISOString()
+            updateCachedAccountQuota(target, afterWindows, afterIso, sticky)
+            if (target.active) {
+              state.status = 'ok'
+              state.windows = afterWindows.map((w) => ({ ...w }))
+              state.updatedAt = afterIso
+              state.lastError = sticky
+            }
+          }
+        } catch {
+          // Non-fatal: the next poll or refresh will pick up the updated reset timer.
+        }
+      } else {
+        const errKind = typeof pingResult?.kind === 'string' ? pingResult.kind : 'wakeup_error'
+        const errMsg = typeof pingResult?.message === 'string' ? pingResult.message.slice(0, 180) : 'agy ping 失败'
+        cache.weeklyWakeupState.historyByKey[key] = {
+          cycleKey: task.cycleKey,
+          lastTriggeredAt: triggeredAtIso,
+          lastStatus: 'error',
+          lastModel: model,
+          lastError: errMsg
+        }
+        if (isAccountBlockingError({ kind: errKind, message: errMsg })) {
+          updateCachedAccountError(target, errKind, errMsg, triggeredAtIso)
+        }
+        orca.log(`[agy-usage-status] weekly wakeup ping failed (${task.accountId.slice(0, 8)}, ${task.bucket}, ${errKind})`)
+      }
+      dirty = true
+    }
+
+    if (dirty) {
+      await persistCache()
+      rebuildAccounts()
+      postStateToPanels()
+    }
+    return {
+      executed,
+      scheduled: Object.keys(cache.weeklyWakeupState.pendingByKey).length
+    }
+  }
+
+  function runWeeklyWakeupTick() {
+    if (inFlightWakeupTick) {
+      return inFlightWakeupTick
+    }
+    inFlightWakeupTick = executeWeeklyWakeupTick().finally(() => {
+      inFlightWakeupTick = null
+    })
+    return inFlightWakeupTick
+  }
+
   async function handleSettingsChanged() {
     if (disposed) {
       return
@@ -4271,6 +4608,13 @@ export function createAgyQuotaController(orca, options = {}) {
     if (remoteModeState.mode === 'local') {
       rebuildAccounts()
       startPolling()
+      if (config.autoWakeupEnabled === true) {
+        void runWeeklyWakeupTick().catch(() => {})
+      } else {
+        stopWeeklyWakeupWatch()
+      }
+    } else {
+      stopWeeklyWakeupWatch()
     }
     await syncStatusBar()
     postStateToPanels()
@@ -4281,6 +4625,7 @@ export function createAgyQuotaController(orca, options = {}) {
     stopPolling()
     stopRemoteTimers()
     stopRosterWatch()
+    stopWeeklyWakeupWatch()
     stopClock()
     authManager.dispose()
   }
@@ -4302,6 +4647,7 @@ export function createAgyQuotaController(orca, options = {}) {
     setAutoSwitchEnabled,
     setAutoSwitchStrategy,
     checkGlobalReset,
+    runWeeklyWakeupTick,
     syncAllFromOrca,
     startAuth,
     openAuthUrl,
