@@ -1124,7 +1124,7 @@ test('public release manifest and subscription defaults contain no private paths
   const manifest = JSON.parse(readFileSync(join(PLUGIN_DIR, 'orca-plugin.json'), 'utf8'))
   assert.equal(manifest.manifestVersion, 2)
   assert.equal(manifest.id, 'antigravity-usage')
-  assert.equal(manifest.version, '1.5.7')
+  assert.equal(manifest.version, '1.5.8')
   const autoSwitchSetting = manifest.contributes.settings.find((item) => item.key === 'autoSwitchEnabled')
   assert.equal(autoSwitchSetting?.default, false)
   const autoWakeupSetting = manifest.contributes.settings.find((item) => item.key === 'autoWakeupEnabled')
@@ -5944,6 +5944,7 @@ test('panel auto wake-up switch and scope persist via cache overrides and reset 
   assert.match(html, /自动唤醒/)
   assert.doesNotMatch(html, /自动点亮/)
   assert.equal((html.match(/elBtnAutoSettingsToggle\.addEventListener/g) ?? []).length, 1)
+  assert.doesNotMatch(html, /formatLocalTime\(wakeupPending\[0\]\.plannedRunAt,\s*currentMs\)/)
 
   const storage = new Map()
   const settings = { autoWakeupEnabled: false, autoWakeupScope: 'gemini', globalResetFeedEnabled: false }
@@ -5983,4 +5984,145 @@ test('panel auto wake-up switch and scope persist via cache overrides and reset 
   assert.equal(controller.getPublicState().autoWakeupEnabled, false)
   assert.equal(controller.getPublicState().autoWakeupScope, 'gemini')
   controller.dispose()
+})
+
+test('panel inline script renders account cards without throwing when auto wake-up has pending pings', async () => {
+  const vm = await import('node:vm')
+  const html = readFileSync(join(PLUGIN_DIR, 'panel/index.html'), 'utf8')
+  const match = /<script>([\s\S]*?)<\/script>/.exec(html)
+  assert.ok(match, 'inline script should exist')
+
+  const elements = new Map()
+  function makeEl(id = '') {
+    const el = {
+      id,
+      hidden: false,
+      disabled: false,
+      checked: false,
+      value: '',
+      className: '',
+      textContent: '',
+      title: '',
+      dataset: {},
+      style: {},
+      options: [],
+      children: [],
+      attributes: {},
+      classList: {
+        add() {},
+        remove() {},
+        toggle() {}
+      },
+      setAttribute(name, val) {
+        this.attributes[name] = String(val)
+      },
+      addEventListener() {},
+      append(...nodes) {
+        this.children.push(...nodes)
+      },
+      replaceChildren(...nodes) {
+        this.children = [...nodes]
+      },
+      querySelectorAll() {
+        return []
+      },
+      querySelector() {
+        return null
+      }
+    }
+    return el
+  }
+
+  for (const idMatch of html.matchAll(/\bid="([^"]+)"/g)) {
+    elements.set(idMatch[1], makeEl(idMatch[1]))
+  }
+  elements.get('strategy-select').options = [{ value: 'gemini', textContent: '' }, { value: 'opus', textContent: '' }, { value: 'either', textContent: '' }]
+  elements.get('wakeup-scope-select').options = [{ value: 'gemini', textContent: '' }, { value: 'both', textContent: '' }]
+
+  const sampleState = {
+    status: 'ok',
+    uiLanguage: 'zh-CN',
+    updatedAt: '2026-12-24T07:34:00.000Z',
+    autoSwitchEnabled: true,
+    autoSwitchStrategy: 'gemini',
+    autoSwitchThresholdPercent: 98,
+    autoWakeupEnabled: true,
+    autoWakeupScope: 'both',
+    weeklyWakeup: {
+      pending: [{ accountId: 'acc-1', bucket: 'claude', plannedRunAt: '2026-12-24T08:05:00.000Z', reason: 'unstarted' }],
+      recent: []
+    },
+    accounts: [
+      {
+        id: 'acc-1',
+        label: 'demo@example.com',
+        active: true,
+        status: 'ok',
+        hasCredential: true,
+        inSwitchPool: true,
+        windows: [
+          { id: 'gemini-weekly', group: 'Gemini', groupShort: 'Gm', window: 'weekly', usedPct: 10, resetsAt: '2026-12-31T08:00:00.000Z' }
+        ]
+      }
+    ],
+    omp: { status: 'no_binary', accounts: [] }
+  }
+
+  let messageHandler = null
+  const sandbox = {
+    console,
+    Date,
+    Math,
+    Number,
+    String,
+    Array,
+    Object,
+    Boolean,
+    RegExp,
+    JSON,
+    Promise,
+    Error,
+    setTimeout: () => 0,
+    clearTimeout() {},
+    setInterval: () => 0,
+    clearInterval() {},
+    document: {
+      documentElement: makeEl('html'),
+      hidden: false,
+      addEventListener() {},
+      getElementById(id) {
+        if (!elements.has(id)) elements.set(id, makeEl(id))
+        return elements.get(id)
+      },
+      createElement(tag) {
+        return makeEl(tag)
+      },
+      createTextNode(text) {
+        return { textContent: String(text) }
+      }
+    },
+    navigator: { language: 'zh-CN' },
+    window: {
+      localStorage: { getItem: () => null, setItem() {} },
+      addEventListener() {},
+      orca: {
+        locale: 'zh-CN',
+        plugin: {
+          request: async () => sampleState,
+          on(name, fn) {
+            if (name === 'quota.updated') messageHandler = fn
+          }
+        }
+      }
+    }
+  }
+  sandbox.globalThis = sandbox
+
+  vm.runInNewContext(match[1], sandbox, { filename: 'panel/index.html' })
+  await new Promise((resolve) => setImmediate(resolve))
+  if (messageHandler) messageHandler(sampleState)
+
+  assert.equal(elements.get('wakeup-banner').hidden, false)
+  assert.match(elements.get('wakeup-banner-text').textContent, /自动唤醒：1 个待发 ping/)
+  assert.ok(elements.get('rows').children.length > 0, 'account cards must render below automation panel')
 })
