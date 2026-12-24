@@ -1740,7 +1740,7 @@
             var wakeupPending =
               state && state.weeklyWakeup && Array.isArray(state.weeklyWakeup.pending) ? state.weeklyWakeup.pending : []
             if (wakeupOn && wakeupPending.length > 0) {
-              var nextClock = formatLocalTime(wakeupPending[0].plannedRunAt, currentMs)
+              var nextClock = formatLocalTime(wakeupPending[0].plannedRunAt, nowMs)
               elWakeupBanner.hidden = false
               setTextIfChanged(
                 elWakeupBannerText,
