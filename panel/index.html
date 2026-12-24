@@ -726,6 +726,54 @@
       .account.is-pinned {
         border-color: color-mix(in srgb, var(--mp-amber) 45%, var(--mp-line));
       }
+      .auto-settings-trigger {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        width: 100%;
+        padding: 6px 10px;
+        margin-bottom: 10px;
+        border: 1px solid var(--mp-line);
+        border-radius: 8px;
+        background: var(--mp-card);
+        color: var(--mp-fg-2);
+        font-size: 11.5px;
+        font-weight: 500;
+        text-align: left;
+      }
+      .auto-settings-trigger:hover:not(:disabled) {
+        background: var(--mp-pill);
+        color: var(--mp-fg);
+      }
+      .auto-settings-trigger[aria-expanded="true"] {
+        margin-bottom: 6px;
+      }
+      .auto-settings-summary {
+        margin-left: auto;
+        font-size: 11px;
+        font-weight: 400;
+        color: var(--mp-muted);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .auto-settings-chevron {
+        font-size: 10px;
+        color: var(--mp-muted);
+        transition: transform 140ms ease;
+        flex-shrink: 0;
+      }
+      .auto-settings-trigger[aria-expanded="true"] .auto-settings-chevron {
+        transform: rotate(180deg);
+      }
+      .auto-settings-panel {
+        border: 1px solid var(--mp-line);
+        border-radius: 8px;
+        background: var(--mp-card);
+        padding: 10px;
+        margin-bottom: 10px;
+      }
+      .auto-settings-panel[hidden] { display: none; }
       .auto-switch-row {
         display: flex;
         align-items: center;
@@ -733,6 +781,13 @@
         gap: 8px;
         flex-wrap: wrap;
         margin-bottom: 10px;
+      }
+      .auto-settings-panel .auto-switch-row:last-of-type {
+        margin-bottom: 0;
+      }
+      .auto-settings-panel .confirm-box {
+        margin-top: 8px;
+        margin-bottom: 8px;
       }
       .help-list {
         margin: 4px 0 0;
@@ -791,43 +846,51 @@
         <button id="btn-sync-orca" type="button" class="btn-xs btn-ghost">Re-capture Tokens</button>
       </div>
 
-      <div id="auto-switch-row" class="auto-switch-row">
-        <div id="auto-switch-control" class="switch-control">
-          <label class="switch-label" for="auto-switch-toggle">
-            <span id="auto-switch-label">Auto-switch</span>
-            <input id="auto-switch-toggle" class="switch-input" type="checkbox" role="switch" aria-checked="false" />
-          </label>
-          <button id="btn-auto-switch-help" type="button" class="help-icon-btn" aria-expanded="false" aria-label="Auto-switch help">?</button>
+      <button id="btn-auto-settings-toggle" type="button" class="auto-settings-trigger" aria-expanded="false" aria-controls="auto-settings-panel">
+        <span id="auto-settings-title">Automation</span>
+        <span id="auto-settings-summary" class="auto-settings-summary">Off</span>
+        <span class="auto-settings-chevron" aria-hidden="true">▾</span>
+      </button>
+
+      <div id="auto-settings-panel" class="auto-settings-panel" hidden>
+        <div id="auto-switch-row" class="auto-switch-row">
+          <div id="auto-switch-control" class="switch-control">
+            <label class="switch-label" for="auto-switch-toggle">
+              <span id="auto-switch-label">Auto-switch</span>
+              <input id="auto-switch-toggle" class="switch-input" type="checkbox" role="switch" aria-checked="false" />
+            </label>
+            <button id="btn-auto-switch-help" type="button" class="help-icon-btn" aria-expanded="false" aria-label="Auto-switch help">?</button>
+          </div>
+          <select id="strategy-select" class="strategy-select" aria-label="Auto-switch strategy" hidden>
+            <option value="gemini">Gemini only</option>
+            <option value="opus">Opus exhausted</option>
+            <option value="either">Gemini / Opus</option>
+          </select>
         </div>
-        <select id="strategy-select" class="strategy-select" aria-label="Auto-switch strategy" hidden>
-          <option value="gemini">Gemini only</option>
-          <option value="opus">Opus exhausted</option>
-          <option value="either">Gemini / Opus</option>
-        </select>
-      </div>
 
-      <div id="auto-switch-help-box" class="confirm-box" hidden>
-        <div id="auto-switch-help-text" class="confirm-text"></div>
-        <ul id="auto-switch-help-list" class="help-list"></ul>
-      </div>
-
-      <div id="auto-wakeup-row" class="auto-switch-row">
-        <div id="auto-wakeup-control" class="switch-control">
-          <label class="switch-label" for="auto-wakeup-toggle">
-            <span id="auto-wakeup-label">Auto wake-up</span>
-            <input id="auto-wakeup-toggle" class="switch-input" type="checkbox" role="switch" aria-checked="false" />
-          </label>
-          <button id="btn-auto-wakeup-help" type="button" class="help-icon-btn" aria-expanded="false" aria-label="Auto wake-up help">?</button>
+        <div id="auto-switch-help-box" class="confirm-box" hidden>
+          <div id="auto-switch-help-text" class="confirm-text"></div>
+          <ul id="auto-switch-help-list" class="help-list"></ul>
         </div>
-        <select id="wakeup-scope-select" class="strategy-select" aria-label="Auto wake-up bucket scope" hidden>
-          <option value="gemini">Gemini only</option>
-          <option value="both">Gemini + Claude</option>
-        </select>
-      </div>
 
-      <div id="auto-wakeup-help-box" class="confirm-box" hidden>
-        <div id="auto-wakeup-help-text" class="confirm-text"></div>
-        <ul id="auto-wakeup-help-list" class="help-list"></ul>
+        <div id="auto-wakeup-row" class="auto-switch-row">
+          <div id="auto-wakeup-control" class="switch-control">
+            <label class="switch-label" for="auto-wakeup-toggle">
+              <span id="auto-wakeup-label">Auto wake-up</span>
+              <input id="auto-wakeup-toggle" class="switch-input" type="checkbox" role="switch" aria-checked="false" />
+            </label>
+            <button id="btn-auto-wakeup-help" type="button" class="help-icon-btn" aria-expanded="false" aria-label="Auto wake-up help">?</button>
+          </div>
+          <select id="wakeup-scope-select" class="strategy-select" aria-label="Auto wake-up bucket scope" hidden>
+            <option value="gemini">Gemini only</option>
+            <option value="both">Gemini + Claude</option>
+          </select>
+        </div>
+
+        <div id="auto-wakeup-help-box" class="confirm-box" hidden>
+          <div id="auto-wakeup-help-text" class="confirm-text"></div>
+          <ul id="auto-wakeup-help-list" class="help-list"></ul>
+        </div>
       </div>
 
       <div id="sync-confirm" class="confirm-box" hidden>
@@ -938,6 +1001,10 @@
         var elOmpRows = document.getElementById('omp-rows')
         var elBtnRefreshAll = document.getElementById('btn-refresh-all')
         var elBtnSyncOrca = document.getElementById('btn-sync-orca')
+        var elBtnAutoSettingsToggle = document.getElementById('btn-auto-settings-toggle')
+        var elAutoSettingsTitle = document.getElementById('auto-settings-title')
+        var elAutoSettingsSummary = document.getElementById('auto-settings-summary')
+        var elAutoSettingsPanel = document.getElementById('auto-settings-panel')
         var elStrategySelect = document.getElementById('strategy-select')
         var elAutoSwitchControl = document.getElementById('auto-switch-control')
         var elAutoSwitchLabel = document.getElementById('auto-switch-label')
@@ -958,12 +1025,15 @@
         var elSyncConfirmText = document.getElementById('sync-confirm-text')
 
         var VIEW_TAB_STORAGE_KEY = 'antigravity-usage:viewTab'
+        var AUTO_PANEL_STORAGE_KEY = 'antigravity-usage:autoPanelOpen'
         var activeTab = 'all'
+        var autoSettingsOpen = false
         try {
           var savedTab = window.localStorage && window.localStorage.getItem(VIEW_TAB_STORAGE_KEY)
           if (savedTab === 'all' || savedTab === 'agy' || savedTab === 'omp') {
             activeTab = savedTab
           }
+          autoSettingsOpen = Boolean(window.localStorage && window.localStorage.getItem(AUTO_PANEL_STORAGE_KEY) === '1')
         } catch (e) {
           // Ignore storage restrictions.
         }
@@ -1587,8 +1657,20 @@
 
           var wakeupOn = state && state.autoWakeupEnabled === true
           var wakeupScope = state && state.autoWakeupScope === 'both' ? 'both' : 'gemini'
+          if (elBtnAutoSettingsToggle && elAutoSettingsPanel && elAutoSettingsTitle && elAutoSettingsSummary) {
+            elBtnAutoSettingsToggle.setAttribute('aria-expanded', autoSettingsOpen ? 'true' : 'false')
+            elAutoSettingsPanel.hidden = !autoSettingsOpen
+            setTextIfChanged(elAutoSettingsTitle, zh ? '自动化设置' : 'Automation')
+            var summaryParts = []
+            if (autoSwitchEnabled) summaryParts.push(zh ? '切号' : 'Switch')
+            if (wakeupOn) summaryParts.push(zh ? '唤醒' : 'Wake-up')
+            setTextIfChanged(
+              elAutoSettingsSummary,
+              summaryParts.length > 0 ? summaryParts.join(' + ') : zh ? '未开启' : 'Off'
+            )
+          }
           var wakeupScopeLabels = zh
-            ? { gemini: '点亮：仅 Gemini', both: '点亮：Gemini + Claude' }
+            ? { gemini: '仅 Gemini', both: 'Gemini + Claude' }
             : { gemini: 'Gemini only', both: 'Gemini + Claude' }
           if (elWakeupScopeSelect && elWakeupScopeSelect.options) {
             for (var wsIdx = 0; wsIdx < elWakeupScopeSelect.options.length; wsIdx += 1) {
@@ -1599,10 +1681,10 @@
             }
           }
           var wakeupTip = zh
-            ? '自动点亮（默认关）：周额度重置到 0% 后，随机延迟 1–60 分钟用官方 agy 沙箱发 1 条 ping，立即启动下一个 7 天周期。'
+            ? '自动唤醒（默认关）：周额度重置到 0% 后，随机延迟 1–60 分钟用官方 agy 沙箱发 1 条 ping，立即启动下一个 7 天周期。'
             : 'Auto wake-up (off by default): waits 1–60m (random) after weekly reset to 0%, then sends one lightweight ping via official agy sandbox.'
           if (elAutoWakeupLabel) {
-            setTextIfChanged(elAutoWakeupLabel, zh ? '自动点亮' : 'Auto wake-up')
+            setTextIfChanged(elAutoWakeupLabel, zh ? '自动唤醒' : 'Auto wake-up')
           }
           if (elAutoWakeupControl) {
             elAutoWakeupControl.title = wakeupTip
@@ -1655,7 +1737,6 @@
           }
 
           if (elWakeupBanner && elWakeupBannerText) {
-            var wakeupOn = state && state.autoWakeupEnabled === true
             var wakeupPending =
               state && state.weeklyWakeup && Array.isArray(state.weeklyWakeup.pending) ? state.weeklyWakeup.pending : []
             if (wakeupOn && wakeupPending.length > 0) {
@@ -1664,7 +1745,7 @@
               setTextIfChanged(
                 elWakeupBannerText,
                 zh
-                  ? '自动点亮：' + wakeupPending.length + ' 个待发 ping（最早 ' + nextClock + '）'
+                  ? '自动唤醒：' + wakeupPending.length + ' 个待发 ping（最早 ' + nextClock + '）'
                   : 'Auto wake-up: ' + wakeupPending.length + ' pending ping (next ' + nextClock + ')'
               )
             } else {
@@ -2410,6 +2491,19 @@
         elSourceSelect.addEventListener('change', function () {
           void runAction('source.select', { target: elSourceSelect.value }, 30000)
         })
+        if (elBtnAutoSettingsToggle) {
+          elBtnAutoSettingsToggle.addEventListener('click', function () {
+            autoSettingsOpen = !autoSettingsOpen
+            try {
+              if (window.localStorage) {
+                window.localStorage.setItem(AUTO_PANEL_STORAGE_KEY, autoSettingsOpen ? '1' : '0')
+              }
+            } catch (e) {
+              // Ignore storage restrictions.
+            }
+            if (latest) render(latest)
+          })
+        }
         if (elAutoSwitchToggle) {
           elAutoSwitchToggle.addEventListener('change', function () {
             void runAction('autoSwitch.setEnabled', { enabled: Boolean(elAutoSwitchToggle.checked) }, 25000)
