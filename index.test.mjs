@@ -1124,7 +1124,7 @@ test('public release manifest and subscription defaults contain no private paths
   const manifest = JSON.parse(readFileSync(join(PLUGIN_DIR, 'orca-plugin.json'), 'utf8'))
   assert.equal(manifest.manifestVersion, 2)
   assert.equal(manifest.id, 'antigravity-usage')
-  assert.equal(manifest.version, '1.5.6')
+  assert.equal(manifest.version, '1.5.7')
   const autoSwitchSetting = manifest.contributes.settings.find((item) => item.key === 'autoSwitchEnabled')
   assert.equal(autoSwitchSetting?.default, false)
   const autoWakeupSetting = manifest.contributes.settings.find((item) => item.key === 'autoWakeupEnabled')
@@ -5935,10 +5935,15 @@ test('createAgyQuotaController keeps auto wake-up off by default and verifies li
 
 test('panel auto wake-up switch and scope persist via cache overrides and reset on settings change', async () => {
   const html = readFileSync(join(PLUGIN_DIR, 'panel/index.html'), 'utf8')
+  assert.match(html, /id="btn-auto-settings-toggle"/)
+  assert.match(html, /id="auto-settings-panel"/)
   assert.match(html, /id="auto-wakeup-toggle"/)
   assert.match(html, /id="wakeup-scope-select"/)
   assert.match(html, /autoWakeup\.setEnabled/)
   assert.match(html, /autoWakeup\.setScope/)
+  assert.match(html, /自动唤醒/)
+  assert.doesNotMatch(html, /自动点亮/)
+  assert.equal((html.match(/elBtnAutoSettingsToggle\.addEventListener/g) ?? []).length, 1)
 
   const storage = new Map()
   const settings = { autoWakeupEnabled: false, autoWakeupScope: 'gemini', globalResetFeedEnabled: false }
