@@ -147,7 +147,7 @@ async function loadStateBundle(deps = {}) {
   let ledger = null
   if (csvPath) {
     try {
-      ledger = await (deps.loadLedger ?? loadSubscriptionLedger)(csvPath)
+      ledger = deps.loadLedger ? await deps.loadLedger(csvPath) : loadSubscriptionLedger({ csvPath })
     } catch {
       ledger = null
     }

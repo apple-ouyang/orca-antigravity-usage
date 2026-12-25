@@ -1627,24 +1627,24 @@
               autoSwitchThreshold +
               '%): automatically switches to a healthy pooled account on exhaustion or block. Click ? for all 3 strategies.'
           var autoSwitchSummary = zh
-            ? '触发条件：当前账号达到 ' +
+            ? '触发条件：① 当前号达到 ' +
               autoSwitchThreshold +
-              '% 已用，或遇到封禁 / 地区不支持 / 登出时自动切号（默认优先避开 5h ≥ 90% 的号，余量相近时优先消耗更快重置或更快到期的号）：'
-            : 'Triggers when the active account reaches ' +
+              '% 或异常时自动救场；② 全局重置、当前号自己重置跳到下周、或池里出现截止早至少 2 小时且余量 ≥ 10% 的健康号时，主动切去先把快重置/快到期（含 2 天宽限期、自动续订除外）的额度烧满：'
+            : 'Triggers on (1) active account >= ' +
               autoSwitchThreshold +
-              '% used, or is blocked/signed out (avoids 5h ≥ 90% accounts and prefers sooner reset/expiry when similar):'
+              '% used or blocked, or (2) proactive Earliest-Deadline-First rotation after global/cycle resets when a healthy pooled account (5h < 90%, >= 10% left) resets or expires (+2d grace, auto-renew exempt) at least 2h sooner:'
           var autoSwitchBullets = zh
             ? [
-                ['仅 Gemini（默认）', '仅看 Gemini 5h/周额度，Claude/GPT 用完不切；切到 Gemini 余量最高的备用号。'],
-                ['Opus 耗尽', '仅看 Claude/GPT（3p）5h/周额度，Gemini 用完不切；切到 Claude/GPT 余量最高的备用号。'],
-                ['Gemini / Opus', '两边任意一个耗尽即切；优先切到两边都有余量的备用号。'],
-                ['控池与原生切号', '每张账号卡上的「参与切号 / 不切」可单独控池；若已开 Orca 原生切号，可按需关掉本开关。']
+                ['仅 Gemini（默认）', '仅看 Gemini 5h/周额度，Claude/GPT 用完不切；按最早重置/到期顺序先烧满快截止的号。'],
+                ['Opus 耗尽', '仅看 Claude/GPT（3p）5h/周额度，Gemini 用完不切；按最早重置/到期顺序切换。'],
+                ['Gemini / Opus', '两边任意一个耗尽即切；按两边较早的截止时间优先烧满。'],
+                ['不抢方向盘与控池', '手动点「切换」的号会暂时锁定，直到用满、报错、全局重置或该号自己重置跳到下周才恢复主动择优；卡片上可单独控池。']
               ]
             : [
-                ['Gemini only (default)', 'Watches Gemini 5h/weekly only; ignores Claude/GPT and picks the highest Gemini headroom.'],
-                ['Opus exhausted', 'Watches Claude/GPT (3p) 5h/weekly only; ignores Gemini and picks the highest Claude/GPT headroom.'],
-                ['Gemini / Opus', 'Switches when either bucket hits threshold; prefers accounts with headroom on both buckets.'],
-                ['Pool & Orca native', 'Use each account card pill to include/exclude from pool. Keep off if you prefer Orca native auto-switch.']
+                ['Gemini only (default)', 'Watches Gemini 5h/weekly only; ignores Claude/GPT and drains soonest-resetting/expiring accounts first.'],
+                ['Opus exhausted', 'Watches Claude/GPT (3p) 5h/weekly only; ignores Gemini and drains soonest-resetting/expiring accounts first.'],
+                ['Gemini / Opus', 'Switches when either bucket hits threshold; prioritizes whichever bucket has the earliest deadline.'],
+                ['Manual lock & pool', 'Manually switched accounts stay pinned until exhausted, blocked, global-reset, or their own cycle rolls over; per-card pills control pool membership.']
               ]
 
           if (elAutoSwitchLabel) {
