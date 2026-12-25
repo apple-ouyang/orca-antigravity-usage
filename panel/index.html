@@ -1377,15 +1377,38 @@
             var tone = resetPassed || globalResetTs !== null ? '' : toneClass(windowRow.usedPct, warn)
             setClassIfChanged(value, 'row-value' + (tone ? ' ' + tone : ''))
             setClassIfChanged(fill, 'fill' + (tone ? ' ' + tone : ''))
+            var caption = formatResetCaption(windowRow.resetsAt, currentMs)
+            var clock = formatLocalTime(windowRow.resetsAt, currentMs)
             if (globalResetTs !== null) {
               var gClock = formatLocalTime(windowRow.globalResetAt, currentMs)
+              var gFull = formatLocalFull(windowRow.globalResetAt)
+              if (resetTs !== null) {
+                var bonusTitle =
+                  (isZh() ? '全局重置于 ' : 'Global reset at ') +
+                  (gFull || gClock || '--') +
+                  ' · ' +
+                  formatLocalFull(windowRow.resetsAt)
+                resetLeft.title = bonusTitle
+                resetRight.title = bonusTitle
+                setClassIfChanged(resetLeft, 'row-meta-reset passed')
+                if (resetTs > currentMs) {
+                  setTextIfChanged(
+                    resetLeft,
+                    isZh()
+                      ? '已清零 · ' + (caption || '保留原重置')
+                      : 'Reset · ' + (caption || 'orig. reset kept')
+                  )
+                } else {
+                  setTextIfChanged(resetLeft, formatResetPassedCaption(windowRow.resetsAt, currentMs))
+                }
+                setTextIfChanged(resetRight, clock ? (isZh() ? clock + ' 重置' : clock) : '--')
+                return
+              }
               setClassIfChanged(resetLeft, 'row-meta-reset passed')
               setTextIfChanged(resetLeft, isZh() ? '全局重置已清零' : 'Cleared by global reset')
               setTextIfChanged(resetRight, gClock || '--')
               return
             }
-            var caption = formatResetCaption(windowRow.resetsAt, currentMs)
-            var clock = formatLocalTime(windowRow.resetsAt, currentMs)
             setClassIfChanged(resetLeft, 'row-meta-reset' + (resetPassed ? ' passed' : ''))
             setTextIfChanged(
               resetLeft,

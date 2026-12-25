@@ -4075,7 +4075,7 @@ export function createAgyQuotaController(orca, options = {}) {
           await orca.host
             .call('notifications.show', {
               title: 'Gemini 全局额度已重置',
-              body: `已清空本地 ${applied.affectedAccountIds.length} 个账号的 Gemini 额度（Claude/GPT 保持不变），可直接一键切号`
+              body: `已将本地 ${applied.affectedAccountIds.length} 个账号的 Gemini 已用量清零（保留原未来重置时间，Claude/GPT 不变），可优先切到即将重置的号`
             })
             .catch(() => {})
         }

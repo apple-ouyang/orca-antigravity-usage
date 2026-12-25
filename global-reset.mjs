@@ -253,9 +253,22 @@ function isFreePlan(plan) {
   return typeof plan === 'string' && /^\s*free\b/i.test(plan)
 }
 
+function preservedFutureResetAt(resetsAt, resetAtMs) {
+  if (typeof resetsAt !== 'string' || resetsAt.length === 0) {
+    return null
+  }
+  const existingMs = Date.parse(resetsAt)
+  if (!Number.isFinite(existingMs) || existingMs < EARLIEST_VALID_RESET_MS) {
+    return null
+  }
+  return Number.isFinite(resetAtMs) && existingMs > resetAtMs ? resetsAt : null
+}
+
 /**
  * Clear Gemini windows (leaving Claude/GPT windows untouched) in cached accounts whose snapshot
- * predates the global reset event. Idempotent by `resetEvent.guid`.
+ * predates the global reset event. Official bonus/global resets clear usage to 0% without shifting
+ * future reset timestamps, so any `resetsAt` strictly after `resetEvent.resetAtMs` is preserved.
+ * Idempotent by `resetEvent.guid`.
  */
 export function applyGlobalGeminiResetToCache(cache, resetEvent, accounts = [], options = {}) {
   if (!cache || typeof cache !== 'object' || !resetEvent || typeof resetEvent !== 'object') {
@@ -305,7 +318,7 @@ export function applyGlobalGeminiResetToCache(cache, resetEvent, accounts = [], 
       return {
         ...window,
         usedPct: 0,
-        resetsAt: null,
+        resetsAt: preservedFutureResetAt(window.resetsAt, resetAtMs),
         globalResetAt: resetIso
       }
     })
@@ -327,11 +340,15 @@ export function applyGlobalGeminiResetToCache(cache, resetEvent, accounts = [], 
   return { applied: true, alreadyApplied: false, affectedAccountIds, event: record }
 }
 
-/** Clear Gemini windows on an in-memory active window array without touching Claude/GPT windows. */
+/**
+ * Clear Gemini windows on an in-memory active window array without touching Claude/GPT windows.
+ * Preserves any future `resetsAt` timestamp strictly after `resetIso` (official bonus resets only clear usage).
+ */
 export function clearGeminiWindowsForGlobalReset(windows, resetIso) {
   if (!Array.isArray(windows)) {
     return null
   }
+  const resetAtMs = typeof resetIso === 'string' ? Date.parse(resetIso) : Number.NaN
   return windows.map((window) => {
     if (!isGeminiWindow(window)) {
       return { ...window }
@@ -339,7 +356,7 @@ export function clearGeminiWindowsForGlobalReset(windows, resetIso) {
     return {
       ...window,
       usedPct: 0,
-      resetsAt: null,
+      resetsAt: preservedFutureResetAt(window.resetsAt, resetAtMs),
       globalResetAt: resetIso
     }
   })

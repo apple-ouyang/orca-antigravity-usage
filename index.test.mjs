@@ -1124,7 +1124,7 @@ test('public release manifest and subscription defaults contain no private paths
   const manifest = JSON.parse(readFileSync(join(PLUGIN_DIR, 'orca-plugin.json'), 'utf8'))
   assert.equal(manifest.manifestVersion, 2)
   assert.equal(manifest.id, 'antigravity-usage')
-  assert.equal(manifest.version, '1.5.9')
+  assert.equal(manifest.version, '1.5.10')
   const autoSwitchSetting = manifest.contributes.settings.find((item) => item.key === 'autoSwitchEnabled')
   assert.equal(autoSwitchSetting?.default, false)
   const autoWakeupSetting = manifest.contributes.settings.find((item) => item.key === 'autoWakeupEnabled')
@@ -1468,13 +1468,31 @@ test('applyGlobalGeminiResetToCache clears only older Gemini windows and preserv
   assert.equal(first.applied, true)
   assert.deepEqual(first.affectedAccountIds, ['oldAcc'])
 
-  // oldAcc: Gemini cleared to 0%, Claude/GPT untouched!
+  // oldAcc: Gemini usage cleared to 0%, future resetsAt preserved, past resetsAt cleared, Claude/GPT untouched!
   const oldWindows = cache.accounts.oldAcc.windows
   assert.equal(oldWindows.find((w) => w.id === 'gemini-5h').usedPct, 0)
+  assert.equal(oldWindows.find((w) => w.id === 'gemini-5h').resetsAt, null)
   assert.equal(oldWindows.find((w) => w.id === 'gemini-5h').globalResetAt, '2026-12-01T06:19:52.000Z')
   assert.equal(oldWindows.find((w) => w.id === 'gemini-weekly').usedPct, 0)
+  assert.equal(oldWindows.find((w) => w.id === 'gemini-weekly').resetsAt, '2026-12-05T00:00:00.000Z')
+  assert.equal(oldWindows.find((w) => w.id === 'gemini-weekly').globalResetAt, '2026-12-01T06:19:52.000Z')
   assert.equal(oldWindows.find((w) => w.id === '3p-5h').usedPct, 62)
   assert.equal(oldWindows.find((w) => w.id === '3p-weekly').usedPct, 80)
+
+  // In-memory helper obeys the same rule: keep future reset times, drop elapsed ones, leave Claude/GPT intact.
+  const { clearGeminiWindowsForGlobalReset } = await import('./global-reset.mjs')
+  const clearedInMemory = clearGeminiWindowsForGlobalReset(
+    [
+      { id: 'gemini-5h', group: 'Gemini', groupShort: 'Gm', window: '5h', usedPct: 55, resetsAt: '2026-12-01T05:00:00.000Z' },
+      { id: 'gemini-weekly', group: 'Gemini', groupShort: 'Gm', window: 'weekly', usedPct: 70, resetsAt: '2026-12-06T00:00:00.000Z' },
+      { id: '3p-weekly', group: 'Claude/GPT', groupShort: '3p', window: 'weekly', usedPct: 40, resetsAt: '2026-12-07T00:00:00.000Z' }
+    ],
+    '2026-12-01T06:19:52.000Z'
+  )
+  assert.equal(clearedInMemory.find((w) => w.id === 'gemini-5h').resetsAt, null)
+  assert.equal(clearedInMemory.find((w) => w.id === 'gemini-weekly').resetsAt, '2026-12-06T00:00:00.000Z')
+  assert.equal(clearedInMemory.find((w) => w.id === '3p-weekly').usedPct, 40)
+  assert.equal(clearedInMemory.find((w) => w.id === '3p-weekly').resetsAt, '2026-12-07T00:00:00.000Z')
 
   // freshAcc refreshed AFTER reset: untouched!
   assert.equal(cache.accounts.freshAcc.windows[0].usedPct, 45)
@@ -6125,4 +6143,224 @@ test('panel inline script renders account cards without throwing when auto wake-
   assert.equal(elements.get('wakeup-banner').hidden, false)
   assert.match(elements.get('wakeup-banner-text').textContent, /自动唤醒：1 个待发 ping/)
   assert.ok(elements.get('rows').children.length > 0, 'account cards must render below automation panel')
+})
+
+test('bonus global reset keeps original future reset time in switch ranking, skips wakeup ping, skips no-credential wakeup, and shows both in panel', async () => {
+  const vm = await import('node:vm')
+  const { applyGlobalGeminiResetToCache, selectBestSwitchCandidate } = await import('./global-reset.mjs')
+  const { evaluateWeeklyWindowForWakeup, reconcileWeeklyWakeups } = await import('./weekly-wakeup.mjs')
+
+  const resetIso = '2026-12-24T22:51:24.000Z'
+  const nowMs = Date.parse('2026-12-25T02:20:00.000Z')
+  const cache = {
+    accounts: {
+      soon: {
+        id: 'soon',
+        updatedAt: '2026-12-24T20:00:00.000Z',
+        windows: [{ id: 'gemini-weekly', group: 'Gemini', window: 'weekly', usedPct: 90, resetsAt: '2026-12-25T06:50:00.000Z' }]
+      },
+      later: {
+        id: 'later',
+        updatedAt: '2026-12-24T20:00:00.000Z',
+        windows: [{ id: 'gemini-weekly', group: 'Gemini', window: 'weekly', usedPct: 90, resetsAt: '2026-12-29T06:50:00.000Z' }]
+      }
+    }
+  }
+  applyGlobalGeminiResetToCache(
+    cache,
+    { guid: 'xmas-reset', pubDate: resetIso, resetAtMs: Date.parse(resetIso), title: 'Holiday reset', scope: 'all' },
+    [
+      { id: 'soon', plan: 'Ultra 20x' },
+      { id: 'later', plan: 'Ultra 20x' }
+    ],
+    { nowMs }
+  )
+
+  // Switch pool picks the account whose bonus 0% resets soonest (keeps original resetsAt).
+  const picked = selectBestSwitchCandidate(
+    [
+      { id: 'later', origin: 'orca', inSwitchPool: true, updatedAt: cache.accounts.later.updatedAt, windows: cache.accounts.later.windows },
+      { id: 'soon', origin: 'orca', inSwitchPool: true, updatedAt: cache.accounts.soon.updatedAt, windows: cache.accounts.soon.windows }
+    ],
+    { nowMs }
+  )
+  assert.equal(picked.candidate.id, 'soon')
+
+  // Global reset never schedules a wake-up ping (neither with preserved future resetsAt nor legacy null resetsAt).
+  assert.deepEqual(
+    evaluateWeeklyWindowForWakeup(cache.accounts.soon.windows[0], nowMs),
+    { eligible: false, reason: 'active_countdown', cycleKey: null }
+  )
+  assert.deepEqual(
+    evaluateWeeklyWindowForWakeup(
+      { id: 'gemini-weekly', group: 'Gemini', window: 'weekly', usedPct: 0, resetsAt: null, globalResetAt: resetIso },
+      nowMs
+    ),
+    { eligible: false, reason: 'global_reset_bonus', cycleKey: null }
+  )
+
+  // No-credential accounts are excluded from wake-up scheduling and stale pending entries are dropped.
+  const rec = reconcileWeeklyWakeups({
+    accounts: [
+      {
+        id: 'no-cred',
+        origin: 'orca',
+        hasCredential: false,
+        inSwitchPool: true,
+        orcaPaused: false,
+        windows: [{ id: 'gemini-weekly', group: 'Gemini', window: 'weekly', usedPct: 0, resetsAt: null }]
+      },
+      {
+        id: 'with-cred',
+        origin: 'orca',
+        hasCredential: true,
+        inSwitchPool: true,
+        orcaPaused: false,
+        windows: [{ id: 'gemini-weekly', group: 'Gemini', window: 'weekly', usedPct: 0, resetsAt: null }]
+      }
+    ],
+    wakeupState: {
+      pendingByKey: {
+        'no-cred::gemini': {
+          accountId: 'no-cred',
+          bucket: 'gemini',
+          cycleKey: 'unstarted:2026-12-25',
+          scheduledAt: '2026-12-25T02:00:00.000Z',
+          plannedRunAt: '2026-12-25T02:30:00.000Z',
+          reason: 'unstarted'
+        }
+      },
+      historyByKey: {}
+    },
+    scope: 'gemini',
+    nowMs,
+    randomFn: () => 0
+  })
+  assert.equal(rec.state.pendingByKey['no-cred::gemini'], undefined)
+  assert.ok(rec.state.pendingByKey['with-cred::gemini'])
+
+  // Panel shows BOTH "已清零" AND the preserved original future reset countdown/clock.
+  const html = readFileSync(join(PLUGIN_DIR, 'panel/index.html'), 'utf8')
+  const match = /<script>([\s\S]*?)<\/script>/.exec(html)
+  const elements = new Map()
+  function makeEl(id = '') {
+    return {
+      id,
+      hidden: false,
+      disabled: false,
+      checked: false,
+      value: '',
+      className: '',
+      textContent: '',
+      title: '',
+      dataset: {},
+      style: {},
+      options: [],
+      children: [],
+      attributes: {},
+      classList: { add() {}, remove() {}, toggle() {} },
+      setAttribute(name, val) {
+        this.attributes[name] = String(val)
+      },
+      addEventListener() {},
+      append(...nodes) {
+        this.children.push(...nodes)
+      },
+      replaceChildren(...nodes) {
+        this.children = [...nodes]
+      },
+      querySelectorAll() {
+        return []
+      },
+      querySelector() {
+        return null
+      }
+    }
+  }
+  for (const idMatch of html.matchAll(/\bid="([^"]+)"/g)) {
+    elements.set(idMatch[1], makeEl(idMatch[1]))
+  }
+  const collectTexts = (node, out = []) => {
+    if (!node) return out
+    if (node.textContent) out.push(node.textContent)
+    for (const child of node.children || []) collectTexts(child, out)
+    return out
+  }
+  const sampleState = {
+    status: 'ok',
+    uiLanguage: 'zh-CN',
+    updatedAt: '2026-12-25T02:19:00.000Z',
+    accounts: [
+      {
+        id: 'soon',
+        label: 'soon@example.com',
+        active: false,
+        status: 'ok',
+        hasCredential: false,
+        inSwitchPool: true,
+        updatedAt: '2026-12-24T20:00:00.000Z',
+        windows: cache.accounts.soon.windows
+      }
+    ],
+    omp: { status: 'no_binary', accounts: [] }
+  }
+  class FixedDate extends Date {
+    constructor(...args) {
+      super(...(args.length === 0 ? [nowMs] : args))
+    }
+    static now() {
+      return nowMs
+    }
+  }
+  const sandbox = {
+    console,
+    Date: FixedDate,
+    Math,
+    Number,
+    String,
+    Array,
+    Object,
+    Boolean,
+    RegExp,
+    JSON,
+    Promise,
+    Error,
+    setTimeout: () => 0,
+    clearTimeout() {},
+    setInterval: () => 0,
+    clearInterval() {},
+    document: {
+      documentElement: makeEl('html'),
+      hidden: false,
+      addEventListener() {},
+      getElementById(id) {
+        if (!elements.has(id)) elements.set(id, makeEl(id))
+        return elements.get(id)
+      },
+      createElement(tag) {
+        return makeEl(tag)
+      },
+      createTextNode(text) {
+        return { textContent: String(text) }
+      }
+    },
+    navigator: { language: 'zh-CN' },
+    window: {
+      localStorage: { getItem: () => null, setItem() {} },
+      addEventListener() {},
+      orca: {
+        locale: 'zh-CN',
+        plugin: {
+          request: async () => sampleState,
+          on() {}
+        }
+      }
+    }
+  }
+  sandbox.globalThis = sandbox
+  vm.runInNewContext(match[1], sandbox, { filename: 'panel/index.html' })
+  await new Promise((resolve) => setImmediate(resolve))
+  const joined = collectTexts(elements.get('rows')).join(' | ')
+  assert.match(joined, /已清零 · .*后重置/)
+  assert.match(joined, /重置/)
 })

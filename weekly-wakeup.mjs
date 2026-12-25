@@ -166,14 +166,15 @@ export function evaluateWeeklyWindowForWakeup(win, nowMs) {
       cycleKey: `reset:${new Date(resetMs).toISOString()}`
     }
   }
-  // resetMs === null: unstarted window (or cleared by global reset). Only trigger when usedPct === 0.
+  // resetMs === null: unstarted window. Do NOT fire solely because a global/bonus reset cleared usage;
+  // official holiday resets keep existing future countdowns, so wait for a live quota read to clear globalResetAt.
   if (win.usedPct === 0) {
     const globalResetMs = parseResetMs(win.globalResetAt)
     if (globalResetMs !== null) {
       return {
-        eligible: true,
-        reason: 'global_reset',
-        cycleKey: `global:${new Date(globalResetMs).toISOString()}`
+        eligible: false,
+        reason: 'global_reset_bonus',
+        cycleKey: null
       }
     }
     return {
@@ -185,12 +186,15 @@ export function evaluateWeeklyWindowForWakeup(win, nowMs) {
   return { eligible: false, reason: 'in_use_unknown_reset', cycleKey: null }
 }
 
-/** Eligible pooled account for wake-up: in switch pool, not paused, not dead, not blocked. */
+/** Eligible pooled account for wake-up: in switch pool, not paused, not dead, not blocked, and has saved token when known. */
 export function isAccountEligibleForWakeup(account) {
   if (!account || typeof account !== 'object' || typeof account.id !== 'string' || !account.id) {
     return false
   }
   if (account.origin === 'local') {
+    return false
+  }
+  if (account.hasCredential === false) {
     return false
   }
   if (account.orcaPaused === true || account.inSwitchPool === false) {
