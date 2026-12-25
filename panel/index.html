@@ -805,6 +805,57 @@
         color: var(--mp-fg-2);
         font-weight: 600;
       }
+      .auto-sub-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        flex-wrap: wrap;
+        margin-top: 8px;
+        margin-bottom: 8px;
+      }
+      .auto-sub-row[hidden], .auto-plan-box[hidden], .auto-plan-row[hidden] {
+        display: none;
+      }
+      .auto-sub-label {
+        font-size: 11px;
+        color: var(--mp-muted);
+      }
+      .auto-plan-box {
+        margin-bottom: 10px;
+        padding: 8px 10px;
+        border-radius: 8px;
+        border: 1px solid var(--mp-line);
+        background: var(--mp-card-2);
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+      }
+      .auto-plan-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        flex-wrap: wrap;
+        font-size: 11px;
+        color: var(--mp-fg-2);
+        line-height: 1.45;
+      }
+      .auto-plan-row.is-hold {
+        color: var(--mp-amber);
+      }
+      .auto-plan-text {
+        flex: 1;
+        min-width: 0;
+        word-break: break-word;
+      }
+      .banner-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        flex-wrap: wrap;
+      }
     </style>
   </head>
   <body>
@@ -873,6 +924,28 @@
           <ul id="auto-switch-help-list" class="help-list"></ul>
         </div>
 
+        <div id="manual-hold-row" class="auto-sub-row" hidden>
+          <label id="manual-hold-label" class="auto-sub-label" for="manual-hold-select">Manual switch hold</label>
+          <select id="manual-hold-select" class="strategy-select" aria-label="Manual switch hold duration">
+            <option value="0">No hold</option>
+            <option value="30">30 min</option>
+            <option value="60">1 hour</option>
+            <option value="120">2 hours</option>
+            <option value="240">4 hours</option>
+            <option value="480">8 hours</option>
+          </select>
+        </div>
+
+        <div id="auto-switch-plan-box" class="auto-plan-box" hidden>
+          <div id="manual-hold-status-row" class="auto-plan-row is-hold" hidden>
+            <span id="manual-hold-status-text" class="auto-plan-text"></span>
+            <button id="btn-clear-manual-hold" type="button" class="btn-xs btn-ghost">Cancel hold</button>
+          </div>
+          <div id="next-switch-plan-row" class="auto-plan-row">
+            <span id="next-switch-plan-text" class="auto-plan-text"></span>
+          </div>
+        </div>
+
         <div id="auto-wakeup-row" class="auto-switch-row">
           <div id="auto-wakeup-control" class="switch-control">
             <label class="switch-label" for="auto-wakeup-toggle">
@@ -905,6 +978,13 @@
 
       <div id="sync-banner" class="banner info" hidden>
         <div id="sync-banner-text"></div>
+      </div>
+
+      <div id="manual-hold-banner" class="banner" hidden>
+        <div class="banner-row">
+          <div id="manual-hold-banner-text" class="auto-plan-text"></div>
+          <button id="btn-banner-clear-manual-hold" type="button" class="btn-xs btn-primary">Cancel hold</button>
+        </div>
       </div>
 
       <div id="wakeup-banner" class="banner info" hidden>
@@ -1021,6 +1101,18 @@
         var elAutoWakeupHelpText = document.getElementById('auto-wakeup-help-text')
         var elAutoWakeupHelpList = document.getElementById('auto-wakeup-help-list')
         var elWakeupScopeSelect = document.getElementById('wakeup-scope-select')
+        var elManualHoldRow = document.getElementById('manual-hold-row')
+        var elManualHoldLabel = document.getElementById('manual-hold-label')
+        var elManualHoldSelect = document.getElementById('manual-hold-select')
+        var elAutoSwitchPlanBox = document.getElementById('auto-switch-plan-box')
+        var elManualHoldStatusRow = document.getElementById('manual-hold-status-row')
+        var elManualHoldStatusText = document.getElementById('manual-hold-status-text')
+        var elBtnClearManualHold = document.getElementById('btn-clear-manual-hold')
+        var elNextSwitchPlanRow = document.getElementById('next-switch-plan-row')
+        var elNextSwitchPlanText = document.getElementById('next-switch-plan-text')
+        var elManualHoldBanner = document.getElementById('manual-hold-banner')
+        var elManualHoldBannerText = document.getElementById('manual-hold-banner-text')
+        var elBtnBannerClearManualHold = document.getElementById('btn-banner-clear-manual-hold')
         var elSyncConfirm = document.getElementById('sync-confirm')
         var elSyncConfirmText = document.getElementById('sync-confirm-text')
 
@@ -1245,6 +1337,34 @@
           }
           if (!ago) return 'Est. reset'
           return ago === 'just now' ? 'Est. reset just now' : 'Est. reset ' + ago
+        }
+
+        function formatDurationShort(ms, zh) {
+          if (!Number.isFinite(ms) || ms <= 0) return zh ? '即将' : 'soon'
+          var totalMin = Math.ceil(ms / 60000)
+          if (totalMin < 60) return zh ? totalMin + ' 分钟' : totalMin + 'm'
+          var hours = Math.floor(totalMin / 60)
+          var mins = totalMin % 60
+          if (hours < 24) {
+            if (zh) return mins > 0 ? hours + ' 小时 ' + mins + ' 分' : hours + ' 小时'
+            return mins > 0 ? hours + 'h ' + mins + 'm' : hours + 'h'
+          }
+          var days = Math.floor(hours / 24)
+          var remH = hours % 24
+          if (zh) return remH > 0 ? days + ' 天 ' + remH + ' 小时' : days + ' 天'
+          return remH > 0 ? days + 'd ' + remH + 'h' : days + 'd'
+        }
+
+        function formatHoldDurationLabel(minutes, zh) {
+          if (minutes <= 0) return zh ? '不限制' : 'No hold'
+          if (minutes < 60) return zh ? minutes + ' 分钟' : minutes + ' min'
+          if (minutes % 60 === 0) {
+            var h = minutes / 60
+            return zh ? h + ' 小时' : h === 1 ? '1 hour' : h + ' hours'
+          }
+          var hh = Math.floor(minutes / 60)
+          var mm = minutes % 60
+          return zh ? hh + ' 小时 ' + mm + ' 分' : hh + 'h ' + mm + 'm'
         }
 
         function formatResetCaption(iso, nowMs) {
@@ -1638,13 +1758,13 @@
                 ['仅 Gemini（默认）', '仅看 Gemini 5h/周额度，Claude/GPT 用完不切；按最早重置/到期顺序先烧满快截止的号。'],
                 ['Opus 耗尽', '仅看 Claude/GPT（3p）5h/周额度，Gemini 用完不切；按最早重置/到期顺序切换。'],
                 ['Gemini / Opus', '两边任意一个耗尽即切；按两边较早的截止时间优先烧满。'],
-                ['不抢方向盘与控池', '手动点「切换」的号会暂时锁定，直到用满、报错、全局重置或该号自己重置跳到下周才恢复主动择优；卡片上可单独控池。']
+                ['手动切号保护与控池', '手动点「切换」后在保护时长内（默认 2 小时，可调或随时点「取消限制」）不主动抢切，但额度满、报错、全局重置或该号自己重置时仍立即切；卡片上可单独控池。']
               ]
             : [
                 ['Gemini only (default)', 'Watches Gemini 5h/weekly only; ignores Claude/GPT and drains soonest-resetting/expiring accounts first.'],
                 ['Opus exhausted', 'Watches Claude/GPT (3p) 5h/weekly only; ignores Gemini and drains soonest-resetting/expiring accounts first.'],
                 ['Gemini / Opus', 'Switches when either bucket hits threshold; prioritizes whichever bucket has the earliest deadline.'],
-                ['Manual lock & pool', 'Manually switched accounts stay pinned until exhausted, blocked, global-reset, or their own cycle rolls over; per-card pills control pool membership.']
+                ['Manual hold & pool', 'Manual switches pause proactive EDF for the hold window (default 2h, adjustable or cancellable anytime) while keeping exhaustion, error, rollover, and global-reset switches active.']
               ]
 
           if (elAutoSwitchLabel) {
@@ -1678,6 +1798,136 @@
               : 'Auto-switch strategy: defaults to Gemini quota only; can also switch when Opus (Claude/GPT) quota is exhausted.'
           }
 
+          var manualHoldMinutes =
+            state && typeof state.autoSwitchManualHoldMinutes === 'number' && Number.isFinite(state.autoSwitchManualHoldMinutes)
+              ? Math.max(0, Math.round(state.autoSwitchManualHoldMinutes))
+              : 120
+          var manualHold = state && state.manualHold ? state.manualHold : null
+          var manualHoldUntilTs =
+            manualHold && manualHold.active === true && manualHold.untilAt ? Date.parse(manualHold.untilAt) : Number.NaN
+          var manualHoldActiveNow = Boolean(
+            autoSwitchEnabled && manualHold && manualHold.active === true && Number.isFinite(manualHoldUntilTs) && manualHoldUntilTs > nowMs
+          )
+          var switchPlan = state && state.autoSwitchPlan ? state.autoSwitchPlan : null
+
+          if (elManualHoldRow && elManualHoldLabel && elManualHoldSelect) {
+            elManualHoldRow.hidden = !autoSwitchEnabled
+            setTextIfChanged(elManualHoldLabel, zh ? '手动切号保护' : 'Manual switch hold')
+            var presetMinutes = [0, 30, 60, 120, 240, 480]
+            if (presetMinutes.indexOf(manualHoldMinutes) < 0) {
+              presetMinutes.push(manualHoldMinutes)
+              presetMinutes.sort(function (a, b) { return a - b })
+            }
+            var holdOptSig = (zh ? 'zh:' : 'en:') + presetMinutes.join(',')
+            if (elManualHoldSelect.dataset && elManualHoldSelect.dataset.sig !== holdOptSig) {
+              elManualHoldSelect.dataset.sig = holdOptSig
+              elManualHoldSelect.innerHTML = ''
+              for (var hmIdx = 0; hmIdx < presetMinutes.length; hmIdx += 1) {
+                var hmVal = presetMinutes[hmIdx]
+                var hmOpt = document.createElement('option')
+                hmOpt.value = String(hmVal)
+                hmOpt.textContent = formatHoldDurationLabel(hmVal, zh)
+                elManualHoldSelect.append(hmOpt)
+              }
+            } else if (elManualHoldSelect.options) {
+              for (var hoIdx = 0; hoIdx < elManualHoldSelect.options.length; hoIdx += 1) {
+                var hoOpt = elManualHoldSelect.options[hoIdx]
+                if (hoOpt) {
+                  hoOpt.textContent = formatHoldDurationLabel(Number(hoOpt.value), zh)
+                }
+              }
+            }
+            elManualHoldSelect.value = String(manualHoldMinutes)
+            elManualHoldSelect.disabled = globalBusy
+            elManualHoldSelect.title = zh
+              ? '手动点击「切换」后，在此时间内不主动按截止时间换号（额度 ≥ ' + autoSwitchThreshold + '%、报错、自身重置或全局重置仍会切）'
+              : 'Pause proactive EDF switching for this long after a manual switch (exhaustion, error, rollover, or global reset still switches)'
+          }
+
+          if (elAutoSwitchPlanBox && elManualHoldStatusRow && elManualHoldStatusText && elNextSwitchPlanText) {
+            elAutoSwitchPlanBox.hidden = !autoSwitchEnabled
+            if (autoSwitchEnabled) {
+              var cancelLabel = zh ? '取消限制' : 'Cancel hold'
+              if (elBtnClearManualHold) {
+                setTextIfChanged(elBtnClearManualHold, cancelLabel)
+                elBtnClearManualHold.disabled = globalBusy
+              }
+              if (elBtnBannerClearManualHold) {
+                setTextIfChanged(elBtnBannerClearManualHold, cancelLabel)
+                elBtnBannerClearManualHold.disabled = globalBusy
+              }
+              var syncSwitchPlanLive = function (currentMs) {
+                var holdStillActive = Boolean(
+                  manualHold && manualHold.active === true && Number.isFinite(manualHoldUntilTs) && manualHoldUntilTs > currentMs
+                )
+                elManualHoldStatusRow.hidden = !holdStillActive
+                if (elManualHoldBanner) {
+                  elManualHoldBanner.hidden = !holdStillActive
+                }
+                if (holdStillActive) {
+                  var remText = formatDurationShort(manualHoldUntilTs - currentMs, zh)
+                  var untilClock = formatLocalTime(manualHold.untilAt, currentMs)
+                  var holdDurLabel = formatHoldDurationLabel(manualHoldMinutes, zh)
+                  var holdMsg = zh
+                    ? '由于手动切号（' + holdDurLabel + ' 保护），剩 ' + remText + '（' + untilClock + ' 前）不会主动换号（用满 ' + autoSwitchThreshold + '%/报错/重置仍切）'
+                    : 'Manual switch hold (' + holdDurLabel + '): ' + remText + ' left (until ' + untilClock + ', exhaustion/error/reset still switches)'
+                  setTextIfChanged(elManualHoldStatusText, holdMsg)
+                  if (elManualHoldBannerText) {
+                    var bannerSuffix =
+                      switchPlan && switchPlan.hasCandidate && switchPlan.nextAccountLabel
+                        ? zh
+                          ? ' · 下一个：' + switchPlan.nextAccountLabel
+                          : ' · Next: ' + switchPlan.nextAccountLabel
+                        : ''
+                    setTextIfChanged(
+                      elManualHoldBannerText,
+                      (zh
+                        ? '手动切号保护中：剩 ' + remText + '（' + untilClock + ' 前不主动换号）'
+                        : 'Manual hold: ' + remText + ' left (until ' + untilClock + ')') + bannerSuffix
+                    )
+                  }
+                }
+
+                var nextMsg
+                if (!switchPlan || !switchPlan.hasCandidate || !switchPlan.nextAccountLabel) {
+                  nextMsg = zh ? '下一个自动切号：切号池暂无可用备用号' : 'Next auto-switch: no eligible pooled backup'
+                } else {
+                  var nextName = switchPlan.nextAccountLabel
+                  var planTs = switchPlan.plannedSwitchAt ? Date.parse(switchPlan.plannedSwitchAt) : Number.NaN
+                  var hasFuturePlan = Number.isFinite(planTs) && planTs > currentMs
+                  var planClock = hasFuturePlan ? formatLocalTime(switchPlan.plannedSwitchAt, currentMs) : ''
+                  var planIn = hasFuturePlan ? formatDurationShort(planTs - currentMs, zh) : ''
+                  if (switchPlan.whenKind === 'after_manual_hold' && hasFuturePlan) {
+                    nextMsg = zh
+                      ? '下一个自动切号：' + nextName + ' · 预计 ' + planIn + '后（' + planClock + ' 保护结束时）自动切，或点「取消限制」立即切'
+                      : 'Next auto-switch: ' + nextName + ' · in ' + planIn + ' (at ' + planClock + ' when hold ends), or click Cancel hold'
+                  } else if (switchPlan.whenKind === 'after_active_reset' && hasFuturePlan) {
+                    nextMsg = zh
+                      ? '下一个自动切号：' + nextName + ' · 预计 ' + planIn + '后（' + planClock + ' 当前号重置时）或用满 ' + autoSwitchThreshold + '% 时自动切'
+                      : 'Next auto-switch: ' + nextName + ' · in ' + planIn + ' (at ' + planClock + ' on reset) or at ' + autoSwitchThreshold + '%'
+                  } else if (switchPlan.whenKind === 'after_cooldown' && hasFuturePlan) {
+                    nextMsg = zh
+                      ? '下一个自动切号：' + nextName + ' · 冷却结束后（' + planClock + '）自动切'
+                      : 'Next auto-switch: ' + nextName + ' · after cooldown (at ' + planClock + ')'
+                  } else if (switchPlan.whenKind === 'next_poll') {
+                    nextMsg = zh
+                      ? '下一个自动切号：' + nextName + ' · ' + (hasFuturePlan ? '下次检测（' + planClock + '）或立即刷新时自动切' : '下次检测时自动切')
+                      : 'Next auto-switch: ' + nextName + ' · ' + (hasFuturePlan ? 'at next check (' + planClock + ')' : 'on next check')
+                  } else {
+                    nextMsg = zh
+                      ? '下一个自动切号：' + nextName + ' · 当前号用满 ' + autoSwitchThreshold + '% 或异常时自动切'
+                      : 'Next auto-switch: ' + nextName + ' · when active reaches ' + autoSwitchThreshold + '% or errors'
+                  }
+                }
+                setTextIfChanged(elNextSwitchPlanText, nextMsg)
+              }
+              syncSwitchPlanLive(nowMs)
+              liveUpdaters.push(syncSwitchPlanLive)
+            } else if (elManualHoldBanner) {
+              elManualHoldBanner.hidden = true
+            }
+          }
+
           var wakeupOn = state && state.autoWakeupEnabled === true
           var wakeupScope = state && state.autoWakeupScope === 'both' ? 'both' : 'gemini'
           if (elBtnAutoSettingsToggle && elAutoSettingsPanel && elAutoSettingsTitle && elAutoSettingsSummary) {
@@ -1685,7 +1935,9 @@
             elAutoSettingsPanel.hidden = !autoSettingsOpen
             setTextIfChanged(elAutoSettingsTitle, zh ? '自动化设置' : 'Automation')
             var summaryParts = []
-            if (autoSwitchEnabled) summaryParts.push(zh ? '切号' : 'Switch')
+            if (autoSwitchEnabled) {
+              summaryParts.push(manualHoldActiveNow ? (zh ? '切号（保护中）' : 'Switch (held)') : zh ? '切号' : 'Switch')
+            }
             if (wakeupOn) summaryParts.push(zh ? '唤醒' : 'Wake-up')
             setTextIfChanged(
               elAutoSettingsSummary,
@@ -2590,6 +2842,21 @@
         if (elStrategySelect) {
           elStrategySelect.addEventListener('change', function () {
             void runAction('autoSwitch.setStrategy', { strategy: elStrategySelect.value }, 25000)
+          })
+        }
+        if (elManualHoldSelect) {
+          elManualHoldSelect.addEventListener('change', function () {
+            void runAction('autoSwitch.setManualHold', { minutes: Number(elManualHoldSelect.value) }, 25000)
+          })
+        }
+        if (elBtnClearManualHold) {
+          elBtnClearManualHold.addEventListener('click', function () {
+            void runAction('autoSwitch.clearManualHold', {}, 30000)
+          })
+        }
+        if (elBtnBannerClearManualHold) {
+          elBtnBannerClearManualHold.addEventListener('click', function () {
+            void runAction('autoSwitch.clearManualHold', {}, 30000)
           })
         }
         elBtnRefreshAll.addEventListener('click', function () {

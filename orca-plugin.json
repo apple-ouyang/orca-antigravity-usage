@@ -4,7 +4,7 @@
   "execution": "trusted-worker",
   "id": "antigravity-usage",
   "name": "Antigravity Usage",
-  "version": "1.6.1",
+  "version": "1.6.2",
   "description": "Monitor Antigravity (agy CLI) and OMP (Google AI Ultra) quota and account health in Orca with manual/auto switching and OMP account pinning.",
   "author": {
     "name": "apple-ouyang",
@@ -138,6 +138,15 @@
         "default": 98,
         "minimum": 80,
         "maximum": 100
+      },
+      {
+        "key": "autoSwitchManualHoldMinutes",
+        "title": "Manual switch hold duration (minutes)",
+        "description": "After manually switching accounts, pause proactive EDF switching for this many minutes (default 120 = 2 hours; 0 disables the hold). Exhaustion (>= threshold), errors, cycle rollover, or global resets still switch immediately.",
+        "type": "integer",
+        "default": 120,
+        "minimum": 0,
+        "maximum": 1440
       },
       {
         "key": "globalResetFeedEnabled",

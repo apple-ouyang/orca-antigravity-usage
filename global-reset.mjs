@@ -7,6 +7,9 @@ export const AUTO_SWITCH_STRATEGIES = Object.freeze(['gemini', 'opus', 'either']
 export const DEFAULT_AUTO_SWITCH_STRATEGY = 'gemini'
 export const DEFAULT_AUTO_SWITCH_COOLDOWN_MS = 5 * 60_000
 export const DEFAULT_RESET_FEED_POLL_MS = 15 * 60_000
+/** Default hold window (minutes) after a manual account switch during which proactive EDF preemption pauses (0 = off). */
+export const DEFAULT_MANUAL_SWITCH_HOLD_MINUTES = 120
+export const MAX_MANUAL_SWITCH_HOLD_MINUTES = 24 * 60
 /** Google generally allows ~2 days of billing grace period past nominal expiry. */
 export const EXPIRY_GRACE_DAYS = 2
 /** Proactive EDF switch requires the candidate deadline to be at least 2 hours earlier (absorbs 1-60m wakeup jitter). */
@@ -54,6 +57,14 @@ export function normalizeAutoSwitchStrategy(value) {
     }
   }
   return DEFAULT_AUTO_SWITCH_STRATEGY
+}
+
+export function normalizeManualSwitchHoldMinutes(value, fallback = DEFAULT_MANUAL_SWITCH_HOLD_MINUTES) {
+  const num = typeof value === 'number' ? value : typeof value === 'string' && value.trim() !== '' ? Number(value) : Number.NaN
+  if (!Number.isFinite(num)) {
+    return fallback
+  }
+  return Math.min(MAX_MANUAL_SWITCH_HOLD_MINUTES, Math.max(0, Math.round(num)))
 }
 
 export function isThirdPartyWindow(window) {
@@ -964,5 +975,133 @@ export function evaluateProactiveSwitch({
     candidateDueAtMs: best.dueAtMs,
     leadMs,
     leadHours: Number((leadMs / HOUR_MS).toFixed(1))
+  }
+}
+
+/**
+ * Predict the next auto-switch target and when the switch is expected to happen, for sidebar transparency.
+ */
+export function buildAutoSwitchPlan({
+  accounts = [],
+  activeAccount = null,
+  activeWindows = null,
+  activeUpdatedAt = null,
+  strategy = DEFAULT_AUTO_SWITCH_STRATEGY,
+  maxUsedPct = DEFAULT_AUTO_SWITCH_THRESHOLD_PERCENT,
+  nowMs = Date.now(),
+  manualHold = null,
+  cooldownUntilMs = null,
+  nextRefreshAt = null,
+  excludeAccountIds = []
+} = {}) {
+  const mode = normalizeAutoSwitchStrategy(strategy)
+  const proactive = evaluateProactiveSwitch({
+    activeAccount,
+    activeWindows,
+    activeUpdatedAt,
+    accounts,
+    strategy: mode,
+    maxUsedPct,
+    nowMs,
+    excludeAccountIds,
+    manualLockActive: false
+  })
+  const holdActive = manualHold?.active === true
+  const holdUntilMs =
+    holdActive && typeof manualHold?.untilAt === 'string' && Number.isFinite(Date.parse(manualHold.untilAt))
+      ? Date.parse(manualHold.untilAt)
+      : null
+
+  if (proactive.shouldSwitch && proactive.candidate) {
+    const activeResetMs =
+      Number.isFinite(proactive.activeHeadroom?.weeklyResetAtMs) && proactive.activeHeadroom.weeklyResetAtMs > nowMs
+        ? proactive.activeHeadroom.weeklyResetAtMs
+        : null
+    let whenKind = 'next_poll'
+    let plannedSwitchAt =
+      typeof nextRefreshAt === 'string' && Number.isFinite(Date.parse(nextRefreshAt)) ? nextRefreshAt : null
+    if (holdActive && holdUntilMs !== null && holdUntilMs > nowMs) {
+      if (activeResetMs !== null && activeResetMs < holdUntilMs) {
+        whenKind = 'after_active_reset'
+        plannedSwitchAt = new Date(activeResetMs).toISOString()
+      } else {
+        whenKind = 'after_manual_hold'
+        plannedSwitchAt = new Date(holdUntilMs).toISOString()
+      }
+    } else if (Number.isFinite(cooldownUntilMs) && cooldownUntilMs > nowMs) {
+      whenKind = 'after_cooldown'
+      plannedSwitchAt = new Date(cooldownUntilMs).toISOString()
+    }
+    return {
+      strategy: mode,
+      hasCandidate: true,
+      proactiveReady: true,
+      nextAccountId: proactive.candidate.id,
+      nextAccountLabel: proactive.candidate.label || proactive.candidate.email || proactive.candidate.id,
+      nextDueAt: proactive.best?.dueAt ?? null,
+      leadHours: proactive.leadHours ?? null,
+      whenKind,
+      plannedSwitchAt
+    }
+  }
+
+  const fallback = selectBestSwitchCandidate(accounts, {
+    nowMs,
+    maxUsedPct,
+    strategy: mode,
+    excludeAccountIds,
+    allowUnread: true,
+    currentAccountId: activeAccount?.id ?? null
+  })
+  if (!fallback.candidate) {
+    return {
+      strategy: mode,
+      hasCandidate: false,
+      proactiveReady: false,
+      nextAccountId: null,
+      nextAccountLabel: null,
+      nextDueAt: null,
+      leadHours: null,
+      whenKind: 'no_candidate',
+      plannedSwitchAt: null
+    }
+  }
+
+  const activeHeadroom =
+    proactive.activeHeadroom ??
+    (activeAccount
+      ? strategySwitchHeadroom(
+          Array.isArray(activeWindows) && activeWindows.length > 0 ? activeWindows : activeAccount.windows,
+          mode,
+          nowMs,
+          activeUpdatedAt ?? activeAccount.updatedAt ?? nowMs,
+          activeAccount
+        )
+      : null)
+  const activeResetMs =
+    activeHeadroom?.known && Number.isFinite(activeHeadroom.weeklyResetAtMs) && activeHeadroom.weeklyResetAtMs > nowMs
+      ? activeHeadroom.weeklyResetAtMs
+      : null
+  const activeNextCycleMs = activeResetMs !== null ? activeResetMs + WEEK_WINDOW_SPAN_MS : null
+  const fallbackDueMs = fallback.dueAtMs
+  const willRotateOnActiveReset =
+    activeResetMs !== null &&
+    fallback.tier === 0 &&
+    Number.isFinite(fallbackDueMs) &&
+    fallbackDueMs > activeResetMs &&
+    fallbackDueMs <= activeNextCycleMs - PROACTIVE_DUE_MARGIN_MS &&
+    typeof fallback.usedPct === 'number' &&
+    fallback.usedPct <= maxUsedPct - PROACTIVE_HEADROOM_BUFFER_PCT
+
+  return {
+    strategy: mode,
+    hasCandidate: true,
+    proactiveReady: false,
+    nextAccountId: fallback.candidate.id,
+    nextAccountLabel: fallback.candidate.label || fallback.candidate.email || fallback.candidate.id,
+    nextDueAt: fallback.dueAt ?? null,
+    leadHours: null,
+    whenKind: willRotateOnActiveReset ? 'after_active_reset' : 'on_exhaustion',
+    plannedSwitchAt: willRotateOnActiveReset ? new Date(activeResetMs).toISOString() : null
   }
 }
