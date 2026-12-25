@@ -1124,7 +1124,7 @@ test('public release manifest and subscription defaults contain no private paths
   const manifest = JSON.parse(readFileSync(join(PLUGIN_DIR, 'orca-plugin.json'), 'utf8'))
   assert.equal(manifest.manifestVersion, 2)
   assert.equal(manifest.id, 'antigravity-usage')
-  assert.equal(manifest.version, '1.5.11')
+  assert.equal(manifest.version, '1.6.0')
   const autoSwitchSetting = manifest.contributes.settings.find((item) => item.key === 'autoSwitchEnabled')
   assert.equal(autoSwitchSetting?.default, false)
   const autoWakeupSetting = manifest.contributes.settings.find((item) => item.key === 'autoWakeupEnabled')
@@ -4560,8 +4560,8 @@ test('region-unsupported error on active account is saved verbatim and auto-swit
   controller.dispose()
 })
 
-test('Magpie Smart/Pace selection prioritizes sooner reset or expiry when usage is similar, guards 5h>=90%, and keeps expiring weekly<98%', async () => {
-  const { selectBestSwitchCandidate } = await import('./global-reset.mjs')
+test('EDF selection prioritizes earliest deadline (reset or +2d grace expiry), guards 5h>=90%, and keeps expiring weekly<98%', async () => {
+  const { selectBestSwitchCandidate, evaluateProactiveSwitch } = await import('./global-reset.mjs')
   const nowMs = Date.parse('2026-12-06T03:00:00.000Z')
   const makeAccount = (id, windows, extra = {}) => ({
     id,
@@ -4573,7 +4573,7 @@ test('Magpie Smart/Pace selection prioritizes sooner reset or expiry when usage 
     ...extra
   })
 
-  // 1. Similar Gemini usage (e.g. after reset): prefer the account resetting soonest (2d before 6d before unstarted 7d).
+  // 1. Prefer the account resetting soonest (2d before 6d before unstarted 7d).
   const byReset = selectBestSwitchCandidate(
     [
       makeAccount('unstarted', [
@@ -4613,9 +4613,28 @@ test('Magpie Smart/Pace selection prioritizes sooner reset or expiry when usage 
   )
   assert.equal(byExpiry.candidate.id, 'exp-soon')
 
-  // 3. Magpie Pace trade-off: 90% left expiring in 2h (45%/h) beats 3% left expiring in 1h (3%/h).
-  const paceTradeoff = selectBestSwitchCandidate(
+  // 3. Pure EDF: A (50% left, 4h to reset) beats B (100% left, 8h to reset) so A drains cleanly without ping-pong;
+  //    proactive preemption skips tiny scraps (< 10% headroom, e.g. 97% used).
+  const edfDrainA = selectBestSwitchCandidate(
     [
+      makeAccount('acc-b-8h', [
+        { id: 'gemini-weekly', group: 'Gemini', window: 'weekly', usedPct: 0, resetsAt: '2026-12-06T11:00:00.000Z' }
+      ]),
+      makeAccount('acc-a-4h', [
+        { id: 'gemini-weekly', group: 'Gemini', window: 'weekly', usedPct: 50, resetsAt: '2026-12-06T07:00:00.000Z' }
+      ])
+    ],
+    { nowMs }
+  )
+  assert.equal(edfDrainA.candidate.id, 'acc-a-4h')
+
+  const skipScrapOnProactive = evaluateProactiveSwitch({
+    activeAccount: makeAccount(
+      'active-8h',
+      [{ id: 'gemini-weekly', group: 'Gemini', window: 'weekly', usedPct: 10, resetsAt: '2026-12-06T11:00:00.000Z' }],
+      { active: true }
+    ),
+    accounts: [
       makeAccount('tiny-tail', [
         { id: 'gemini-weekly', group: 'Gemini', window: 'weekly', usedPct: 97, resetsAt: '2026-12-06T04:00:00.000Z' }
       ]),
@@ -4623,9 +4642,11 @@ test('Magpie Smart/Pace selection prioritizes sooner reset or expiry when usage 
         { id: 'gemini-weekly', group: 'Gemini', window: 'weekly', usedPct: 10, resetsAt: '2026-12-06T05:00:00.000Z' }
       ])
     ],
-    { nowMs }
-  )
-  assert.equal(paceTradeoff.candidate.id, 'big-expiring')
+    nowMs,
+    maxUsedPct: 98
+  })
+  assert.equal(skipScrapOnProactive.shouldSwitch, true)
+  assert.equal(skipScrapOnProactive.candidate.id, 'big-expiring')
 
   // 4. Magpie LowShare (90%): 5h at 92% is held back in Tier 1 behind a healthy Tier 0 account,
   //    whereas weekly at 92% (WeekLow) stays in Tier 0 to finish before reset.
@@ -6363,4 +6384,238 @@ test('bonus global reset keeps original future reset time in switch ranking, ski
   const joined = collectTexts(elements.get('rows')).join(' | ')
   assert.match(joined, /已清零 · .*后重置/)
   assert.match(joined, /重置/)
+})
+
+test('EDF expiry +2d grace period, autoRenew exemption, 5h-only guard, and either-strategy min deadline', async () => {
+  const { isAccountExpired, selectBestSwitchCandidate, strategySwitchHeadroom } = await import('./global-reset.mjs')
+  const nowMs = new Date(2026, 11, 25, 11, 0, 0).getTime()
+
+  // Auto-renew account past CSV billing date (e.g. 2026-12-24 on 12-25) stays eligible and ignores expiresAt.
+  assert.equal(isAccountExpired({ expiresAt: '2026-12-24', autoRenew: true }, nowMs), false)
+  // Non-auto-renew account within +2d grace period (12-24 + 2d = 12-26 23:59) stays eligible; past +2d (12-22) is expired.
+  assert.equal(isAccountExpired({ expiresAt: '2026-12-24', autoRenew: false }, nowMs), false)
+  assert.equal(isAccountExpired({ expiresAt: '2026-12-22', autoRenew: false }, nowMs), true)
+
+  const makeAcc = (id, windows, extra = {}) => ({
+    id,
+    origin: 'orca',
+    active: false,
+    inSwitchPool: true,
+    updatedAt: new Date(nowMs - 10 * 60_000).toISOString(),
+    windows,
+    ...extra
+  })
+
+  // Galaxy (autoRenew, resets 12-27) is NOT dropped and beats 12-28 accounts; 5h-only account does not preempt weekly.
+  const ranked = selectBestSwitchCandidate(
+    [
+      makeAcc('five-hour-only', [
+        { id: 'gemini-5h', group: 'Gemini', window: '5h', usedPct: 0, resetsAt: new Date(nowMs + 2 * 3600_000).toISOString() }
+      ]),
+      makeAcc(
+        'galaxy',
+        [{ id: 'gemini-weekly', group: 'Gemini', window: 'weekly', usedPct: 0, resetsAt: new Date(2026, 11, 27, 10, 53, 0).toISOString() }],
+        { expiresAt: '2026-12-24', autoRenew: true }
+      ),
+      makeAcc(
+        'futu-grace',
+        [{ id: 'gemini-weekly', group: 'Gemini', window: 'weekly', usedPct: 1, resetsAt: new Date(2026, 11, 29, 7, 25, 0).toISOString() }],
+        { expiresAt: '2026-12-28', autoRenew: false }
+      ),
+      makeAcc(
+        'expired-past-grace',
+        [{ id: 'gemini-weekly', group: 'Gemini', window: 'weekly', usedPct: 0, resetsAt: new Date(2026, 11, 25, 13, 0, 0).toISOString() }],
+        { expiresAt: '2026-12-22', autoRenew: false }
+      )
+    ],
+    { nowMs }
+  )
+  assert.equal(ranked.candidate.id, 'galaxy')
+  assert.equal(ranked.eligibleCount, 3)
+
+  // Non-auto-renew account in grace period (12-24 + 2d = 12-26 23:59) beats a 12-27 reset because hardDeath < 12-27.
+  const graceUrgent = selectBestSwitchCandidate(
+    [
+      makeAcc(
+        'galaxy',
+        [{ id: 'gemini-weekly', group: 'Gemini', window: 'weekly', usedPct: 0, resetsAt: new Date(2026, 11, 27, 10, 53, 0).toISOString() }],
+        { expiresAt: '2026-12-24', autoRenew: true }
+      ),
+      makeAcc(
+        'dying-in-grace',
+        [{ id: 'gemini-weekly', group: 'Gemini', window: 'weekly', usedPct: 10, resetsAt: new Date(2026, 11, 30, 10, 0, 0).toISOString() }],
+        { expiresAt: '2026-12-24', autoRenew: false }
+      )
+    ],
+    { nowMs }
+  )
+  assert.equal(graceUrgent.candidate.id, 'dying-in-grace')
+  assert.equal(graceUrgent.isExpiryDriven, true)
+
+  // Stale (>6h) weekly reading whose reset just passed recently is treated as known (0%), not dropped.
+  const justReset = selectBestSwitchCandidate(
+    [
+      makeAcc(
+        'just-reset',
+        [{ id: 'gemini-weekly', group: 'Gemini', window: 'weekly', usedPct: 80, resetsAt: new Date(nowMs - 30 * 60_000).toISOString() }],
+        { updatedAt: new Date(nowMs - 10 * 3600_000).toISOString() }
+      )
+    ],
+    { nowMs }
+  )
+  assert.equal(justReset.candidate?.id, 'just-reset')
+
+  // Either strategy picks min(gemini.dueAtMs, opus.dueAtMs) regardless of which bucket has higher remainingPct.
+  const eitherHeadroom = strategySwitchHeadroom(
+    [
+      { id: 'gemini-weekly', group: 'Gemini', window: 'weekly', usedPct: 10, resetsAt: new Date(nowMs + 4 * 3600_000).toISOString() },
+      { id: '3p-weekly', group: 'Claude/GPT', window: 'weekly', usedPct: 20, resetsAt: new Date(nowMs + 6 * 86_400_000).toISOString() }
+    ],
+    'either',
+    nowMs,
+    nowMs
+  )
+  assert.equal(eitherHeadroom.dueAtMs, nowMs + 4 * 3600_000)
+})
+
+test('proactive EDF switch fires on global reset, cycle rollover after manual lock, preserves autoRenew on meta edit, and falls back to healthy origin if target is exhausted', async () => {
+  let currentNowMs = Date.parse('2026-12-25T03:00:00.000Z')
+  let activeId = 'acc-wang'
+  const switched = []
+  const storage = new Map()
+  const settings = { autoSwitchEnabled: true, autoSwitchThresholdPercent: 98, globalResetFeedEnabled: false }
+
+  const w = (id, group, window, usedPct, resetsAt) => ({
+    id,
+    group,
+    groupShort: group === 'Gemini' ? 'Gm' : '3p',
+    window,
+    windowLabel: window === '5h' ? '5 小时' : '每周',
+    summary: window === '5h',
+    label: `${group} ${window === '5h' ? '5 小时' : '每周'}`,
+    usedPct,
+    resetsAt
+  })
+
+  storage.set(STORAGE_CACHE_KEY, {
+    version: 1,
+    accounts: {
+      'acc-wang': {
+        id: 'acc-wang',
+        label: 'wang@example.com',
+        email: 'wang@example.com',
+        updatedAt: '2026-12-25T02:55:00.000Z',
+        windows: [w('gemini-weekly', 'Gemini', 'weekly', 5, '2026-12-25T06:50:00.000Z')]
+      },
+      'acc-bao': {
+        id: 'acc-bao',
+        label: 'bao@example.com',
+        email: 'bao@example.com',
+        updatedAt: '2026-12-25T02:55:00.000Z',
+        windows: [w('gemini-weekly', 'Gemini', 'weekly', 0, '2026-12-25T11:00:00.000Z')]
+      },
+      'acc-leo': {
+        id: 'acc-leo',
+        label: 'leo@example.com',
+        email: 'leo@example.com',
+        updatedAt: '2026-12-25T02:55:00.000Z',
+        windows: [w('gemini-weekly', 'Gemini', 'weekly', 0, '2026-12-31T07:00:00.000Z')]
+      }
+    }
+  })
+
+  let wangResetIso = '2026-12-25T06:50:00.000Z'
+  let baoLiveUsedPct = 0
+  let leoResetIso = '2026-12-31T07:00:00.000Z'
+
+  const orca = {
+    log() {},
+    host: {
+      async call(method, params) {
+        if (method === 'settings.get') return { settings }
+        if (method === 'storage.get') return { value: storage.get(params.key) }
+        if (method === 'storage.set') {
+          storage.set(params.key, params.value)
+          return { ok: true }
+        }
+        return { ok: true }
+      }
+    },
+    panels: { post() {} }
+  }
+
+  const controller = createAgyQuotaController(orca, {
+    now: () => currentNowMs,
+    fetchRoster: async () => ({
+      activeAccountId: activeId,
+      selectedAccountId: activeId,
+      accounts: [
+        { id: 'acc-wang', label: 'wang@example.com', email: 'wang@example.com', active: activeId === 'acc-wang', origin: 'orca' },
+        { id: 'acc-bao', label: 'bao@example.com', email: 'bao@example.com', active: activeId === 'acc-bao', origin: 'orca' },
+        { id: 'acc-leo', label: 'leo@example.com', email: 'leo@example.com', active: activeId === 'acc-leo', origin: 'orca' }
+      ]
+    }),
+    selectOrcaAccount: async (id) => {
+      switched.push(id)
+      activeId = id
+    },
+    fetchQuota: async () => {
+      if (activeId === 'acc-wang') return { windows: [w('gemini-weekly', 'Gemini', 'weekly', 5, wangResetIso)] }
+      if (activeId === 'acc-bao') return { windows: [w('gemini-weekly', 'Gemini', 'weekly', baoLiveUsedPct, '2026-12-25T11:00:00.000Z')] }
+      return { windows: [w('gemini-weekly', 'Gemini', 'weekly', 0, leoResetIso)] }
+    },
+    fetchGlobalResetFeed: async () =>
+      `<rss><channel><item><guid>xmas-2026</guid><category>reset</category><title>Gemini quota reset (all plans)</title><pubDate>Fri, 25 Dec 2026 04:00:00 GMT</pubDate></item></channel></rss>`,
+    loadSubscriptionLedger: () =>
+      new Map([['leo@example.com', { plan: 'Ultra 20x', expiresAt: '2026-12-24', expiryNote: '自动续订', autoRenew: true }]]),
+    setInterval: () => 1,
+    clearInterval: () => {}
+  })
+
+  await controller.loadConfig()
+  await controller.hydrateFromCache()
+
+  // 1. Editing plan/expiry without passing autoRenew preserves autoRenew from CSV ledger!
+  const afterMeta = await controller.setAccountMeta({ accountId: 'acc-leo', plan: 'Ultra 20x', expiresAt: '2026-12-24' })
+  assert.equal(afterMeta.accounts.find((a) => a.id === 'acc-leo').autoRenew, true)
+
+  // 2. Manual switch to acc-leo locks against proactive preemption while leo hasn't rolled over.
+  await controller.selectAccount('acc-leo', { manual: true })
+  assert.equal(activeId, 'acc-leo')
+  switched.length = 0
+  currentNowMs += 10 * 60_000
+  await controller.refresh({ reason: 'poll' })
+  assert.deepEqual(switched, [], 'manual selection must hold while account has not rolled over')
+
+  // 3. Global reset clears manual lock and proactively switches to soonest-resetting account (acc-wang, 06:50).
+  currentNowMs = Date.parse('2026-12-25T04:05:00.000Z')
+  await controller.checkGlobalReset({ force: true })
+  assert.deepEqual(switched, ['acc-wang'])
+  assert.equal(activeId, 'acc-wang')
+
+  // 4. Manual switch to acc-wang, then acc-wang crosses its 06:50 reset and jumps to +7d (01-01):
+  //    manual lock auto-releases and proactively rotates to acc-bao (11:00)!
+  await controller.selectAccount('acc-wang', { manual: true })
+  switched.length = 0
+  currentNowMs = Date.parse('2026-12-25T07:00:00.000Z')
+  wangResetIso = '2027-01-01T06:50:00.000Z'
+  await controller.refresh({ reason: 'poll' })
+  assert.deepEqual(switched, ['acc-bao'])
+  assert.equal(activeId, 'acc-bao')
+
+  // 5. Fallback safety: if proactive switch picks a cached account (acc-bao) that turns out 99% exhausted live,
+  //    the healthy origin (acc-wang) was NOT blacklisted, so advancePastUnusableAccount seamlessly falls back!
+  activeId = 'acc-wang'
+  wangResetIso = '2026-12-28T06:50:00.000Z'
+  leoResetIso = '2026-12-31T07:00:00.000Z'
+  baoLiveUsedPct = 99
+  storage.get(STORAGE_CACHE_KEY).accounts['acc-bao'].windows = [w('gemini-weekly', 'Gemini', 'weekly', 0, '2026-12-25T11:00:00.000Z')]
+  storage.get(STORAGE_CACHE_KEY).accounts['acc-bao'].updatedAt = new Date(currentNowMs).toISOString()
+  switched.length = 0
+  currentNowMs += 10 * 60_000
+  const fallbackState = await controller.refresh({ reason: 'poll' })
+  assert.deepEqual(switched, ['acc-bao', 'acc-wang'])
+  assert.equal(fallbackState.accounts.find((a) => a.active).id, 'acc-wang')
+
+  controller.dispose()
 })
