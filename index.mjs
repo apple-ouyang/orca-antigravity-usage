@@ -44,6 +44,7 @@ import {
   normalizeAutoSwitchStrategy,
   normalizeManualSwitchHoldMinutes,
   selectBestSwitchCandidate,
+  sortAccountsForDisplay,
   strategySwitchHeadroom
 } from './global-reset.mjs'
 import {
@@ -919,21 +920,7 @@ export function mergeAccountsWithCache(roster, activeWindows, options = {}) {
     }
   }
 
-  rows.sort((left, right) => {
-    if (left.active !== right.active) return Number(right.active) - Number(left.active)
-    const leftDead = isCachedSwitchBlocked(left)
-    const rightDead = isCachedSwitchBlocked(right)
-    if (leftDead !== rightDead) return Number(rightDead) - Number(leftDead)
-    const leftHasData = Number(Boolean(left.windows && left.windows.length > 0))
-    const rightHasData = Number(Boolean(right.windows && right.windows.length > 0))
-    if (leftHasData !== rightHasData) return rightHasData - leftHasData
-    if (left.hasCredential !== right.hasCredential) return Number(right.hasCredential) - Number(left.hasCredential)
-    const leftTs = left.updatedAt ? Date.parse(left.updatedAt) : 0
-    const rightTs = right.updatedAt ? Date.parse(right.updatedAt) : 0
-    if (leftTs !== rightTs) return rightTs - leftTs
-    return 0
-  })
-  return rows
+  return sortAccountsForDisplay(rows, { nowMs, maxUsedPct, strategy })
 }
 
 /** Back-compat helper: attaches the live active reading onto the roster while honoring any optional cache. */

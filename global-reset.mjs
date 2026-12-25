@@ -789,6 +789,62 @@ function compareOptionalHourBucket(aMs, bMs) {
   return aHour - bHour
 }
 
+function buildSwitchScore(account, headroom, { hasQuota, tier }) {
+  const updatedTs = account?.updatedAt ? Date.parse(account.updatedAt) || 0 : 0
+  if (!hasQuota || !headroom?.known) {
+    return {
+      account,
+      hasQuota: false,
+      tier,
+      pacePerHour: -1,
+      weeklyResetAtMs: null,
+      fiveHourResetAtMs: null,
+      expiryAtMs: null,
+      dueAtMs: null,
+      isExpiryDriven: false,
+      geminiRemaining: -1,
+      weeklyRemaining: -1,
+      geminiUsedPct: null,
+      updatedTs
+    }
+  }
+  return {
+    account,
+    hasQuota: true,
+    tier,
+    pacePerHour: headroom.pacePerHour,
+    weeklyResetAtMs: headroom.weeklyResetAtMs,
+    fiveHourResetAtMs: headroom.fiveHourResetAtMs,
+    expiryAtMs: headroom.expiryAtMs,
+    dueAtMs: headroom.dueAtMs,
+    isExpiryDriven: headroom.isExpiryDriven === true,
+    geminiRemaining: headroom.remainingPct,
+    weeklyRemaining: headroom.weeklyRemainingPct ?? headroom.remainingPct,
+    geminiUsedPct: headroom.maxUsedPct,
+    updatedTs
+  }
+}
+
+export function compareSwitchScores(a, b) {
+  if (a.hasQuota !== b.hasQuota) return Number(b.hasQuota) - Number(a.hasQuota)
+  if (a.tier !== b.tier) return a.tier - b.tier
+  if (a.tier === 0) {
+    const dueCmp = compareOptionalHourBucket(a.dueAtMs, b.dueAtMs)
+    if (dueCmp !== 0) return dueCmp
+    if (a.isExpiryDriven !== b.isExpiryDriven) return Number(b.isExpiryDriven) - Number(a.isExpiryDriven)
+    const expiryCmp = compareOptionalHourBucket(a.expiryAtMs, b.expiryAtMs)
+    if (expiryCmp !== 0) return expiryCmp
+    if (a.geminiRemaining !== b.geminiRemaining) return b.geminiRemaining - a.geminiRemaining
+    if (a.weeklyRemaining !== b.weeklyRemaining) return b.weeklyRemaining - a.weeklyRemaining
+    const fiveHourCmp = compareOptionalHourBucket(a.fiveHourResetAtMs, b.fiveHourResetAtMs)
+    if (fiveHourCmp !== 0) return fiveHourCmp
+    return b.updatedTs - a.updatedTs
+  }
+  if (a.geminiRemaining !== b.geminiRemaining) return b.geminiRemaining - a.geminiRemaining
+  if (a.weeklyRemaining !== b.weeklyRemaining) return b.weeklyRemaining - a.weeklyRemaining
+  return b.updatedTs - a.updatedTs
+}
+
 /**
  * Select the best eligible Orca Antigravity account from the switch pool using pure EDF
  * (Earliest Deadline First) with 5h rate-cap tier protection:
@@ -796,8 +852,8 @@ function compareOptionalHourBucket(aMs, bMs) {
  * 2. Tier 0 (5h rate cap < 90%; weekly 90-97% stays Tier 0 so expiring weekly budget is drained)
  *    goes ahead of Tier 1 (5h rate cap 90-97%).
  * 3. Inside Tier 0, sort strictly by earliest effective deadline `dueAtMs = min(weeklyReset ?? now+7d, hardDeath)`
- *    bucketed to the hour. Ties break by expiry-driven deadline first, then earliest 5h reset, then earliest plan expiry,
- *    then highest usable remaining, then highest weekly remaining, then newest reading.
+ *    bucketed to the hour. Ties break by expiry-driven deadline first, then earliest plan expiry,
+ *    then highest usable remaining, then highest weekly remaining, then earliest 5h reset, then newest reading.
  * 4. Inside Tier 1, prefer highest usable remaining.
  */
 export function selectBestSwitchCandidate(accounts = [], options = {}) {
@@ -831,60 +887,14 @@ export function selectBestSwitchCandidate(accounts = [], options = {}) {
     const headroom = strategySwitchHeadroom(account.windows, strategy, nowMs, account.updatedAt, account)
     if (headroom.known) {
       if (headroom.remainingPct > 0 && headroom.maxUsedPct < maxUsedPct) {
-        scored.push({
-          account,
-          hasQuota: true,
-          tier: headroom.rateCapLow ? 1 : 0,
-          pacePerHour: headroom.pacePerHour,
-          weeklyResetAtMs: headroom.weeklyResetAtMs,
-          fiveHourResetAtMs: headroom.fiveHourResetAtMs,
-          expiryAtMs: headroom.expiryAtMs,
-          dueAtMs: headroom.dueAtMs,
-          isExpiryDriven: headroom.isExpiryDriven === true,
-          geminiRemaining: headroom.remainingPct,
-          weeklyRemaining: headroom.weeklyRemainingPct ?? headroom.remainingPct,
-          geminiUsedPct: headroom.maxUsedPct,
-          updatedTs: account.updatedAt ? Date.parse(account.updatedAt) || 0 : 0
-        })
+        scored.push(buildSwitchScore(account, headroom, { hasQuota: true, tier: headroom.rateCapLow ? 1 : 0 }))
       }
     } else if (allowUnread && !headroom.hasGroup) {
-      scored.push({
-        account,
-        hasQuota: false,
-        tier: 2,
-        pacePerHour: -1,
-        weeklyResetAtMs: null,
-        fiveHourResetAtMs: null,
-        expiryAtMs: null,
-        dueAtMs: null,
-        isExpiryDriven: false,
-        geminiRemaining: -1,
-        weeklyRemaining: -1,
-        geminiUsedPct: null,
-        updatedTs: account.updatedAt ? Date.parse(account.updatedAt) || 0 : 0
-      })
+      scored.push(buildSwitchScore(account, headroom, { hasQuota: false, tier: 2 }))
     }
   }
 
-  scored.sort((a, b) => {
-    if (a.hasQuota !== b.hasQuota) return Number(b.hasQuota) - Number(a.hasQuota)
-    if (a.tier !== b.tier) return a.tier - b.tier
-    if (a.tier === 0) {
-      const dueCmp = compareOptionalHourBucket(a.dueAtMs, b.dueAtMs)
-      if (dueCmp !== 0) return dueCmp
-      if (a.isExpiryDriven !== b.isExpiryDriven) return Number(b.isExpiryDriven) - Number(a.isExpiryDriven)
-      const expiryCmp = compareOptionalHourBucket(a.expiryAtMs, b.expiryAtMs)
-      if (expiryCmp !== 0) return expiryCmp
-      if (a.geminiRemaining !== b.geminiRemaining) return b.geminiRemaining - a.geminiRemaining
-      if (a.weeklyRemaining !== b.weeklyRemaining) return b.weeklyRemaining - a.weeklyRemaining
-      const fiveHourCmp = compareOptionalHourBucket(a.fiveHourResetAtMs, b.fiveHourResetAtMs)
-      if (fiveHourCmp !== 0) return fiveHourCmp
-      return b.updatedTs - a.updatedTs
-    }
-    if (a.geminiRemaining !== b.geminiRemaining) return b.geminiRemaining - a.geminiRemaining
-    if (a.weeklyRemaining !== b.weeklyRemaining) return b.weeklyRemaining - a.weeklyRemaining
-    return b.updatedTs - a.updatedTs
-  })
+  scored.sort(compareSwitchScores)
 
   if (scored.length === 0) {
     return {
@@ -920,6 +930,111 @@ export function selectBestSwitchCandidate(accounts = [], options = {}) {
     dueAtMs: top.hasQuota && Number.isFinite(top.dueAtMs) ? top.dueAtMs : null,
     isExpiryDriven: top.isExpiryDriven === true
   }
+}
+
+function classifyDisplayAccount(account, { nowMs, strategy, maxUsedPct }) {
+  const hasData = Boolean(Array.isArray(account?.windows) && account.windows.length > 0)
+  const hasCredential = account?.hasCredential === true
+  if (account?.active === true) {
+    return { group: 0, poolSubRank: 0, hasData, hasCredential, score: buildSwitchScore(account, null, { hasQuota: false, tier: 0 }) }
+  }
+  if (isCachedSwitchBlocked(account)) {
+    return { group: 8, poolSubRank: 0, hasData, hasCredential, score: buildSwitchScore(account, null, { hasQuota: false, tier: 9 }) }
+  }
+  if (isAccountExpired(account, nowMs)) {
+    return { group: 7, poolSubRank: 0, hasData, hasCredential, score: buildSwitchScore(account, null, { hasQuota: false, tier: 8 }) }
+  }
+  const headroom = strategySwitchHeadroom(account?.windows, strategy, nowMs, account?.updatedAt, account)
+  if (account?.origin === 'local' || account?.inSwitchPool === false) {
+    const poolSubRank = account?.origin === 'local' ? 2 : account?.paused === true ? 1 : 0
+    const score = headroom.known
+      ? buildSwitchScore(account, headroom, { hasQuota: true, tier: headroom.rateCapLow ? 1 : 0 })
+      : buildSwitchScore(account, headroom, { hasQuota: false, tier: 2 })
+    return { group: 6, poolSubRank, hasData, hasCredential, score }
+  }
+  if (headroom.known) {
+    if (headroom.remainingPct > 0 && headroom.maxUsedPct < maxUsedPct) {
+      const tier = headroom.rateCapLow ? 1 : 0
+      return {
+        group: tier === 0 ? 1 : 2,
+        poolSubRank: 0,
+        hasData,
+        hasCredential,
+        score: buildSwitchScore(account, headroom, { hasQuota: true, tier })
+      }
+    }
+    return {
+      group: 5,
+      poolSubRank: 0,
+      hasData,
+      hasCredential,
+      score: buildSwitchScore(account, headroom, { hasQuota: true, tier: 3 })
+    }
+  }
+  if (!headroom.hasGroup) {
+    return { group: 3, poolSubRank: 0, hasData, hasCredential, score: buildSwitchScore(account, headroom, { hasQuota: false, tier: 2 }) }
+  }
+  return { group: 4, poolSubRank: 0, hasData, hasCredential, score: buildSwitchScore(account, headroom, { hasQuota: false, tier: 2 }) }
+}
+
+/**
+ * Sort accounts for sidebar and CLI display:
+ * 0. Active account first
+ * 1. Eligible switch-pool Tier 0 (5h < 90%, quota < threshold) in exact auto-switch EDF order
+ * 2. Eligible switch-pool Tier 1 (5h 90-97%, quota < threshold) in exact Tier 1 order
+ * 3. Eligible unread switch-pool accounts (no quota group yet)
+ * 4. Unknown/stale-quota switch-pool accounts (needing refresh)
+ * 5. Exhausted switch-pool accounts (soonest due/reset first)
+ * 6. Out-of-pool healthy accounts (manually excluded → paused → local-only)
+ * 7. Expired non-auto-renewing accounts (past +2d grace period)
+ * 8. Blocked / unavailable accounts (signed_out, tos_disabled, no_quota, region/verification/ineligible)
+ */
+export function sortAccountsForDisplay(accounts = [], options = {}) {
+  const nowMs = typeof options.nowMs === 'number' && Number.isFinite(options.nowMs) ? options.nowMs : Date.now()
+  const strategy = normalizeAutoSwitchStrategy(options.strategy)
+  const maxUsedPct =
+    typeof options.maxUsedPct === 'number' && Number.isFinite(options.maxUsedPct)
+      ? Math.min(100, Math.max(1, Math.round(options.maxUsedPct)))
+      : DEFAULT_AUTO_SWITCH_THRESHOLD_PERCENT
+
+  const classified = (Array.isArray(accounts) ? accounts : []).map((account) => ({
+    account,
+    ...classifyDisplayAccount(account, { nowMs, strategy, maxUsedPct })
+  }))
+
+  classified.sort((a, b) => {
+    if (a.group !== b.group) return a.group - b.group
+    if (a.group === 1 || a.group === 2) {
+      return compareSwitchScores(a.score, b.score)
+    }
+    if (a.group === 3 || a.group === 4) {
+      if (a.hasCredential !== b.hasCredential) return Number(b.hasCredential) - Number(a.hasCredential)
+      return b.score.updatedTs - a.score.updatedTs
+    }
+    if (a.group === 5) {
+      const dueCmp = compareOptionalHourBucket(a.score.dueAtMs, b.score.dueAtMs)
+      if (dueCmp !== 0) return dueCmp
+      if (a.score.geminiRemaining !== b.score.geminiRemaining) return b.score.geminiRemaining - a.score.geminiRemaining
+      const fiveHourCmp = compareOptionalHourBucket(a.score.fiveHourResetAtMs, b.score.fiveHourResetAtMs)
+      if (fiveHourCmp !== 0) return fiveHourCmp
+      return b.score.updatedTs - a.score.updatedTs
+    }
+    if (a.group === 6) {
+      if (a.poolSubRank !== b.poolSubRank) return a.poolSubRank - b.poolSubRank
+      if (a.hasData !== b.hasData) return Number(b.hasData) - Number(a.hasData)
+      if (a.score.hasQuota && b.score.hasQuota) {
+        const cmp = compareSwitchScores(a.score, b.score)
+        if (cmp !== 0) return cmp
+      }
+      if (a.hasCredential !== b.hasCredential) return Number(b.hasCredential) - Number(a.hasCredential)
+      return b.score.updatedTs - a.score.updatedTs
+    }
+    if (a.hasData !== b.hasData) return Number(b.hasData) - Number(a.hasData)
+    if (a.hasCredential !== b.hasCredential) return Number(b.hasCredential) - Number(a.hasCredential)
+    return b.score.updatedTs - a.score.updatedTs
+  })
+
+  return classified.map((entry) => entry.account)
 }
 
 /**

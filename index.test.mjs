@@ -1124,7 +1124,7 @@ test('public release manifest and subscription defaults contain no private paths
   const manifest = JSON.parse(readFileSync(join(PLUGIN_DIR, 'orca-plugin.json'), 'utf8'))
   assert.equal(manifest.manifestVersion, 2)
   assert.equal(manifest.id, 'antigravity-usage')
-  assert.equal(manifest.version, '1.6.2')
+  assert.equal(manifest.version, '1.6.3')
   const autoSwitchSetting = manifest.contributes.settings.find((item) => item.key === 'autoSwitchEnabled')
   assert.equal(autoSwitchSetting?.default, false)
   const autoWakeupSetting = manifest.contributes.settings.find((item) => item.key === 'autoWakeupEnabled')
@@ -1706,7 +1706,7 @@ test('a weekly 0% older than 6 hours is not a full switch candidate', async () =
   assert.equal(resetMark.balancePct, 100)
 })
 
-test('signed-out account is listed immediately after the active account', async () => {
+test('signed-out account is listed last after usable accounts', async () => {
   const { mergeAccountsWithCache } = await import('./index.mjs')
   const weekly = (id, usedPct) => ({
     id,
@@ -1752,11 +1752,11 @@ test('signed-out account is listed immediately after the active account', async 
   )
   assert.deepEqual(
     rows.map((row) => row.id),
-    ['live', 'dead', 'fresh']
+    ['live', 'fresh', 'dead']
   )
 })
 
-test('Terms-of-Service account is listed immediately after the active account', async () => {
+test('Terms-of-Service account is listed last after usable accounts', async () => {
   const { mergeAccountsWithCache } = await import('./index.mjs')
   const weekly = (id, usedPct) => ({
     id,
@@ -1802,7 +1802,7 @@ test('Terms-of-Service account is listed immediately after the active account', 
   )
   assert.deepEqual(
     rows.map((row) => row.id),
-    ['live', 'banned', 'fresh']
+    ['live', 'fresh', 'banned']
   )
   assert.equal(rows.find((row) => row.id === 'banned').recommendedSwitch, false)
 })
@@ -7101,4 +7101,83 @@ test('timed manual switch hold: pauses proactive EDF for configured duration, su
   assert.match(elements.get('next-switch-plan-text').textContent, /保护结束时/)
   assert.equal(elements.get('btn-clear-manual-hold').textContent, '取消限制')
   controller.dispose()
+})
+
+test('sortAccountsForDisplay puts active first, follows exact EDF auto-switch order, and pushes unusable accounts last', async () => {
+  const { selectBestSwitchCandidate, sortAccountsForDisplay } = await import('./global-reset.mjs')
+  const nowIso = '2026-12-25T04:00:00.000Z'
+  const nowMs = Date.parse(nowIso)
+  const makeWin = (weeklyUsed, weeklyReset, fiveHourUsed = 10, fiveHourReset = '2026-12-25T08:00:00.000Z', prefix = 'gemini') => [
+    { id: `${prefix}-weekly`, group: prefix === '3p' ? 'Claude/GPT' : 'Gemini', window: 'weekly', usedPct: weeklyUsed, resetsAt: weeklyReset },
+    { id: `${prefix}-5h`, group: prefix === '3p' ? 'Claude/GPT' : 'Gemini', window: '5h', usedPct: fiveHourUsed, resetsAt: fiveHourReset }
+  ]
+
+  const accounts = [
+    // Blocked / unavailable
+    { id: 'blocked-tos', label: 'tos@example.com', active: false, inSwitchPool: true, hasCredential: true, updatedAt: nowIso, windows: makeWin(0, '2026-12-26T00:00:00.000Z'), lastError: { kind: 'tos_disabled', message: 'disabled' } },
+    { id: 'blocked-signed-out', label: 'dead@example.com', active: false, inSwitchPool: true, hasCredential: true, updatedAt: nowIso, windows: makeWin(5, '2026-12-26T00:00:00.000Z'), lastError: { kind: 'signed_out', message: 'signed out' } },
+    { id: 'expired', label: 'expired@example.com', active: false, inSwitchPool: true, hasCredential: true, updatedAt: nowIso, expiresAt: '2026-12-20', autoRenew: false, windows: makeWin(0, '2026-12-26T00:00:00.000Z') },
+    // Out of switch pool
+    { id: 'local-only', label: 'local@example.com', origin: 'local', active: false, inSwitchPool: false, hasCredential: true, updatedAt: nowIso, windows: makeWin(10, '2026-12-26T00:00:00.000Z') },
+    { id: 'paused', label: 'paused@example.com', active: false, paused: true, inSwitchPool: false, hasCredential: true, updatedAt: nowIso, windows: makeWin(10, '2026-12-26T00:00:00.000Z') },
+    { id: 'excluded', label: 'excluded@example.com', active: false, inSwitchPool: false, hasCredential: true, updatedAt: nowIso, windows: makeWin(10, '2026-12-26T00:00:00.000Z') },
+    // Exhausted in pool
+    { id: 'exhausted-late', label: 'ex-late@example.com', active: false, inSwitchPool: true, hasCredential: true, updatedAt: nowIso, windows: makeWin(99, '2026-12-30T00:00:00.000Z') },
+    { id: 'exhausted-soon', label: 'ex-soon@example.com', active: false, inSwitchPool: true, hasCredential: true, updatedAt: nowIso, windows: makeWin(100, '2026-12-26T12:00:00.000Z') },
+    // Stale unknown (weekly 0% older than 6h) & unread
+    { id: 'stale-unknown', label: 'stale@example.com', active: false, inSwitchPool: true, hasCredential: true, updatedAt: '2026-12-24T12:00:00.000Z', windows: makeWin(0, '2026-12-30T00:00:00.000Z') },
+    { id: 'unread', label: 'unread@example.com', active: false, inSwitchPool: true, hasCredential: true, updatedAt: null, windows: null },
+    // Tier 1 (5h >= 90%)
+    { id: 'tier1-low', label: 't1-low@example.com', active: false, inSwitchPool: true, hasCredential: true, updatedAt: nowIso, windows: makeWin(40, '2026-12-26T00:00:00.000Z', 95) },
+    { id: 'tier1-high', label: 't1-high@example.com', active: false, inSwitchPool: true, hasCredential: true, updatedAt: nowIso, windows: makeWin(20, '2026-12-28T00:00:00.000Z', 91) },
+    // Tier 0 (5h < 90%, EDF order)
+    { id: 'tier0-latest', label: 't0-latest@example.com', active: false, inSwitchPool: true, hasCredential: true, updatedAt: nowIso, autoRenew: true, expiresAt: '2026-12-25', windows: makeWin(5, '2026-12-31T00:00:00.000Z') },
+    { id: 'tier0-expiry', label: 't0-expiry@example.com', active: false, inSwitchPool: true, hasCredential: true, updatedAt: nowIso, autoRenew: false, expiresAt: '2026-12-24', windows: makeWin(20, '2026-12-31T00:00:00.000Z') },
+    { id: 'tier0-soon-reset', label: 't0-reset@example.com', active: false, inSwitchPool: true, hasCredential: true, updatedAt: nowIso, windows: makeWin(50, '2026-12-28T00:00:00.000Z') },
+    // Active account (even if exhausted or blocked, stays first)
+    { id: 'active-now', label: 'active@example.com', active: true, inSwitchPool: true, hasCredential: true, updatedAt: nowIso, windows: makeWin(99, '2026-12-31T00:00:00.000Z'), lastError: { kind: 'tos_disabled', message: 'disabled' } }
+  ]
+
+  const sorted = sortAccountsForDisplay(accounts, { nowMs, strategy: 'gemini', maxUsedPct: 98 })
+  assert.deepEqual(
+    sorted.map((a) => a.id),
+    [
+      'active-now',
+      'tier0-expiry', // hardDeath = 2026-12-26T23:59:59 local (earliest deadline)
+      'tier0-soon-reset', // weekly reset 2026-12-28T00:00Z
+      'tier0-latest', // autoRenew ignores ledger expiry 2026-12-25, uses weekly reset 2026-12-31
+      'tier1-high', // 5h 91% (remaining 9%)
+      'tier1-low', // 5h 95% (remaining 5%)
+      'unread',
+      'stale-unknown',
+      'exhausted-soon',
+      'exhausted-late',
+      'excluded',
+      'paused',
+      'local-only',
+      'expired',
+      'blocked-tos',
+      'blocked-signed-out'
+    ]
+  )
+
+  const bestStrict = selectBestSwitchCandidate(accounts, { nowMs, strategy: 'gemini', maxUsedPct: 98, allowUnread: false })
+  const bestAllowUnread = selectBestSwitchCandidate(accounts, { nowMs, strategy: 'gemini', maxUsedPct: 98, allowUnread: true })
+  assert.equal(sorted[1].id, bestStrict.candidate.id)
+  assert.equal(sorted[1].id, bestAllowUnread.candidate.id)
+
+  // Verify strategy switch re-orders accounts using the exact same comparator as selectBestSwitchCandidate.
+  const strategyAccounts = [
+    { id: 'active', active: true, inSwitchPool: true, updatedAt: nowIso, windows: [...makeWin(10, '2026-12-30T00:00:00.000Z', 10), ...makeWin(10, '2026-12-30T00:00:00.000Z', 10, '2026-12-25T08:00:00.000Z', '3p')] },
+    { id: 'gem-first', active: false, inSwitchPool: true, updatedAt: nowIso, windows: [...makeWin(10, '2026-12-26T00:00:00.000Z', 10), ...makeWin(10, '2026-12-31T00:00:00.000Z', 10, '2026-12-25T08:00:00.000Z', '3p')] },
+    { id: 'opus-first', active: false, inSwitchPool: true, updatedAt: nowIso, windows: [...makeWin(10, '2026-12-31T00:00:00.000Z', 10), ...makeWin(10, '2026-12-26T00:00:00.000Z', 10, '2026-12-25T08:00:00.000Z', '3p')] }
+  ]
+  for (const strategy of ['gemini', 'opus', 'either']) {
+    const ordered = sortAccountsForDisplay(strategyAccounts, { nowMs, strategy, maxUsedPct: 98 })
+    const pick = selectBestSwitchCandidate(strategyAccounts, { nowMs, strategy, maxUsedPct: 98, allowUnread: false })
+    assert.equal(ordered[0].id, 'active')
+    assert.equal(ordered[1].id, pick.candidate.id)
+  }
+  assert.equal(sortAccountsForDisplay(strategyAccounts, { nowMs, strategy: 'gemini', maxUsedPct: 98 })[1].id, 'gem-first')
+  assert.equal(sortAccountsForDisplay(strategyAccounts, { nowMs, strategy: 'opus', maxUsedPct: 98 })[1].id, 'opus-first')
 })
