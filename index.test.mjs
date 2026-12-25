@@ -1124,7 +1124,7 @@ test('public release manifest and subscription defaults contain no private paths
   const manifest = JSON.parse(readFileSync(join(PLUGIN_DIR, 'orca-plugin.json'), 'utf8'))
   assert.equal(manifest.manifestVersion, 2)
   assert.equal(manifest.id, 'antigravity-usage')
-  assert.equal(manifest.version, '1.6.3')
+  assert.equal(manifest.version, '1.7.0')
   const autoSwitchSetting = manifest.contributes.settings.find((item) => item.key === 'autoSwitchEnabled')
   assert.equal(autoSwitchSetting?.default, false)
   const autoWakeupSetting = manifest.contributes.settings.find((item) => item.key === 'autoWakeupEnabled')
@@ -7180,4 +7180,402 @@ test('sortAccountsForDisplay puts active first, follows exact EDF auto-switch or
   }
   assert.equal(sortAccountsForDisplay(strategyAccounts, { nowMs, strategy: 'gemini', maxUsedPct: 98 })[1].id, 'gem-first')
   assert.equal(sortAccountsForDisplay(strategyAccounts, { nowMs, strategy: 'opus', maxUsedPct: 98 })[1].id, 'opus-first')
+})
+
+test('burst mode helpers enforce dual 5h>=90% / weekly>=95% thresholds and filter candidates consistently', async () => {
+  const {
+    evaluateWindowThresholds,
+    normalizeAutoSwitchMode,
+    selectBestSwitchCandidate,
+    sortAccountsForDisplay
+  } = await import('./global-reset.mjs')
+  const nowIso = '2026-12-25T05:00:00.000Z'
+  const nowMs = Date.parse(nowIso)
+  const makeWin = (weeklyUsed, weeklyReset, fiveHourUsed = 10, prefix = 'gemini') => [
+    { id: `${prefix}-weekly`, group: prefix === '3p' ? 'Claude/GPT' : 'Gemini', window: 'weekly', usedPct: weeklyUsed, resetsAt: weeklyReset },
+    { id: `${prefix}-5h`, group: prefix === '3p' ? 'Claude/GPT' : 'Gemini', window: '5h', usedPct: fiveHourUsed, resetsAt: '2026-12-25T09:00:00.000Z' }
+  ]
+
+  assert.equal(normalizeAutoSwitchMode('burst'), 'burst')
+  assert.equal(normalizeAutoSwitchMode('concurrent'), 'burst')
+  assert.equal(normalizeAutoSwitchMode('concurrency'), 'burst')
+  assert.equal(normalizeAutoSwitchMode('full_burst'), 'burst')
+  assert.equal(normalizeAutoSwitchMode('normal'), 'normal')
+  assert.equal(normalizeAutoSwitchMode(''), 'normal')
+
+  // 5h at 90% triggers in burst mode, weekly at 95% triggers in burst mode, 5h=89% + weekly=94% stays healthy.
+  const hit5h = evaluateWindowThresholds(makeWin(30, '2026-12-30T00:00:00.000Z', 90), 'gemini', {
+    fiveHourThresholdPct: 90,
+    weeklyThresholdPct: 95,
+    nowMs
+  })
+  assert.equal(hit5h.triggered, true)
+  assert.equal(hit5h.triggerWindow, '5h')
+  assert.equal(hit5h.triggerUsedPct, 90)
+  assert.equal(hit5h.triggerThresholdPct, 90)
+
+  const hitWeekly = evaluateWindowThresholds(makeWin(95, '2026-12-30T00:00:00.000Z', 20), 'gemini', {
+    fiveHourThresholdPct: 90,
+    weeklyThresholdPct: 95,
+    nowMs
+  })
+  assert.equal(hitWeekly.triggered, true)
+  assert.equal(hitWeekly.triggerWindow, 'weekly')
+  assert.equal(hitWeekly.triggerUsedPct, 95)
+  assert.equal(hitWeekly.triggerThresholdPct, 95)
+
+  const healthy = evaluateWindowThresholds(makeWin(94, '2026-12-30T00:00:00.000Z', 89), 'gemini', {
+    fiveHourThresholdPct: 90,
+    weeklyThresholdPct: 95,
+    nowMs
+  })
+  assert.equal(healthy.triggered, false)
+
+  // Candidate selector & display sort skip 5h>=90% and weekly>=95% while keeping weekly=92% + 5h=10% eligible.
+  const accounts = [
+    { id: 'active', active: true, inSwitchPool: true, updatedAt: nowIso, windows: makeWin(20, '2026-12-30T00:00:00.000Z', 90) },
+    { id: 'bad-5h', active: false, inSwitchPool: true, updatedAt: nowIso, windows: makeWin(10, '2026-12-26T00:00:00.000Z', 91) },
+    { id: 'bad-weekly', active: false, inSwitchPool: true, updatedAt: nowIso, windows: makeWin(95, '2026-12-26T00:00:00.000Z', 5) },
+    { id: 'ok-weekly-92', active: false, inSwitchPool: true, updatedAt: nowIso, windows: makeWin(92, '2026-12-27T00:00:00.000Z', 10) },
+    { id: 'ok-fresh', active: false, inSwitchPool: true, updatedAt: nowIso, windows: makeWin(5, '2026-12-31T00:00:00.000Z', 5) }
+  ]
+  const pick = selectBestSwitchCandidate(accounts, {
+    nowMs,
+    strategy: 'gemini',
+    maxUsedPct: 95,
+    fiveHourMaxUsedPct: 90,
+    weeklyMaxUsedPct: 95
+  })
+  assert.equal(pick.candidate?.id, 'ok-weekly-92')
+  const sorted = sortAccountsForDisplay(accounts, {
+    nowMs,
+    strategy: 'gemini',
+    maxUsedPct: 95,
+    fiveHourMaxUsedPct: 90,
+    weeklyMaxUsedPct: 95
+  })
+  assert.deepEqual(
+    sorted.map((a) => a.id),
+    ['active', 'ok-weekly-92', 'ok-fresh', 'bad-5h', 'bad-weekly']
+  )
+})
+
+test('burst mode switches active poll interval to 2m, hot-switches at 5h>=90% or weekly>=95% ignoring manual hold, and restores normal state', async () => {
+  const storage = new Map()
+  const notifications = []
+  const intervals = []
+  let activeId = 'acc-a'
+  let nowMs = Date.parse('2026-12-25T05:00:00.000Z')
+  const makeWin = (weeklyUsed, fiveHourUsed, weeklyReset = '2026-12-30T00:00:00.000Z') => [
+    { id: 'gemini-weekly', group: 'Gemini', groupShort: 'Gm', window: 'weekly', windowLabel: '每周', summary: false, label: 'Gemini 每周', usedPct: weeklyUsed, resetsAt: weeklyReset },
+    { id: 'gemini-5h', group: 'Gemini', groupShort: 'Gm', window: '5h', windowLabel: '5 小时', summary: true, label: 'Gemini 5 小时', usedPct: fiveHourUsed, resetsAt: '2026-12-25T09:00:00.000Z' }
+  ]
+  const quotas = {
+    'acc-a': makeWin(30, 90), // hits burst 5h>=90% immediately
+    'acc-b': makeWin(10, 91), // also >=90% 5h, must be skipped
+    'acc-c': makeWin(20, 15)  // healthy candidate
+  }
+  const selectCalls = []
+  const orca = {
+    log() {},
+    host: {
+      async call(method, params) {
+        if (method === 'settings.get') {
+          return {
+            settings: {
+              pollIntervalMinutes: 15,
+              autoSwitchEnabled: false,
+              autoSwitchMode: 'normal',
+              burstPollIntervalMinutes: 2,
+              burstFiveHourThresholdPercent: 90,
+              burstWeeklyThresholdPercent: 95,
+              autoSwitchThresholdPercent: 98,
+              autoSwitchManualHoldMinutes: 120
+            }
+          }
+        }
+        if (method === 'storage.get') return { value: storage.get(params.key) ?? null }
+        if (method === 'storage.set') {
+          storage.set(params.key, params.value)
+          return { ok: true }
+        }
+        if (method === 'notifications.show') {
+          notifications.push(params)
+          return { ok: true }
+        }
+        return { ok: true }
+      }
+    },
+    panels: { post() {} }
+  }
+  const controller = createAgyQuotaController(orca, {
+    now: () => nowMs,
+    setInterval: (fn, ms) => {
+      const handle = { fn, ms, cleared: false }
+      intervals.push(handle)
+      return handle
+    },
+    clearInterval: (h) => {
+      if (h) h.cleared = true
+    },
+    fetchRoster: async () => ({
+      activeAccountId: activeId,
+      selectedAccountId: activeId,
+      accounts: [
+        { id: 'acc-a', label: 'a@example.com', email: 'a@example.com', active: activeId === 'acc-a' },
+        { id: 'acc-b', label: 'b@example.com', email: 'b@example.com', active: activeId === 'acc-b' },
+        { id: 'acc-c', label: 'c@example.com', email: 'c@example.com', active: activeId === 'acc-c' }
+      ]
+    }),
+    fetchPausedAccountIds: async () => [],
+    fetchQuota: async () => ({ kind: 'ok', windows: quotas[activeId] }),
+    selectOrcaAccount: async (id) => {
+      selectCalls.push(id)
+      activeId = id
+    },
+    loadLedger: () => new Map(),
+    fetchGlobalResetFeed: async () => ''
+  })
+
+  await controller.loadConfig()
+  await controller.hydrateFromCache()
+  controller.startPolling()
+  const initialPoll = intervals.find((i) => !i.cleared && i.ms === 15 * 60_000)
+  assert.ok(initialPoll, 'normal mode should poll every 15 minutes')
+
+  // Seed cache and place a manual hold on acc-a; burst threshold breach must bypass the hold.
+  await controller.refresh({ reason: 'startup' })
+  assert.equal(activeId, 'acc-a')
+  const storedBefore = storage.get(STORAGE_CACHE_KEY)
+  storedBefore.accounts['acc-b'] = { id: 'acc-b', label: 'b@example.com', email: 'b@example.com', windows: quotas['acc-b'], updatedAt: new Date(nowMs).toISOString(), lastError: null }
+  storedBefore.accounts['acc-c'] = { id: 'acc-c', label: 'c@example.com', email: 'c@example.com', windows: quotas['acc-c'], updatedAt: new Date(nowMs).toISOString(), lastError: null }
+  storedBefore.manualSelectedAccountId = 'acc-a'
+  storedBefore.manualSelectedAt = new Date(nowMs).toISOString()
+  storage.set(STORAGE_CACHE_KEY, storedBefore)
+  await controller.hydrateFromCache()
+
+  const burstState = await controller.setAutoSwitchMode({ mode: 'burst' })
+  assert.equal(burstState.autoSwitchMode, 'burst')
+  assert.equal(burstState.autoSwitchEnabled, true)
+  assert.equal(burstState.effectivePollIntervalMinutes, 2)
+  assert.deepEqual(burstState.effectiveThresholds, { fiveHourPct: 90, weeklyPct: 95, maxUsedPct: 95 })
+  assert.ok(intervals.some((i) => !i.cleared && i.ms === 2 * 60_000), 'burst mode must shorten active poll to 2 minutes')
+  assert.equal(initialPoll.cleared, true, 'old 15m poll timer must be replaced')
+  assert.deepEqual(selectCalls, ['acc-c'], 'must skip acc-b (5h=91%) and hot-switch directly to acc-c')
+  assert.equal(activeId, 'acc-c')
+  assert.ok(notifications.some((n) => /5 小时已用 90%/.test(n.body) && /并发阈值 90%/.test(n.body)))
+
+  // Return to normal: poll interval restores to 15m and auto-switch restores to prior false.
+  const normalState = await controller.setAutoSwitchMode({ mode: 'normal' })
+  assert.equal(normalState.autoSwitchMode, 'normal')
+  assert.equal(normalState.autoSwitchEnabled, false)
+  assert.equal(normalState.effectivePollIntervalMinutes, 15)
+  assert.ok(intervals.some((i) => !i.cleared && i.ms === 15 * 60_000), 'normal mode must restore 15m poll timer')
+  controller.dispose()
+})
+
+test('cli.mjs mode command toggles burst/normal, persists overrides, and enforces dual thresholds on status', async () => {
+  const { runAgyQuotaCli } = await import('./cli.mjs')
+  const { mkdtemp, writeFile, readFile } = await import('node:fs/promises')
+  const { tmpdir } = await import('node:os')
+  const dir = await mkdtemp(join(tmpdir(), 'agy-mode-cli-'))
+  const nowMs = Date.parse('2026-12-25T05:00:00.000Z')
+  const nowIso = new Date(nowMs).toISOString()
+  await writeFile(join(dir, 'settings.json'), JSON.stringify({ pollIntervalMinutes: 15, autoSwitchEnabled: false, autoSwitchThresholdPercent: 98 }))
+  await writeFile(
+    join(dir, 'storage.json'),
+    JSON.stringify({
+      [STORAGE_CACHE_KEY]: {
+        version: 1,
+        accounts: {
+          'a1': {
+            id: 'a1',
+            label: 'a1@example.com',
+            email: 'a1@example.com',
+            updatedAt: nowIso,
+            windows: [
+              { id: 'gemini-weekly', group: 'Gemini', window: 'weekly', usedPct: 95, resetsAt: '2026-12-30T00:00:00.000Z' },
+              { id: 'gemini-5h', group: 'Gemini', window: '5h', usedPct: 20, resetsAt: '2026-12-25T09:00:00.000Z' }
+            ]
+          },
+          'a2': {
+            id: 'a2',
+            label: 'a2@example.com',
+            email: 'a2@example.com',
+            updatedAt: nowIso,
+            windows: [
+              { id: 'gemini-weekly', group: 'Gemini', window: 'weekly', usedPct: 10, resetsAt: '2026-12-30T00:00:00.000Z' },
+              { id: 'gemini-5h', group: 'Gemini', window: '5h', usedPct: 92, resetsAt: '2026-12-25T09:00:00.000Z' }
+            ]
+          },
+          'a3': {
+            id: 'a3',
+            label: 'a3@example.com',
+            email: 'a3@example.com',
+            updatedAt: nowIso,
+            windows: [
+              { id: 'gemini-weekly', group: 'Gemini', window: 'weekly', usedPct: 15, resetsAt: '2026-12-30T00:00:00.000Z' },
+              { id: 'gemini-5h', group: 'Gemini', window: '5h', usedPct: 10, resetsAt: '2026-12-25T09:00:00.000Z' }
+            ]
+          }
+        },
+        extraAccounts: [],
+        credentialAccountIds: ['a1', 'a2', 'a3'],
+        accountMeta: {},
+        switchPoolDisabledIds: []
+      }
+    })
+  )
+  let restarts = 0
+  const deps = {
+    dataDir: dir,
+    now: () => nowMs,
+    fetchPausedAccountIds: async () => [],
+    restartPlugin: async () => {
+      restarts += 1
+      return true
+    },
+    listRoster: async () => ({
+      activeAccountId: 'a1',
+      selectedAccountId: 'a1',
+      accounts: [
+        { id: 'a1', label: 'a1@example.com', email: 'a1@example.com', active: true },
+        { id: 'a2', label: 'a2@example.com', email: 'a2@example.com', active: false },
+        { id: 'a3', label: 'a3@example.com', email: 'a3@example.com', active: false }
+      ]
+    })
+  }
+
+  const initial = await runAgyQuotaCli(['mode', 'status', '--json'], deps)
+  assert.equal(initial.exitCode, 0)
+  assert.equal(initial.payload.mode, 'normal')
+  assert.equal(initial.payload.pollIntervalMinutes, 15)
+  assert.equal(initial.payload.autoSwitchEnabled, false)
+
+  const invalid = await runAgyQuotaCli(['mode', 'set', 'bogus', '--json'], deps)
+  assert.equal(invalid.exitCode, 1)
+  assert.equal(invalid.payload.error, 'invalid_mode')
+
+  const setBurst = await runAgyQuotaCli(['mode', 'set', 'burst', '--json'], deps)
+  assert.equal(setBurst.exitCode, 0)
+  assert.equal(setBurst.payload.mode, 'burst')
+  assert.equal(setBurst.payload.previousMode, 'normal')
+  assert.equal(setBurst.payload.pollIntervalMinutes, 2)
+  assert.equal(setBurst.payload.autoSwitchEnabled, true)
+  assert.equal(setBurst.payload.thresholds.fiveHourPct, 90)
+  assert.equal(setBurst.payload.thresholds.weeklyPct, 95)
+  assert.equal(setBurst.payload.restartedPlugin, true)
+  assert.equal(restarts, 1)
+
+  const statusBurst = await runAgyQuotaCli(['status', '--json'], deps)
+  assert.equal(statusBurst.payload.mode, 'burst')
+  assert.equal(statusBurst.payload.activeExhausted, true)
+  assert.deepEqual(statusBurst.payload.activeTrigger, {
+    bucket: 'gemini',
+    window: 'weekly',
+    usedPct: 95,
+    thresholdPct: 95
+  })
+  assert.equal(statusBurst.payload.recommendedSwitch.id, 'a3')
+
+  const setNormal = await runAgyQuotaCli(['mode', 'set', 'normal', '--json'], deps)
+  assert.equal(setNormal.exitCode, 0)
+  assert.equal(setNormal.payload.mode, 'normal')
+  assert.equal(setNormal.payload.pollIntervalMinutes, 15)
+  assert.equal(setNormal.payload.autoSwitchEnabled, false)
+  const persisted = JSON.parse(await readFile(join(dir, 'storage.json'), 'utf8'))
+  assert.equal(persisted[STORAGE_CACHE_KEY].autoSwitchModeOverride, 'normal')
+})
+
+test('panel inline script renders run mode selector and burst summary', async () => {
+  const html = readFileSync(join(PLUGIN_DIR, 'panel', 'index.html'), 'utf8')
+  const match = /<script>([\s\S]*?)<\/script>/.exec(html)
+  assert.ok(match)
+  const elements = new Map()
+  const makeEl = (id) => {
+    const el = {
+      id,
+      hidden: false,
+      disabled: false,
+      checked: false,
+      value: '',
+      textContent: '',
+      title: '',
+      className: '',
+      dataset: {},
+      style: {},
+      options: id === 'auto-switch-mode-select'
+        ? [{ value: 'normal', textContent: '' }, { value: 'burst', textContent: '' }]
+        : [],
+      children: [],
+      setAttribute() {},
+      addEventListener() {},
+      append(...nodes) {
+        this.children.push(...nodes)
+      },
+      replaceChildren(...nodes) {
+        this.children = [...nodes]
+      },
+      querySelectorAll() {
+        return []
+      },
+      classList: { add() {}, remove() {}, toggle() {}, contains() { return false } }
+    }
+    elements.set(id, el)
+    return el
+  }
+  const panelSample = {
+    status: 'ok',
+    uiLanguage: 'zh-CN',
+    pollIntervalMinutes: 15,
+    effectivePollIntervalMinutes: 2,
+    burstPollIntervalMinutes: 2,
+    burstFiveHourThresholdPercent: 90,
+    burstWeeklyThresholdPercent: 95,
+    autoSwitchMode: 'burst',
+    autoSwitchEnabled: true,
+    autoSwitchStrategy: 'gemini',
+    autoSwitchThresholdPercent: 98,
+    autoSwitchManualHoldMinutes: 120,
+    accounts: [],
+    omp: { status: 'idle', accounts: [] }
+  }
+  const sandbox = {
+    console,
+    Date,
+    Math,
+    Number,
+    String,
+    Boolean,
+    Array,
+    Object,
+    JSON,
+    RegExp,
+    Intl,
+    setTimeout,
+    clearTimeout,
+    setInterval: () => 0,
+    clearInterval() {},
+    document: {
+      hidden: false,
+      documentElement: { lang: 'zh-CN' },
+      getElementById: (id) => elements.get(id) ?? makeEl(id),
+      addEventListener() {},
+      createElement: (tag) => makeEl(tag),
+      createTextNode: (t) => ({ textContent: String(t) })
+    },
+    navigator: { language: 'zh-CN' },
+    window: {
+      localStorage: { getItem: () => null, setItem() {} },
+      addEventListener() {},
+      orca: { locale: 'zh-CN', plugin: { request: async () => panelSample, on() {} } }
+    }
+  }
+  const vm = await import('node:vm')
+  sandbox.globalThis = sandbox
+  vm.runInNewContext(match[1], sandbox, { filename: 'panel/index.html' })
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(elements.get('auto-switch-mode-select').value, 'burst')
+  assert.equal(elements.get('auto-switch-mode-select').options[1].textContent, '并发（2m · 5h 90% / 周 95%）')
+  assert.equal(elements.get('auto-settings-summary').textContent, '并发 · 2m')
 })

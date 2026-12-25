@@ -2,6 +2,11 @@ import { execFile } from 'node:child_process'
 import { isAccountBlockingError, isTosDisabled } from './tos-disabled.mjs'
 
 export const DEFAULT_GLOBAL_RESET_FEED_URL = 'https://resetgemini.com/rss.xml'
+export const AUTO_SWITCH_MODES = Object.freeze(['normal', 'burst'])
+export const DEFAULT_AUTO_SWITCH_MODE = 'normal'
+export const DEFAULT_BURST_POLL_INTERVAL_MINUTES = 2
+export const DEFAULT_BURST_FIVE_HOUR_THRESHOLD_PERCENT = 90
+export const DEFAULT_BURST_WEEKLY_THRESHOLD_PERCENT = 95
 export const DEFAULT_AUTO_SWITCH_THRESHOLD_PERCENT = 98
 export const AUTO_SWITCH_STRATEGIES = Object.freeze(['gemini', 'opus', 'either'])
 export const DEFAULT_AUTO_SWITCH_STRATEGY = 'gemini'
@@ -44,6 +49,21 @@ export function isSafeResetFeedUrl(url) {
   } catch {
     return false
   }
+}
+
+export function normalizeAutoSwitchMode(value) {
+  if (typeof value === 'string') {
+    const normalized = value.trim().toLowerCase()
+    if (
+      normalized === 'burst' ||
+      normalized === 'concurrent' ||
+      normalized === 'concurrency' ||
+      normalized === 'full_burst'
+    ) {
+      return 'burst'
+    }
+  }
+  return DEFAULT_AUTO_SWITCH_MODE
 }
 
 export function normalizeAutoSwitchStrategy(value) {
@@ -523,6 +543,144 @@ export function computeStrategyUsageSummary(
   }
 }
 
+function summarizeBucketWindows(windows, predicate, nowMs, isCached) {
+  let fiveHourUsedPct = null
+  let weeklyUsedPct = null
+  let maxUsedPct = null
+  for (const window of Array.isArray(windows) ? windows : []) {
+    if (!predicate(window)) {
+      continue
+    }
+    const eff = effectiveWindowUsedPct(window, nowMs, isCached)
+    if (eff === null) {
+      continue
+    }
+    maxUsedPct = maxUsedPct === null ? eff : Math.max(maxUsedPct, eff)
+    if (window.window === '5h') {
+      fiveHourUsedPct = fiveHourUsedPct === null ? eff : Math.max(fiveHourUsedPct, eff)
+    } else if (window.window === 'weekly') {
+      weeklyUsedPct = weeklyUsedPct === null ? eff : Math.max(weeklyUsedPct, eff)
+    }
+  }
+  return { fiveHourUsedPct, weeklyUsedPct, maxUsedPct }
+}
+
+/**
+ * Evaluate whether windows breach separate 5-hour and weekly thresholds under the chosen strategy.
+ * In normal mode both thresholds equal `autoSwitchThresholdPercent` (default 98%).
+ * In burst mode defaults are `fiveHourThresholdPct = 90`, `weeklyThresholdPct = 95`.
+ */
+export function evaluateWindowThresholds(windows, strategy = DEFAULT_AUTO_SWITCH_STRATEGY, options = {}) {
+  const mode = normalizeAutoSwitchStrategy(strategy)
+  const nowMs = typeof options.nowMs === 'number' && Number.isFinite(options.nowMs) ? options.nowMs : Date.now()
+  const isCached = options.isCached === true
+  const fiveHourThresholdPct =
+    typeof options.fiveHourThresholdPct === 'number' && Number.isFinite(options.fiveHourThresholdPct)
+      ? Math.min(100, Math.max(1, Math.round(options.fiveHourThresholdPct)))
+      : DEFAULT_AUTO_SWITCH_THRESHOLD_PERCENT
+  const weeklyThresholdPct =
+    typeof options.weeklyThresholdPct === 'number' && Number.isFinite(options.weeklyThresholdPct)
+      ? Math.min(100, Math.max(1, Math.round(options.weeklyThresholdPct)))
+      : DEFAULT_AUTO_SWITCH_THRESHOLD_PERCENT
+
+  const gemini = summarizeBucketWindows(windows, isGeminiWindow, nowMs, isCached)
+  const opus = summarizeBucketWindows(windows, isThirdPartyWindow, nowMs, isCached)
+
+  const candidates = []
+  const pushBucket = (bucketName, summary) => {
+    if (summary.fiveHourUsedPct !== null && summary.fiveHourUsedPct >= fiveHourThresholdPct) {
+      candidates.push({
+        bucket: bucketName,
+        window: '5h',
+        usedPct: summary.fiveHourUsedPct,
+        thresholdPct: fiveHourThresholdPct,
+        excessPct: summary.fiveHourUsedPct - fiveHourThresholdPct
+      })
+    }
+    if (summary.weeklyUsedPct !== null && summary.weeklyUsedPct >= weeklyThresholdPct) {
+      candidates.push({
+        bucket: bucketName,
+        window: 'weekly',
+        usedPct: summary.weeklyUsedPct,
+        thresholdPct: weeklyThresholdPct,
+        excessPct: summary.weeklyUsedPct - weeklyThresholdPct
+      })
+    }
+    if (
+      summary.fiveHourUsedPct === null &&
+      summary.weeklyUsedPct === null &&
+      summary.maxUsedPct !== null &&
+      summary.maxUsedPct >= weeklyThresholdPct
+    ) {
+      candidates.push({
+        bucket: bucketName,
+        window: 'weekly',
+        usedPct: summary.maxUsedPct,
+        thresholdPct: weeklyThresholdPct,
+        excessPct: summary.maxUsedPct - weeklyThresholdPct
+      })
+    }
+  }
+
+  if (mode === 'gemini' || mode === 'either') {
+    pushBucket('gemini', gemini)
+  }
+  if (mode === 'opus' || mode === 'either') {
+    pushBucket('opus', opus)
+  }
+  candidates.sort((a, b) => {
+    if (a.excessPct !== b.excessPct) return b.excessPct - a.excessPct
+    if (a.window !== b.window) return a.window === '5h' ? -1 : 1
+    return a.bucket === 'gemini' ? -1 : 1
+  })
+
+  const hasQuota =
+    mode === 'opus'
+      ? opus.maxUsedPct !== null
+      : mode === 'either'
+        ? gemini.maxUsedPct !== null || opus.maxUsedPct !== null
+        : gemini.maxUsedPct !== null
+  const top = candidates[0] ?? null
+  return {
+    strategy: mode,
+    hasQuota,
+    triggered: top !== null,
+    triggerBucket: top?.bucket ?? (mode === 'opus' ? 'opus' : 'gemini'),
+    triggerWindow: top?.window ?? null,
+    triggerUsedPct: top?.usedPct ?? null,
+    triggerThresholdPct: top?.thresholdPct ?? null,
+    fiveHourThresholdPct,
+    weeklyThresholdPct,
+    gemini,
+    opus
+  }
+}
+
+function headroomBelowThresholds(headroom, { maxUsedPct, fiveHourMaxUsedPct, weeklyMaxUsedPct }) {
+  if (!headroom?.known || headroom.remainingPct <= 0) {
+    return false
+  }
+  const hasFiveHourCap = typeof fiveHourMaxUsedPct === 'number' && Number.isFinite(fiveHourMaxUsedPct)
+  const hasWeeklyCap = typeof weeklyMaxUsedPct === 'number' && Number.isFinite(weeklyMaxUsedPct)
+  if (hasFiveHourCap && headroom.fiveHourUsedPct !== null && headroom.fiveHourUsedPct >= fiveHourMaxUsedPct) {
+    return false
+  }
+  if (
+    hasWeeklyCap &&
+    headroom.weeklyRemainingPct !== null &&
+    100 - headroom.weeklyRemainingPct >= weeklyMaxUsedPct
+  ) {
+    return false
+  }
+  if (!hasFiveHourCap && !hasWeeklyCap) {
+    return headroom.maxUsedPct < maxUsedPct
+  }
+  if (headroom.fiveHourUsedPct === null && headroom.weeklyRemainingPct === null) {
+    return headroom.maxUsedPct < maxUsedPct
+  }
+  return headroom.maxUsedPct < maxUsedPct
+}
+
 export function planPriorityScore(plan) {
   if (typeof plan !== 'string' || !plan.trim()) {
     return 15
@@ -863,6 +1021,14 @@ export function selectBestSwitchCandidate(accounts = [], options = {}) {
     typeof options.maxUsedPct === 'number' && Number.isFinite(options.maxUsedPct)
       ? Math.min(100, Math.max(1, Math.round(options.maxUsedPct)))
       : DEFAULT_AUTO_SWITCH_THRESHOLD_PERCENT
+  const fiveHourMaxUsedPct =
+    typeof options.fiveHourMaxUsedPct === 'number' && Number.isFinite(options.fiveHourMaxUsedPct)
+      ? Math.min(100, Math.max(1, Math.round(options.fiveHourMaxUsedPct)))
+      : null
+  const weeklyMaxUsedPct =
+    typeof options.weeklyMaxUsedPct === 'number' && Number.isFinite(options.weeklyMaxUsedPct)
+      ? Math.min(100, Math.max(1, Math.round(options.weeklyMaxUsedPct)))
+      : null
   const allowUnread = options.allowUnread === true
   const currentAccountId = typeof options.currentAccountId === 'string' ? options.currentAccountId : null
   const excluded = new Set(Array.isArray(options.excludeAccountIds) ? options.excludeAccountIds : [])
@@ -886,7 +1052,7 @@ export function selectBestSwitchCandidate(accounts = [], options = {}) {
     }
     const headroom = strategySwitchHeadroom(account.windows, strategy, nowMs, account.updatedAt, account)
     if (headroom.known) {
-      if (headroom.remainingPct > 0 && headroom.maxUsedPct < maxUsedPct) {
+      if (headroomBelowThresholds(headroom, { maxUsedPct, fiveHourMaxUsedPct, weeklyMaxUsedPct })) {
         scored.push(buildSwitchScore(account, headroom, { hasQuota: true, tier: headroom.rateCapLow ? 1 : 0 }))
       }
     } else if (allowUnread && !headroom.hasGroup) {
@@ -932,7 +1098,7 @@ export function selectBestSwitchCandidate(accounts = [], options = {}) {
   }
 }
 
-function classifyDisplayAccount(account, { nowMs, strategy, maxUsedPct }) {
+function classifyDisplayAccount(account, { nowMs, strategy, maxUsedPct, fiveHourMaxUsedPct, weeklyMaxUsedPct }) {
   const hasData = Boolean(Array.isArray(account?.windows) && account.windows.length > 0)
   const hasCredential = account?.hasCredential === true
   if (account?.active === true) {
@@ -953,7 +1119,7 @@ function classifyDisplayAccount(account, { nowMs, strategy, maxUsedPct }) {
     return { group: 6, poolSubRank, hasData, hasCredential, score }
   }
   if (headroom.known) {
-    if (headroom.remainingPct > 0 && headroom.maxUsedPct < maxUsedPct) {
+    if (headroomBelowThresholds(headroom, { maxUsedPct, fiveHourMaxUsedPct, weeklyMaxUsedPct })) {
       const tier = headroom.rateCapLow ? 1 : 0
       return {
         group: tier === 0 ? 1 : 2,
@@ -996,10 +1162,18 @@ export function sortAccountsForDisplay(accounts = [], options = {}) {
     typeof options.maxUsedPct === 'number' && Number.isFinite(options.maxUsedPct)
       ? Math.min(100, Math.max(1, Math.round(options.maxUsedPct)))
       : DEFAULT_AUTO_SWITCH_THRESHOLD_PERCENT
+  const fiveHourMaxUsedPct =
+    typeof options.fiveHourMaxUsedPct === 'number' && Number.isFinite(options.fiveHourMaxUsedPct)
+      ? Math.min(100, Math.max(1, Math.round(options.fiveHourMaxUsedPct)))
+      : null
+  const weeklyMaxUsedPct =
+    typeof options.weeklyMaxUsedPct === 'number' && Number.isFinite(options.weeklyMaxUsedPct)
+      ? Math.min(100, Math.max(1, Math.round(options.weeklyMaxUsedPct)))
+      : null
 
   const classified = (Array.isArray(accounts) ? accounts : []).map((account) => ({
     account,
-    ...classifyDisplayAccount(account, { nowMs, strategy, maxUsedPct })
+    ...classifyDisplayAccount(account, { nowMs, strategy, maxUsedPct, fiveHourMaxUsedPct, weeklyMaxUsedPct })
   }))
 
   classified.sort((a, b) => {
@@ -1049,6 +1223,8 @@ export function evaluateProactiveSwitch({
   accounts = [],
   strategy = DEFAULT_AUTO_SWITCH_STRATEGY,
   maxUsedPct = DEFAULT_AUTO_SWITCH_THRESHOLD_PERCENT,
+  fiveHourMaxUsedPct = null,
+  weeklyMaxUsedPct = null,
   nowMs = Date.now(),
   excludeAccountIds = [],
   manualLockActive = false,
@@ -1068,6 +1244,8 @@ export function evaluateProactiveSwitch({
   const best = selectBestSwitchCandidate(accounts, {
     nowMs,
     maxUsedPct: proactiveMaxUsedExclusive,
+    fiveHourMaxUsedPct,
+    weeklyMaxUsedPct,
     strategy,
     excludeAccountIds,
     allowUnread: false,
@@ -1103,6 +1281,8 @@ export function buildAutoSwitchPlan({
   activeUpdatedAt = null,
   strategy = DEFAULT_AUTO_SWITCH_STRATEGY,
   maxUsedPct = DEFAULT_AUTO_SWITCH_THRESHOLD_PERCENT,
+  fiveHourMaxUsedPct = null,
+  weeklyMaxUsedPct = null,
   nowMs = Date.now(),
   manualHold = null,
   cooldownUntilMs = null,
@@ -1117,6 +1297,8 @@ export function buildAutoSwitchPlan({
     accounts,
     strategy: mode,
     maxUsedPct,
+    fiveHourMaxUsedPct,
+    weeklyMaxUsedPct,
     nowMs,
     excludeAccountIds,
     manualLockActive: false
@@ -1163,6 +1345,8 @@ export function buildAutoSwitchPlan({
   const fallback = selectBestSwitchCandidate(accounts, {
     nowMs,
     maxUsedPct,
+    fiveHourMaxUsedPct,
+    weeklyMaxUsedPct,
     strategy: mode,
     excludeAccountIds,
     allowUnread: true,

@@ -4,7 +4,7 @@
   "execution": "trusted-worker",
   "id": "antigravity-usage",
   "name": "Antigravity Usage",
-  "version": "1.6.3",
+  "version": "1.7.0",
   "description": "Monitor Antigravity (agy CLI) and OMP (Google AI Ultra) quota and account health in Orca with manual/auto switching and OMP account pinning.",
   "author": {
     "name": "apple-ouyang",
@@ -137,6 +137,48 @@
         "type": "integer",
         "default": 98,
         "minimum": 80,
+        "maximum": 100
+      },
+      {
+        "key": "autoSwitchMode",
+        "title": "Auto-switch run mode",
+        "description": "Normal mode uses pollIntervalMinutes (default 15m) and autoSwitchThresholdPercent (default 98%). Burst mode enables auto-switch, shortens active-account polling to burstPollIntervalMinutes (default 2m, never polls non-active accounts), and hot-switches at burstFiveHourThresholdPercent (default 90%) or burstWeeklyThresholdPercent (default 95%).",
+        "type": "string",
+        "default": "normal",
+        "enum": [
+          "normal",
+          "burst"
+        ],
+        "enumLabels": [
+          "Normal mode (default)",
+          "Burst / concurrency mode"
+        ]
+      },
+      {
+        "key": "burstPollIntervalMinutes",
+        "title": "Burst mode active-account poll interval (minutes)",
+        "description": "How often to poll the active account only while in burst mode (1-15 minutes, default 2). Non-active accounts are never polled in the background.",
+        "type": "integer",
+        "default": 2,
+        "minimum": 1,
+        "maximum": 15
+      },
+      {
+        "key": "burstFiveHourThresholdPercent",
+        "title": "Burst mode 5-hour switch threshold (used %)",
+        "description": "In burst mode, hot-switch to the next healthy pooled account when the active 5-hour window reaches this percentage (default 90%, leaving 10% headroom for in-flight runs).",
+        "type": "integer",
+        "default": 90,
+        "minimum": 50,
+        "maximum": 100
+      },
+      {
+        "key": "burstWeeklyThresholdPercent",
+        "title": "Burst mode weekly switch threshold (used %)",
+        "description": "In burst mode, hot-switch to the next healthy pooled account when the active weekly window reaches this percentage (default 95%, leaving 5% headroom for in-flight runs).",
+        "type": "integer",
+        "default": 95,
+        "minimum": 50,
         "maximum": 100
       },
       {

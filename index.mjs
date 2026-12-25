@@ -24,8 +24,12 @@ import { isAmbiguousUltraPlan, loadSubscriptionLedger, sanitizeAccountMeta } fro
 import { invokeRemoteAntigravityAction, listPairedOrcaServers, resolveTargetServer } from './remote-bridge.mjs'
 import {
   DEFAULT_AUTO_SWITCH_COOLDOWN_MS,
+  DEFAULT_AUTO_SWITCH_MODE,
   DEFAULT_AUTO_SWITCH_STRATEGY,
   DEFAULT_AUTO_SWITCH_THRESHOLD_PERCENT,
+  DEFAULT_BURST_FIVE_HOUR_THRESHOLD_PERCENT,
+  DEFAULT_BURST_POLL_INTERVAL_MINUTES,
+  DEFAULT_BURST_WEEKLY_THRESHOLD_PERCENT,
   DEFAULT_GLOBAL_RESET_FEED_URL,
   DEFAULT_MANUAL_SWITCH_HOLD_MINUTES,
   DEFAULT_RESET_FEED_POLL_MS,
@@ -36,11 +40,13 @@ import {
   computeGeminiUsageSummary,
   computeStrategyUsageSummary,
   evaluateProactiveSwitch,
+  evaluateWindowThresholds,
   fetchResetFeedText,
   isSafeResetFeedUrl,
   latestResetEventFromRss,
   isCachedLoginDead,
   isCachedSwitchBlocked,
+  normalizeAutoSwitchMode,
   normalizeAutoSwitchStrategy,
   normalizeManualSwitchHoldMinutes,
   selectBestSwitchCandidate,
@@ -566,6 +572,8 @@ export function sanitizeStoredCache(raw) {
     switchPoolDisabledIds: [],
     autoSwitchOverride: null,
     autoSwitchPanelOverride: null,
+    preBurstAutoSwitchPanelOverride: null,
+    autoSwitchModeOverride: null,
     autoSwitchStrategyOverride: null,
     autoSwitchManualHoldMinutesOverride: null,
     autoWakeupPanelOverride: null,
@@ -659,6 +667,12 @@ export function sanitizeStoredCache(raw) {
   // Ignore any legacy autoSwitchOverride saved by older versions so upgrades never stay stuck enabled.
   const autoSwitchOverride = null
   const autoSwitchPanelOverride = typeof raw.autoSwitchPanelOverride === 'boolean' ? raw.autoSwitchPanelOverride : null
+  const preBurstAutoSwitchPanelOverride =
+    typeof raw.preBurstAutoSwitchPanelOverride === 'boolean' ? raw.preBurstAutoSwitchPanelOverride : null
+  const autoSwitchModeOverride =
+    typeof raw.autoSwitchModeOverride === 'string' && raw.autoSwitchModeOverride.trim()
+      ? normalizeAutoSwitchMode(raw.autoSwitchModeOverride)
+      : null
   const autoSwitchStrategyOverride =
     typeof raw.autoSwitchStrategyOverride === 'string' && raw.autoSwitchStrategyOverride.trim()
       ? normalizeAutoSwitchStrategy(raw.autoSwitchStrategyOverride)
@@ -715,6 +729,8 @@ export function sanitizeStoredCache(raw) {
     switchPoolDisabledIds,
     autoSwitchOverride,
     autoSwitchPanelOverride,
+    preBurstAutoSwitchPanelOverride,
+    autoSwitchModeOverride,
     autoSwitchStrategyOverride,
     autoSwitchManualHoldMinutesOverride,
     autoWakeupPanelOverride,
@@ -912,15 +928,30 @@ export function mergeAccountsWithCache(roster, activeWindows, options = {}) {
     typeof options.maxUsedPct === 'number' && Number.isFinite(options.maxUsedPct)
       ? options.maxUsedPct
       : DEFAULT_AUTO_SWITCH_THRESHOLD_PERCENT
+  const fiveHourMaxUsedPct =
+    typeof options.fiveHourMaxUsedPct === 'number' && Number.isFinite(options.fiveHourMaxUsedPct)
+      ? options.fiveHourMaxUsedPct
+      : null
+  const weeklyMaxUsedPct =
+    typeof options.weeklyMaxUsedPct === 'number' && Number.isFinite(options.weeklyMaxUsedPct)
+      ? options.weeklyMaxUsedPct
+      : null
   const strategy = normalizeAutoSwitchStrategy(options.strategy)
-  const best = selectBestSwitchCandidate(rows, { nowMs, maxUsedPct, strategy, allowUnread: false })
+  const best = selectBestSwitchCandidate(rows, {
+    nowMs,
+    maxUsedPct,
+    fiveHourMaxUsedPct,
+    weeklyMaxUsedPct,
+    strategy,
+    allowUnread: false
+  })
   if (best.candidate) {
     for (const row of rows) {
       row.recommendedSwitch = row.id === best.candidate.id
     }
   }
 
-  return sortAccountsForDisplay(rows, { nowMs, maxUsedPct, strategy })
+  return sortAccountsForDisplay(rows, { nowMs, maxUsedPct, fiveHourMaxUsedPct, weeklyMaxUsedPct, strategy })
 }
 
 /** Back-compat helper: attaches the live active reading onto the roster while honoring any optional cache. */
@@ -1673,6 +1704,10 @@ export function createAgyQuotaController(orca, options = {}) {
     autoSwitchEnabled: false,
     autoSwitchStrategy: DEFAULT_AUTO_SWITCH_STRATEGY,
     autoSwitchThresholdPercent: DEFAULT_AUTO_SWITCH_THRESHOLD_PERCENT,
+    autoSwitchMode: DEFAULT_AUTO_SWITCH_MODE,
+    burstPollIntervalMinutes: DEFAULT_BURST_POLL_INTERVAL_MINUTES,
+    burstFiveHourThresholdPercent: DEFAULT_BURST_FIVE_HOUR_THRESHOLD_PERCENT,
+    burstWeeklyThresholdPercent: DEFAULT_BURST_WEEKLY_THRESHOLD_PERCENT,
     autoSwitchManualHoldMinutes: DEFAULT_MANUAL_SWITCH_HOLD_MINUTES,
     globalResetFeedEnabled: true,
     globalResetFeedUrl: DEFAULT_GLOBAL_RESET_FEED_URL,
@@ -1691,6 +1726,11 @@ export function createAgyQuotaController(orca, options = {}) {
   }
   let remoteAuthorizedCount = 0
   let remoteAutoSwitchEnabled = false
+  let remoteAutoSwitchMode = DEFAULT_AUTO_SWITCH_MODE
+  let remoteEffectivePollIntervalMinutes = DEFAULT_POLL_INTERVAL_MINUTES
+  let remoteBurstPollIntervalMinutes = DEFAULT_BURST_POLL_INTERVAL_MINUTES
+  let remoteBurstFiveHourThresholdPercent = DEFAULT_BURST_FIVE_HOUR_THRESHOLD_PERCENT
+  let remoteBurstWeeklyThresholdPercent = DEFAULT_BURST_WEEKLY_THRESHOLD_PERCENT
   let remoteAutoSwitchStrategy = DEFAULT_AUTO_SWITCH_STRATEGY
   let remoteAutoSwitchThresholdPercent = DEFAULT_AUTO_SWITCH_THRESHOLD_PERCENT
   let remoteAutoSwitchManualHoldMinutes = DEFAULT_MANUAL_SWITCH_HOLD_MINUTES
@@ -1921,6 +1961,25 @@ export function createAgyQuotaController(orca, options = {}) {
     promptLatched = remotePayload.promptLatched === true
     switchingAccountId = typeof remotePayload.switchingAccountId === 'string' ? remotePayload.switchingAccountId : null
     remoteAutoSwitchEnabled = remotePayload.autoSwitchEnabled === true
+    remoteAutoSwitchMode = normalizeAutoSwitchMode(remotePayload.autoSwitchMode)
+    remoteEffectivePollIntervalMinutes =
+      typeof remotePayload.effectivePollIntervalMinutes === 'number' && Number.isFinite(remotePayload.effectivePollIntervalMinutes)
+        ? remotePayload.effectivePollIntervalMinutes
+        : remoteAutoSwitchMode === 'burst'
+          ? DEFAULT_BURST_POLL_INTERVAL_MINUTES
+          : DEFAULT_POLL_INTERVAL_MINUTES
+    remoteBurstPollIntervalMinutes =
+      typeof remotePayload.burstPollIntervalMinutes === 'number' && Number.isFinite(remotePayload.burstPollIntervalMinutes)
+        ? remotePayload.burstPollIntervalMinutes
+        : DEFAULT_BURST_POLL_INTERVAL_MINUTES
+    remoteBurstFiveHourThresholdPercent =
+      typeof remotePayload.burstFiveHourThresholdPercent === 'number' && Number.isFinite(remotePayload.burstFiveHourThresholdPercent)
+        ? remotePayload.burstFiveHourThresholdPercent
+        : DEFAULT_BURST_FIVE_HOUR_THRESHOLD_PERCENT
+    remoteBurstWeeklyThresholdPercent =
+      typeof remotePayload.burstWeeklyThresholdPercent === 'number' && Number.isFinite(remotePayload.burstWeeklyThresholdPercent)
+        ? remotePayload.burstWeeklyThresholdPercent
+        : DEFAULT_BURST_WEEKLY_THRESHOLD_PERCENT
     remoteAutoSwitchStrategy = normalizeAutoSwitchStrategy(remotePayload.autoSwitchStrategy)
     remoteAutoSwitchThresholdPercent =
       typeof remotePayload.autoSwitchThresholdPercent === 'number'
@@ -2027,6 +2086,7 @@ export function createAgyQuotaController(orca, options = {}) {
     } catch {
       ledger = null
     }
+    const thresholds = effectiveSwitchThresholds()
     const accounts = mergeAccountsWithCache(lastRoster, state.windows, {
       cache,
       ledger,
@@ -2037,7 +2097,9 @@ export function createAgyQuotaController(orca, options = {}) {
       activeUpdatedAt: state.updatedAt,
       activeStatus: state.status,
       activeError: state.lastError,
-      maxUsedPct: config.autoSwitchThresholdPercent,
+      maxUsedPct: thresholds.maxUsedPct,
+      fiveHourMaxUsedPct: thresholds.fiveHourPct,
+      weeklyMaxUsedPct: thresholds.weeklyPct,
       strategy: effectiveAutoSwitchStrategy(),
       nowMs: now()
     })
@@ -2073,12 +2135,67 @@ export function createAgyQuotaController(orca, options = {}) {
     }))
   }
 
+  function effectiveAutoSwitchMode() {
+    if (remoteModeState.mode === 'remote') {
+      return remoteAutoSwitchMode
+    }
+    return cache.autoSwitchModeOverride ?? config.autoSwitchMode ?? DEFAULT_AUTO_SWITCH_MODE
+  }
+
+  function effectivePollIntervalMinutes() {
+    if (remoteModeState.mode === 'remote') {
+      return remoteEffectivePollIntervalMinutes
+    }
+    return effectiveAutoSwitchMode() === 'burst'
+      ? config.burstPollIntervalMinutes
+      : config.pollIntervalMinutes
+  }
+
+  function effectiveSwitchThresholds() {
+    if (remoteModeState.mode === 'remote') {
+      if (remoteAutoSwitchMode === 'burst') {
+        return {
+          fiveHourPct: remoteBurstFiveHourThresholdPercent,
+          weeklyPct: remoteBurstWeeklyThresholdPercent,
+          maxUsedPct: Math.max(remoteBurstFiveHourThresholdPercent, remoteBurstWeeklyThresholdPercent)
+        }
+      }
+      return {
+        fiveHourPct: remoteAutoSwitchThresholdPercent,
+        weeklyPct: remoteAutoSwitchThresholdPercent,
+        maxUsedPct: remoteAutoSwitchThresholdPercent
+      }
+    }
+    if (effectiveAutoSwitchMode() === 'burst') {
+      return {
+        fiveHourPct: config.burstFiveHourThresholdPercent,
+        weeklyPct: config.burstWeeklyThresholdPercent,
+        maxUsedPct: Math.max(config.burstFiveHourThresholdPercent, config.burstWeeklyThresholdPercent)
+      }
+    }
+    return {
+      fiveHourPct: config.autoSwitchThresholdPercent,
+      weeklyPct: config.autoSwitchThresholdPercent,
+      maxUsedPct: config.autoSwitchThresholdPercent
+    }
+  }
+
+  function effectiveAutoSwitchCooldownMs() {
+    if (effectiveAutoSwitchMode() === 'burst') {
+      return Math.min(autoSwitchCooldownMs, Math.max(60_000, Math.floor(config.burstPollIntervalMinutes * 60_000 * 0.8)))
+    }
+    return autoSwitchCooldownMs
+  }
+
   function effectiveAutoSwitchEnabled() {
     if (remoteModeState.mode === 'remote') {
       return remoteAutoSwitchEnabled
     }
     if (typeof cache.autoSwitchPanelOverride === 'boolean') {
       return cache.autoSwitchPanelOverride
+    }
+    if (effectiveAutoSwitchMode() === 'burst') {
+      return true
     }
     return cache.autoSwitchOverride !== null ? cache.autoSwitchOverride : config.autoSwitchEnabled === true
   }
@@ -2274,10 +2391,13 @@ export function createAgyQuotaController(orca, options = {}) {
         remainingMs: holdInfo.remainingMs,
         holdMinutes: holdInfo.holdMinutes
       }
+      const thresholds = effectiveSwitchThresholds()
       if (accounts && accounts.length > 0) {
         const best = selectBestSwitchCandidate(accounts, {
           nowMs: currentNowMs,
-          maxUsedPct: config.autoSwitchThresholdPercent,
+          maxUsedPct: thresholds.maxUsedPct,
+          fiveHourMaxUsedPct: thresholds.fiveHourPct,
+          weeklyMaxUsedPct: thresholds.weeklyPct,
           strategy,
           allowUnread: true
         })
@@ -2287,9 +2407,10 @@ export function createAgyQuotaController(orca, options = {}) {
           recommendedSwitchGeminiUsedPct = best.geminiUsedPct
           recommendedSwitchBalancePct = best.geminiRemainingPct
         }
+        const activeCooldownMs = effectiveAutoSwitchCooldownMs()
         const cooldownUntilMs =
-          lastAutoSwitchAtMs > 0 && currentNowMs - lastAutoSwitchAtMs < autoSwitchCooldownMs
-            ? lastAutoSwitchAtMs + autoSwitchCooldownMs
+          lastAutoSwitchAtMs > 0 && currentNowMs - lastAutoSwitchAtMs < activeCooldownMs
+            ? lastAutoSwitchAtMs + activeCooldownMs
             : null
         const activeExclusions = []
         for (const [id, switchedAt] of recentAutoSwitchFromIds.entries()) {
@@ -2303,7 +2424,9 @@ export function createAgyQuotaController(orca, options = {}) {
           activeWindows,
           activeUpdatedAt: state.updatedAt ?? activeAccount?.updatedAt ?? currentNowMs,
           strategy,
-          maxUsedPct: config.autoSwitchThresholdPercent,
+          maxUsedPct: thresholds.maxUsedPct,
+          fiveHourMaxUsedPct: thresholds.fiveHourPct,
+          weeklyMaxUsedPct: thresholds.weeklyPct,
           nowMs: currentNowMs,
           manualHold,
           cooldownUntilMs,
@@ -2312,6 +2435,7 @@ export function createAgyQuotaController(orca, options = {}) {
         })
       }
     }
+    const effectiveThresholds = effectiveSwitchThresholds()
     return {
       status: state.status,
       windows: state.windows ? state.windows.map((window) => ({ ...window })) : null,
@@ -2326,6 +2450,19 @@ export function createAgyQuotaController(orca, options = {}) {
       uiLanguage: config.uiLanguage,
       warnThresholdPercent: config.warnThresholdPercent,
       pollIntervalMinutes: config.pollIntervalMinutes,
+      effectivePollIntervalMinutes: effectivePollIntervalMinutes(),
+      burstPollIntervalMinutes:
+        remoteModeState.mode === 'remote' ? remoteBurstPollIntervalMinutes : config.burstPollIntervalMinutes,
+      burstFiveHourThresholdPercent:
+        remoteModeState.mode === 'remote'
+          ? remoteBurstFiveHourThresholdPercent
+          : config.burstFiveHourThresholdPercent,
+      burstWeeklyThresholdPercent:
+        remoteModeState.mode === 'remote'
+          ? remoteBurstWeeklyThresholdPercent
+          : config.burstWeeklyThresholdPercent,
+      effectiveThresholds,
+      autoSwitchMode: effectiveAutoSwitchMode(),
       autoSwitchEnabled: effectiveAutoSwitchEnabled(),
       autoSwitchStrategy: effectiveAutoSwitchStrategy(),
       autoSwitchThresholdPercent:
@@ -2432,6 +2569,25 @@ export function createAgyQuotaController(orca, options = {}) {
         settings.autoSwitchThresholdPercent,
         DEFAULT_AUTO_SWITCH_THRESHOLD_PERCENT,
         80,
+        100
+      ),
+      autoSwitchMode: normalizeAutoSwitchMode(settings.autoSwitchMode),
+      burstPollIntervalMinutes: clampInt(
+        settings.burstPollIntervalMinutes,
+        DEFAULT_BURST_POLL_INTERVAL_MINUTES,
+        1,
+        15
+      ),
+      burstFiveHourThresholdPercent: clampInt(
+        settings.burstFiveHourThresholdPercent,
+        DEFAULT_BURST_FIVE_HOUR_THRESHOLD_PERCENT,
+        50,
+        100
+      ),
+      burstWeeklyThresholdPercent: clampInt(
+        settings.burstWeeklyThresholdPercent,
+        DEFAULT_BURST_WEEKLY_THRESHOLD_PERCENT,
+        50,
         100
       ),
       autoSwitchManualHoldMinutes: normalizeManualSwitchHoldMinutes(
@@ -2560,7 +2716,7 @@ export function createAgyQuotaController(orca, options = {}) {
     }
     startClock()
     startWeeklyWakeupWatch()
-    const intervalMs = config.pollIntervalMinutes * 60_000
+    const intervalMs = effectivePollIntervalMinutes() * 60_000
     if (pollTimer !== null && currentPollIntervalMs === intervalMs && !opts.resetSchedule) {
       if (!nextRefreshAt) {
         nextRefreshAt = new Date(now() + intervalMs).toISOString()
@@ -3963,15 +4119,28 @@ export function createAgyQuotaController(orca, options = {}) {
       isTosDisabled(landedError) ||
       isAccountBlockingError(landedError) ||
       landedError?.kind === 'no_quota'
-    const landedThreshold = clampInt(opts.maxUsedPct, config.autoSwitchThresholdPercent, 1, 100)
+    const activeThresholds = effectiveSwitchThresholds()
+    const landedThreshold = clampInt(opts.maxUsedPct, activeThresholds.maxUsedPct, 1, 100)
+    const landedFiveHourPct =
+      typeof opts.fiveHourMaxUsedPct === 'number' && Number.isFinite(opts.fiveHourMaxUsedPct)
+        ? clampInt(opts.fiveHourMaxUsedPct, activeThresholds.fiveHourPct, 1, 100)
+        : activeThresholds.fiveHourPct
+    const landedWeeklyPct =
+      typeof opts.weeklyMaxUsedPct === 'number' && Number.isFinite(opts.weeklyMaxUsedPct)
+        ? clampInt(opts.weeklyMaxUsedPct, activeThresholds.weeklyPct, 1, 100)
+        : activeThresholds.weeklyPct
     const landedStrategy = normalizeAutoSwitchStrategy(opts.strategy ?? effectiveAutoSwitchStrategy())
     const requireQuotaCheck = opts.requireQuota === true || opts.requireGeminiQuota === true
-    const landedSummary =
+    const landedEvaluation =
       requireQuotaCheck && refreshed?.status === 'ok' && Array.isArray(refreshed.windows)
-        ? computeStrategyUsageSummary(refreshed.windows, landedStrategy, now(), false)
+        ? evaluateWindowThresholds(refreshed.windows, landedStrategy, {
+            fiveHourThresholdPct: landedFiveHourPct,
+            weeklyThresholdPct: landedWeeklyPct,
+            nowMs: now(),
+            isCached: false
+          })
         : null
-    const landedQuotaExhausted =
-      landedSummary !== null && landedSummary.hasQuota && landedSummary.maxUsedPct >= landedThreshold
+    const landedQuotaExhausted = landedEvaluation !== null && landedEvaluation.triggered
     const shouldAutoAdvance = opts.autoAdvance === true && opts.skipUsableCheck !== true
     if (!shouldAutoAdvance || (!landedUnusable && !landedQuotaExhausted)) {
       if ((opts.hop ?? 0) > 0 && refreshed?.status === 'ok') {
@@ -3983,8 +4152,10 @@ export function createAgyQuotaController(orca, options = {}) {
       ...opts,
       strategy: landedStrategy,
       maxUsedPct: landedThreshold,
-      exhaustedQuotaPct: landedQuotaExhausted ? landedSummary.maxUsedPct : null,
-      exhaustedBucket: landedQuotaExhausted ? landedSummary.triggerBucket : null
+      fiveHourMaxUsedPct: landedFiveHourPct,
+      weeklyMaxUsedPct: landedWeeklyPct,
+      exhaustedQuotaPct: landedQuotaExhausted ? landedEvaluation.triggerUsedPct : null,
+      exhaustedBucket: landedQuotaExhausted ? landedEvaluation.triggerBucket : null
     })
   }
 
@@ -4135,10 +4306,21 @@ export function createAgyQuotaController(orca, options = {}) {
       )
       return getPublicState()
     }
-    const nextMaxUsedPct = clampInt(opts.maxUsedPct, config.autoSwitchThresholdPercent, 1, 100)
+    const activeThresholds = effectiveSwitchThresholds()
+    const nextMaxUsedPct = clampInt(opts.maxUsedPct, activeThresholds.maxUsedPct, 1, 100)
+    const nextFiveHourPct =
+      typeof opts.fiveHourMaxUsedPct === 'number' && Number.isFinite(opts.fiveHourMaxUsedPct)
+        ? clampInt(opts.fiveHourMaxUsedPct, activeThresholds.fiveHourPct, 1, 100)
+        : activeThresholds.fiveHourPct
+    const nextWeeklyPct =
+      typeof opts.weeklyMaxUsedPct === 'number' && Number.isFinite(opts.weeklyMaxUsedPct)
+        ? clampInt(opts.weeklyMaxUsedPct, activeThresholds.weeklyPct, 1, 100)
+        : activeThresholds.weeklyPct
     const best = selectBestSwitchCandidate(rebuildAccounts(), {
       nowMs: now(),
       maxUsedPct: nextMaxUsedPct,
+      fiveHourMaxUsedPct: nextFiveHourPct,
+      weeklyMaxUsedPct: nextWeeklyPct,
       strategy,
       allowUnread: opts.allowUnread === true,
       excludeAccountIds: [...excluded],
@@ -4168,6 +4350,8 @@ export function createAgyQuotaController(orca, options = {}) {
       exhaustedQuotaPct: null,
       exhaustedGeminiPct: null,
       maxUsedPct: nextMaxUsedPct,
+      fiveHourMaxUsedPct: nextFiveHourPct,
+      weeklyMaxUsedPct: nextWeeklyPct,
       originAccountId: opts.originAccountId ?? failedTarget.id,
       consecutiveGenericSignedOutIds: genericSignedOutChain,
       hop,
@@ -4226,6 +4410,37 @@ export function createAgyQuotaController(orca, options = {}) {
     orca.log(`[agy-usage-status] auto-switch set to ${cache.autoSwitchPanelOverride}`)
     if (cache.autoSwitchPanelOverride && state.status === 'ok') {
       await maybeAutoSwitch('toggle').catch(() => {})
+    }
+    return getPublicState()
+  }
+
+  async function setAutoSwitchMode({ mode } = {}) {
+    await loadConfig()
+    await loadCache()
+    const next = normalizeAutoSwitchMode(mode)
+    const source = await resolveDataSource()
+    if (source.mode === 'remote') {
+      return proxyRemoteAction('autoSwitch.setMode', { mode: next })
+    }
+    const prev = effectiveAutoSwitchMode()
+    if (next === 'burst' && prev !== 'burst') {
+      cache.preBurstAutoSwitchPanelOverride = cache.autoSwitchPanelOverride
+      cache.autoSwitchPanelOverride = true
+    } else if (next === 'normal' && prev === 'burst') {
+      cache.autoSwitchPanelOverride = cache.preBurstAutoSwitchPanelOverride ?? null
+      cache.preBurstAutoSwitchPanelOverride = null
+    }
+    cache.autoSwitchModeOverride = next
+    clearManualHoldFields()
+    await persistCache()
+    startPolling({ resetSchedule: true })
+    rebuildAccounts()
+    postStateToPanels()
+    orca.log(
+      `[agy-usage-status] auto-switch mode set to ${next} (poll=${effectivePollIntervalMinutes()}m)`
+    )
+    if (next === 'burst' && effectiveAutoSwitchEnabled() && state.status === 'ok') {
+      await maybeAutoSwitch('mode-change').catch(() => {})
     }
     return getPublicState()
   }
@@ -4349,9 +4564,12 @@ export function createAgyQuotaController(orca, options = {}) {
     const bucketName = strategyBucketDisplayName(strategy)
     const accounts = rebuildAccounts()
     const active = accounts.find((account) => account.active) ?? null
+    const thresholds = effectiveSwitchThresholds()
     const best = selectBestSwitchCandidate(accounts, {
       nowMs: now(),
-      maxUsedPct: config.autoSwitchThresholdPercent,
+      maxUsedPct: thresholds.maxUsedPct,
+      fiveHourMaxUsedPct: thresholds.fiveHourPct,
+      weeklyMaxUsedPct: thresholds.weeklyPct,
       strategy,
       allowUnread: opts.allowUnread !== false,
       currentAccountId: active?.id ?? null
@@ -4362,7 +4580,9 @@ export function createAgyQuotaController(orca, options = {}) {
     return selectAccount(best.candidate.id, {
       autoAdvance: true,
       strategy,
-      maxUsedPct: config.autoSwitchThresholdPercent,
+      maxUsedPct: thresholds.maxUsedPct,
+      fiveHourMaxUsedPct: thresholds.fiveHourPct,
+      weeklyMaxUsedPct: thresholds.weeklyPct,
       allowUnread: opts.allowUnread !== false,
       requireQuota: true,
       requireGeminiQuota: strategy === 'gemini',
@@ -4476,10 +4696,12 @@ export function createAgyQuotaController(orca, options = {}) {
     const bypassCooldown =
       reason === 'global-reset' ||
       reason === 'toggle' ||
+      reason === 'mode-change' ||
       reason === 'strategy-change' ||
       reason === 'manual-hold-clear' ||
       reason === 'manual-hold-change'
-    if (!bypassCooldown && lastAutoSwitchAtMs > 0 && nowMs - lastAutoSwitchAtMs < autoSwitchCooldownMs) {
+    const activeCooldownMs = effectiveAutoSwitchCooldownMs()
+    if (!bypassCooldown && lastAutoSwitchAtMs > 0 && nowMs - lastAutoSwitchAtMs < activeCooldownMs) {
       return null
     }
     const accounts = rebuildAccounts()
@@ -4509,8 +4731,12 @@ export function createAgyQuotaController(orca, options = {}) {
       }
     }
 
+    const mode = effectiveAutoSwitchMode()
+    const thresholds = effectiveSwitchThresholds()
     let triggerUsedPct = null
     let triggerBucket = strategy
+    let triggerWindow = null
+    let triggerThresholdPct = null
     let isProactive = false
     let proactiveLeadHours = null
     let best = null
@@ -4519,11 +4745,17 @@ export function createAgyQuotaController(orca, options = {}) {
       if (state.status !== 'ok' || !Array.isArray(state.windows) || state.windows.length === 0) {
         return null
       }
-      const usageSummary = computeStrategyUsageSummary(state.windows, strategy, nowMs, false)
-      const exhausted = usageSummary.hasQuota && usageSummary.maxUsedPct >= config.autoSwitchThresholdPercent
-      if (exhausted) {
-        triggerUsedPct = usageSummary.maxUsedPct
-        triggerBucket = usageSummary.triggerBucket
+      const evaluation = evaluateWindowThresholds(state.windows, strategy, {
+        fiveHourThresholdPct: thresholds.fiveHourPct,
+        weeklyThresholdPct: thresholds.weeklyPct,
+        nowMs,
+        isCached: false
+      })
+      if (evaluation.triggered) {
+        triggerUsedPct = evaluation.triggerUsedPct
+        triggerBucket = evaluation.triggerBucket
+        triggerWindow = evaluation.triggerWindow
+        triggerThresholdPct = evaluation.triggerThresholdPct
       } else {
         // Active account is healthy: check EDF proactive preemption (strictly earlier deadline by >= 2h).
         // Skip proactive preemption while macOS Keychain is drifted/unstable (only keep passive rescue).
@@ -4554,7 +4786,9 @@ export function createAgyQuotaController(orca, options = {}) {
           activeUpdatedAt: nowMs,
           accounts,
           strategy,
-          maxUsedPct: config.autoSwitchThresholdPercent,
+          maxUsedPct: thresholds.maxUsedPct,
+          fiveHourMaxUsedPct: thresholds.fiveHourPct,
+          weeklyMaxUsedPct: thresholds.weeklyPct,
           nowMs,
           excludeAccountIds: [...recentAutoSwitchFromIds.keys()],
           manualLockActive: false
@@ -4571,7 +4805,9 @@ export function createAgyQuotaController(orca, options = {}) {
     if (!isProactive) {
       best = selectBestSwitchCandidate(accounts, {
         nowMs,
-        maxUsedPct: config.autoSwitchThresholdPercent,
+        maxUsedPct: thresholds.maxUsedPct,
+        fiveHourMaxUsedPct: thresholds.fiveHourPct,
+        weeklyMaxUsedPct: thresholds.weeklyPct,
         strategy,
         excludeAccountIds: [...recentAutoSwitchFromIds.keys()],
         allowUnread: false,
@@ -4581,7 +4817,9 @@ export function createAgyQuotaController(orca, options = {}) {
         recentAutoSwitchFromIds.clear()
         best = selectBestSwitchCandidate(accounts, {
           nowMs,
-          maxUsedPct: config.autoSwitchThresholdPercent,
+          maxUsedPct: thresholds.maxUsedPct,
+          fiveHourMaxUsedPct: thresholds.fiveHourPct,
+          weeklyMaxUsedPct: thresholds.weeklyPct,
           strategy,
           allowUnread: false,
           currentAccountId: active?.id ?? null
@@ -4605,8 +4843,11 @@ export function createAgyQuotaController(orca, options = {}) {
       fromId: active?.id ?? null,
       toId: best.candidate.id,
       toLabel: best.candidate.label,
+      mode,
       strategy,
       triggerUsedPct,
+      triggerWindow,
+      triggerThresholdPct,
       proactive: isProactive,
       leadHours: proactiveLeadHours,
       reason: forcedReason ?? (isProactive ? `proactive:${String(reason ?? 'poll')}` : String(reason ?? 'poll'))
@@ -4622,9 +4863,9 @@ export function createAgyQuotaController(orca, options = {}) {
               ? forcedReason
               : isProactive
                 ? `proactive_edf(-${proactiveLeadHours}h)`
-                : `${triggerBucket}:${triggerUsedPct}%`
+                : `${triggerBucket}-${triggerWindow ?? 'max'}:${triggerUsedPct}%>=${triggerThresholdPct}%`
     orca.log(
-      `[agy-usage-status] auto-switching account (${best.candidate.id.slice(0, 8)}, strategy=${strategy}, trigger=${triggerLabel})`
+      `[agy-usage-status] auto-switching account (${best.candidate.id.slice(0, 8)}, mode=${mode}, strategy=${strategy}, trigger=${triggerLabel})`
     )
     const initialGenericSignedOutIds =
       forcedReason === 'signed-out' && active?.id && !isExplicitTokenRevocation(triggerErrorMessage) ? [active.id] : []
@@ -4632,7 +4873,9 @@ export function createAgyQuotaController(orca, options = {}) {
       reason: 'auto-switch',
       strategy,
       autoAdvance: true,
-      maxUsedPct: config.autoSwitchThresholdPercent,
+      maxUsedPct: thresholds.maxUsedPct,
+      fiveHourMaxUsedPct: thresholds.fiveHourPct,
+      weeklyMaxUsedPct: thresholds.weeklyPct,
       allowUnread: false,
       requireQuota: true,
       requireGeminiQuota: strategy === 'gemini',
@@ -4646,6 +4889,11 @@ export function createAgyQuotaController(orca, options = {}) {
       lastAutoSwitch.toLabel = landed.label
       if (landed.id === best.candidate.id) {
         const bucketLabel = strategyBucketDisplayName(triggerBucket)
+        const windowLabel = triggerWindow === '5h' ? '5 小时' : triggerWindow === 'weekly' ? '每周' : ''
+        const thresholdNote =
+          mode === 'burst' && triggerThresholdPct !== null
+            ? `（并发阈值 ${triggerThresholdPct}%）`
+            : ''
         const switchBody = loginDead
           ? `当前账号登录失效，已切换至 ${landed.label}（对新开 agy 会话生效）`
           : blockingOfficial
@@ -4656,7 +4904,7 @@ export function createAgyQuotaController(orca, options = {}) {
                 ? reason === 'global-reset'
                   ? `全局重置后已切换至更早截止账号 ${landed.label}（早约 ${formatLeadHoursText(proactiveLeadHours)}，对新开 agy 会话生效）`
                   : `发现更早截止账号，已主动切换至 ${landed.label}（早约 ${formatLeadHoursText(proactiveLeadHours)}，对新开 agy 会话生效）`
-                : `当前账号 ${bucketLabel} 已用 ${triggerUsedPct}%，已切换至 ${landed.label}（对新开 agy 会话生效）`
+                : `当前账号 ${bucketLabel} ${windowLabel}已用 ${triggerUsedPct}%${thresholdNote}，已切换至 ${landed.label}（对新开 agy 会话生效）`
         await notifyAccountSwitch('Antigravity 已自动切号', switchBody)
       }
     }
@@ -4790,6 +5038,9 @@ export function createAgyQuotaController(orca, options = {}) {
     }
     if (op === 'autoSwitch.setEnabled') {
       return setAutoSwitchEnabled({ enabled: args.enabled === true })
+    }
+    if (op === 'autoSwitch.setMode') {
+      return setAutoSwitchMode({ mode: args.mode })
     }
     if (op === 'autoSwitch.setStrategy') {
       return setAutoSwitchStrategy({ strategy: args.strategy })
@@ -5144,6 +5395,8 @@ export function createAgyQuotaController(orca, options = {}) {
     await loadConfig()
     cache.autoSwitchOverride = null
     cache.autoSwitchPanelOverride = null
+    cache.preBurstAutoSwitchPanelOverride = null
+    cache.autoSwitchModeOverride = null
     cache.autoSwitchStrategyOverride = null
     cache.autoSwitchManualHoldMinutesOverride = null
     cache.autoWakeupPanelOverride = null
@@ -5194,6 +5447,7 @@ export function createAgyQuotaController(orca, options = {}) {
     switchToNextAccount,
     setAccountSwitchPool,
     setAutoSwitchEnabled,
+    setAutoSwitchMode,
     setAutoSwitchStrategy,
     setAutoSwitchManualHold,
     clearManualSwitchHold,
@@ -5262,6 +5516,7 @@ export default async function activate(orca, options = {}) {
     orca.panels.handle('account.switchNext', (input) => activeController.switchToNextAccount(input ?? {})),
     orca.panels.handle('account.setSwitchPool', (input) => activeController.setAccountSwitchPool(input ?? {})),
     orca.panels.handle('autoSwitch.setEnabled', (input) => activeController.setAutoSwitchEnabled(input ?? {})),
+    orca.panels.handle('autoSwitch.setMode', (input) => activeController.setAutoSwitchMode(input ?? {})),
     orca.panels.handle('autoSwitch.setStrategy', (input) => activeController.setAutoSwitchStrategy(input ?? {})),
     orca.panels.handle('autoSwitch.setManualHold', (input) => activeController.setAutoSwitchManualHold(input ?? {})),
     orca.panels.handle('autoSwitch.clearManualHold', () => activeController.clearManualSwitchHold()),
