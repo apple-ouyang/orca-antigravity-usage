@@ -1124,7 +1124,7 @@ test('public release manifest and subscription defaults contain no private paths
   const manifest = JSON.parse(readFileSync(join(PLUGIN_DIR, 'orca-plugin.json'), 'utf8'))
   assert.equal(manifest.manifestVersion, 2)
   assert.equal(manifest.id, 'antigravity-usage')
-  assert.equal(manifest.version, '1.7.1')
+  assert.equal(manifest.version, '1.7.2')
   const autoSwitchSetting = manifest.contributes.settings.find((item) => item.key === 'autoSwitchEnabled')
   assert.equal(autoSwitchSetting?.default, false)
   const autoWakeupSetting = manifest.contributes.settings.find((item) => item.key === 'autoWakeupEnabled')
@@ -7464,8 +7464,9 @@ test('cli.mjs mode command toggles burst/normal, persists overrides, and enforce
   assert.equal(setBurst.payload.autoSwitchEnabled, true)
   assert.equal(setBurst.payload.thresholds.fiveHourPct, 90)
   assert.equal(setBurst.payload.thresholds.weeklyPct, 95)
-  assert.equal(setBurst.payload.restartedPlugin, true)
-  assert.equal(restarts, 1)
+  assert.equal(setBurst.payload.syncedVia, 'live_storage_watch')
+  assert.equal(setBurst.payload.restartedPlugin, false)
+  assert.equal(restarts, 0)
 
   const statusBurst = await runAgyQuotaCli(['status', '--json'], deps)
   assert.equal(statusBurst.payload.mode, 'burst')
@@ -7578,4 +7579,94 @@ test('panel inline script renders run mode selector and burst summary', async ()
   assert.equal(elements.get('auto-switch-mode-select').value, 'burst')
   assert.equal(elements.get('auto-switch-mode-select').options[1].textContent, '并发（2m · 5h 90% / 周 95%）')
   assert.equal(elements.get('auto-settings-summary').textContent, '并发 · 2m')
+})
+
+test('syncRosterOnly picks up external CLI mode change from storage without restarting worker', async () => {
+  const storage = new Map()
+  const intervals = []
+  let activeId = 'acc-1'
+  const nowMs = Date.parse('2026-12-25T05:00:00.000Z')
+  const makeWin = (weeklyUsed, fiveHourUsed) => [
+    { id: 'gemini-weekly', group: 'Gemini', groupShort: 'Gm', window: 'weekly', windowLabel: '每周', summary: false, label: 'Gemini 每周', usedPct: weeklyUsed, resetsAt: '2026-12-30T00:00:00.000Z' },
+    { id: 'gemini-5h', group: 'Gemini', groupShort: 'Gm', window: '5h', windowLabel: '5 小时', summary: true, label: 'Gemini 5 小时', usedPct: fiveHourUsed, resetsAt: '2026-12-25T09:00:00.000Z' }
+  ]
+  const quotas = {
+    'acc-1': makeWin(10, 91),
+    'acc-2': makeWin(10, 10)
+  }
+  const orca = {
+    log() {},
+    host: {
+      async call(method, params) {
+        if (method === 'settings.get') {
+          return { settings: { pollIntervalMinutes: 15, autoSwitchEnabled: false, autoSwitchMode: 'normal' } }
+        }
+        if (method === 'storage.get') return { value: storage.get(params.key) ?? null }
+        if (method === 'storage.set') {
+          storage.set(params.key, params.value)
+          return { ok: true }
+        }
+        if (method === 'notifications.show') return { ok: true }
+        return { ok: true }
+      }
+    },
+    panels: { post() {} }
+  }
+  const controller = createAgyQuotaController(orca, {
+    now: () => nowMs,
+    setInterval: (fn, ms) => {
+      const h = { fn, ms, cleared: false }
+      intervals.push(h)
+      return h
+    },
+    clearInterval: (h) => {
+      if (h) h.cleared = true
+    },
+    fetchRoster: async () => ({
+      activeAccountId: activeId,
+      selectedAccountId: activeId,
+      accounts: [
+        { id: 'acc-1', label: '1@example.com', email: '1@example.com', active: activeId === 'acc-1' },
+        { id: 'acc-2', label: '2@example.com', email: '2@example.com', active: activeId === 'acc-2' }
+      ]
+    }),
+    fetchPausedAccountIds: async () => [],
+    fetchQuota: async () => ({ kind: 'ok', windows: quotas[activeId] }),
+    selectOrcaAccount: async (id) => {
+      activeId = id
+    },
+    loadLedger: () => new Map(),
+    fetchGlobalResetFeed: async () => ''
+  })
+
+  await controller.loadConfig()
+  storage.set(STORAGE_CACHE_KEY, {
+    version: 1,
+    accounts: {
+      'acc-2': { id: 'acc-2', label: '2@example.com', email: '2@example.com', windows: quotas['acc-2'], updatedAt: new Date(nowMs).toISOString(), lastError: null }
+    },
+    extraAccounts: [],
+    credentialAccountIds: ['acc-1', 'acc-2'],
+    accountMeta: {},
+    switchPoolDisabledIds: []
+  })
+  await controller.hydrateFromCache()
+  controller.startPolling()
+  await controller.refresh({ reason: 'startup' })
+  assert.equal(activeId, 'acc-1')
+
+  // Simulate external `agy-quota mode set burst` writing storage.json directly.
+  const stored = structuredClone(storage.get(STORAGE_CACHE_KEY))
+  stored.preBurstAutoSwitchPanelOverride = null
+  stored.autoSwitchPanelOverride = true
+  stored.autoSwitchModeOverride = 'burst'
+  storage.set(STORAGE_CACHE_KEY, stored)
+
+  await controller.syncRosterOnly()
+  const stateAfter = controller.getPublicState()
+  assert.equal(stateAfter.autoSwitchMode, 'burst')
+  assert.equal(stateAfter.effectivePollIntervalMinutes, 2)
+  assert.ok(intervals.some((h) => !h.cleared && h.ms === 2 * 60_000))
+  assert.equal(activeId, 'acc-2', 'live sync into burst mode should immediately hot-switch active 5h=91% account')
+  controller.dispose()
 })

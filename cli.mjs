@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { execFile } from 'node:child_process'
-import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -85,14 +85,16 @@ function resolveOrcaBin(env = process.env) {
   return env?.ORCA_CLI_COMMAND || 'orca'
 }
 
-function runOrcaPluginArgs(exec, env, args, timeout = 8_000) {
+function defaultRestartPlugin(options = {}) {
+  const exec = options.exec ?? execFile
+  const env = options.env ?? process.env
   return new Promise((resolve) => {
     exec(
       resolveOrcaBin(env),
-      args,
+      ['plugin', 'restart', PLUGIN_KEY, '--json'],
       {
-        timeout,
-        maxBuffer: 256 * 1024,
+        timeout: 8_000,
+        maxBuffer: 128 * 1024,
         cwd: tmpdir(),
         env,
         windowsHide: true
@@ -102,31 +104,6 @@ function runOrcaPluginArgs(exec, env, args, timeout = 8_000) {
       }
     )
   })
-}
-
-async function defaultRestartPlugin(options = {}) {
-  const exec = options.exec ?? execFile
-  const env = options.env ?? process.env
-  const restarted = await runOrcaPluginArgs(exec, env, ['plugin', 'restart', PLUGIN_KEY, '--json'], 8_000)
-  if (!restarted) {
-    return false
-  }
-  // `orca plugin restart` stops the worker and leaves it idle until the next command/event.
-  // A background `plugin shot` wakes the worker without showing, raising, or focusing Orca's window.
-  if (options.wake !== false) {
-    const tmpShot = join(tmpdir(), `agy-quota-wake-${process.pid}-${Date.now()}.png`)
-    try {
-      await runOrcaPluginArgs(
-        exec,
-        env,
-        ['plugin', 'shot', PLUGIN_KEY, '--out', tmpShot, '--json'],
-        20_000
-      )
-    } finally {
-      await rm(tmpShot, { force: true }).catch(() => {})
-    }
-  }
-  return true
 }
 
 function sanitizeAccountForOutput(account, nowMs) {
@@ -718,7 +695,8 @@ export async function runAgyQuotaCli(argv, deps = {}) {
     bundle.cache.manualSelectedAt = null
     bundle.cache.manualSelectedBaselineDueAt = null
     await writeJsonAtomic(bundle.storagePath, { ...bundle.rawStorage, [STORAGE_CACHE_KEY]: bundle.cache })
-    const restarted = await (customDeps.restartPlugin ?? defaultRestartPlugin)(customDeps)
+    // Do NOT call `orca plugin restart` here: Orca stops the worker and leaves it idle until the next event.
+    // The running worker reads storage.json every 30s inside syncRosterOnly() and applies mode changes live.
     const ms = resolveModeState(bundle.rawSettings, bundle.cache)
     const payload = {
       ok: true,
@@ -732,14 +710,16 @@ export async function runAgyQuotaCli(argv, deps = {}) {
       autoSwitchEnabled: ms.autoSwitchEnabled,
       strategy: bundle.strategy,
       thresholds: ms.thresholds,
-      restartedPlugin: restarted
+      syncedVia: 'live_storage_watch',
+      appliedWithinSeconds: 30,
+      restartedPlugin: false
     }
     return {
       exitCode: 0,
       payload,
       text: asJson
         ? JSON.stringify(payload, null, 2)
-        : `mode=${ms.mode} (was ${previousMode}) poll=${ms.pollIntervalMinutes}m autoSwitch=${ms.autoSwitchEnabled} thresholds=5h:${ms.thresholds.fiveHourPct}%/weekly:${ms.thresholds.weeklyPct}% restarted=${restarted}`
+        : `mode=${ms.mode} (was ${previousMode}) poll=${ms.pollIntervalMinutes}m autoSwitch=${ms.autoSwitchEnabled} thresholds=5h:${ms.thresholds.fiveHourPct}%/weekly:${ms.thresholds.weeklyPct}% sync=live_watch(<=30s)`
     }
   }
 
