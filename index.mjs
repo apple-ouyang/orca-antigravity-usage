@@ -94,6 +94,12 @@ const PROXY_PRESENT_KEYS = ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_prox
 const SIGNED_OUT_PATTERN =
   /invalid_grant|not logged into antigravity|not logged in|not signed in|not authenticated|run agy login|sign in with `?agy`?|authentication required/i
 const MAX_UNUSABLE_SWITCH_HOPS = 8
+const EXPLICIT_TOKEN_REVOCATION_PATTERN =
+  /invalid_grant|token\s+has\s+been\s+(?:expired\s+or\s+)?revoked|refresh\s+token.*(?:invalid|revoked|expired)/i
+
+function isExplicitTokenRevocation(message) {
+  return EXPLICIT_TOKEN_REVOCATION_PATTERN.test(String(message ?? ''))
+}
 const DEFAULT_AUTO_SWITCH_PINGPONG_MS = 30 * 60_000
 
 /** Login is dead when agy reports signed out or Google rejects the refresh token. Quota exhaustion is not this. */
@@ -3012,12 +3018,41 @@ export function createAgyQuotaController(orca, options = {}) {
           )
         }
       } else {
-        const quota = await fetchQuota()
+        let quota = null
+        let sandboxRecovered = false
+        try {
+          quota = await fetchQuota()
+        } catch (nativeError) {
+          const nativeKind = typeof nativeError?.kind === 'string' ? nativeError.kind : ''
+          const nativeMsg = nativeError instanceof Error ? nativeError.message : ''
+          if (nativeKind === 'signed_out' && !isExplicitTokenRevocation(nativeMsg)) {
+            let sandbox = null
+            try {
+              sandbox = await tryRefreshActiveInSandbox(active)
+            } catch {
+              sandbox = null
+            }
+            if (disposed) {
+              return getPublicState()
+            }
+            if (sandbox && sandbox.windows.length > 0) {
+              windows = sandbox.windows
+              sandboxRecovered = true
+              orca.log(
+                `[agy-usage-status] native agy reported signed_out while sandbox succeeded (likely locked keychain); kept active account (${active.id.slice(0, 8)})`
+              )
+            } else {
+              throw nativeError
+            }
+          } else {
+            throw nativeError
+          }
+        }
         if (disposed) {
           return getPublicState()
         }
-        let nativeVerified = true
-        if (hasSavedOrcaAccounts && rosterBeforeLive) {
+        let nativeVerified = !sandboxRecovered
+        if (!sandboxRecovered && hasSavedOrcaAccounts && rosterBeforeLive) {
           let rosterAfter = null
           try {
             await loadHostRoster()
@@ -3848,6 +3883,58 @@ export function createAgyQuotaController(orca, options = {}) {
             : noQuota
               ? 'no_quota'
               : 'signed_out'
+    const isGenericSignedOut = kind === 'signed_out' && !isExplicitTokenRevocation(state.lastError?.message)
+    const genericSignedOutChain = isGenericSignedOut
+      ? [...new Set([...(Array.isArray(opts.consecutiveGenericSignedOutIds) ? opts.consecutiveGenericSignedOutIds : []), failedTarget.id])]
+      : []
+    if (isGenericSignedOut && genericSignedOutChain.length >= 2) {
+      for (const id of genericSignedOutChain) {
+        if (cache.accounts[id]?.lastError?.kind === 'signed_out') {
+          cache.accounts[id].lastError = null
+        }
+      }
+      const restoreId =
+        typeof opts.originAccountId === 'string' && opts.originAccountId.trim().length > 0 ? opts.originAccountId : null
+      if (restoreId && restoreId !== failedTarget.id) {
+        try {
+          await selectOrcaAccount(restoreId)
+          try {
+            await loadHostRoster()
+          } catch {
+            lastRoster = {
+              ...lastRoster,
+              activeAccountId: restoreId,
+              selectedAccountId: restoreId,
+              accounts: (lastRoster.accounts ?? []).map((row) => ({ ...row, active: row.id === restoreId }))
+            }
+          }
+        } catch {
+          // Best-effort restore when keychain/daemon is transiently unavailable.
+        }
+      }
+      const restoredId = restoreId ?? failedTarget.id
+      const restoredCached = cache.accounts[restoredId] ?? null
+      state.windows = restoredCached?.windows ? restoredCached.windows.map((window) => ({ ...window })) : null
+      state.updatedAt = restoredCached?.updatedAt ?? null
+      state.status = state.windows ? 'stale' : 'error'
+      state.lastError = {
+        kind: 'keychain_locked',
+        message: '连续多个账号报 agy 未登录（疑似系统锁屏或钥匙串暂时不可读），已中止自动切号并保留账号状态，解锁后刷新即可恢复'
+      }
+      recentAutoSwitchFromIds.clear()
+      await persistCache()
+      rebuildAccounts()
+      await syncStatusBar()
+      postStateToPanels()
+      orca.log(
+        `[agy-usage-status] keychain circuit breaker tripped (${genericSignedOutChain.length} consecutive generic signed_out); rolled back and halted switch`
+      )
+      await notifyAccountSwitch(
+        'Antigravity 钥匙串暂时不可读',
+        '连续多个账号报未登录（疑似锁屏或钥匙串受限），已中止切号并保留原账号状态，解锁后点刷新即可恢复'
+      )
+      return getPublicState()
+    }
     if (exhaustedQuotaPct === null) {
       const message = tos
         ? '账号因违反服务条款已停用，已跳过'
@@ -3937,6 +4024,8 @@ export function createAgyQuotaController(orca, options = {}) {
       exhaustedQuotaPct: null,
       exhaustedGeminiPct: null,
       maxUsedPct: nextMaxUsedPct,
+      originAccountId: opts.originAccountId ?? failedTarget.id,
+      consecutiveGenericSignedOutIds: genericSignedOutChain,
       hop,
       excludeAccountIds: [...excluded],
       skipRefresh: false,
@@ -4094,7 +4183,9 @@ export function createAgyQuotaController(orca, options = {}) {
       maxUsedPct: config.autoSwitchThresholdPercent,
       allowUnread: opts.allowUnread !== false,
       requireQuota: true,
-      requireGeminiQuota: strategy === 'gemini'
+      requireGeminiQuota: strategy === 'gemini',
+      originAccountId: active?.id ?? null,
+      consecutiveGenericSignedOutIds: []
     })
   }
 
@@ -4363,6 +4454,8 @@ export function createAgyQuotaController(orca, options = {}) {
     orca.log(
       `[agy-usage-status] auto-switching account (${best.candidate.id.slice(0, 8)}, strategy=${strategy}, trigger=${triggerLabel})`
     )
+    const initialGenericSignedOutIds =
+      forcedReason === 'signed-out' && active?.id && !isExplicitTokenRevocation(triggerErrorMessage) ? [active.id] : []
     const result = await selectAccount(best.candidate.id, {
       reason: 'auto-switch',
       strategy,
@@ -4371,6 +4464,8 @@ export function createAgyQuotaController(orca, options = {}) {
       allowUnread: false,
       requireQuota: true,
       requireGeminiQuota: strategy === 'gemini',
+      originAccountId: active?.id ?? null,
+      consecutiveGenericSignedOutIds: initialGenericSignedOutIds,
       excludeAccountIds: [...recentAutoSwitchFromIds.keys()]
     })
     const landed = result.accounts?.find((account) => account.active) ?? null
