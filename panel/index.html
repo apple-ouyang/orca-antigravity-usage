@@ -904,6 +904,14 @@
       </button>
 
       <div id="auto-settings-panel" class="auto-settings-panel" hidden>
+        <div id="auto-switch-mode-row" class="auto-sub-row">
+          <label id="auto-switch-mode-label" class="auto-sub-label" for="auto-switch-mode-select">Run mode</label>
+          <select id="auto-switch-mode-select" class="strategy-select" aria-label="Auto-switch run mode">
+            <option value="normal">Normal (15m · 98%)</option>
+            <option value="burst">Burst (2m · 5h 90% / Wk 95%)</option>
+          </select>
+        </div>
+
         <div id="auto-switch-row" class="auto-switch-row">
           <div id="auto-switch-control" class="switch-control">
             <label class="switch-label" for="auto-switch-toggle">
@@ -1085,6 +1093,9 @@
         var elAutoSettingsTitle = document.getElementById('auto-settings-title')
         var elAutoSettingsSummary = document.getElementById('auto-settings-summary')
         var elAutoSettingsPanel = document.getElementById('auto-settings-panel')
+        var elAutoSwitchModeRow = document.getElementById('auto-switch-mode-row')
+        var elAutoSwitchModeLabel = document.getElementById('auto-switch-mode-label')
+        var elAutoSwitchModeSelect = document.getElementById('auto-switch-mode-select')
         var elStrategySelect = document.getElementById('strategy-select')
         var elAutoSwitchControl = document.getElementById('auto-switch-control')
         var elAutoSwitchLabel = document.getElementById('auto-switch-label')
@@ -1668,6 +1679,25 @@
           var localSwitching = pendingSwitch.followActive === true
           var batchOrSwitchBusy = syncing.running === true || switchingAccountId !== null || localSwitching
           var globalBusy = busy || batchOrSwitchBusy
+          var autoSwitchMode = state && state.autoSwitchMode === 'burst' ? 'burst' : 'normal'
+          var normalPollMin =
+            state && typeof state.pollIntervalMinutes === 'number' && Number.isFinite(state.pollIntervalMinutes)
+              ? state.pollIntervalMinutes
+              : 15
+          var burstPollMin =
+            state && typeof state.burstPollIntervalMinutes === 'number' && Number.isFinite(state.burstPollIntervalMinutes)
+              ? state.burstPollIntervalMinutes
+              : 2
+          var effectivePollMin =
+            state && typeof state.effectivePollIntervalMinutes === 'number' && Number.isFinite(state.effectivePollIntervalMinutes)
+              ? state.effectivePollIntervalMinutes
+              : autoSwitchMode === 'burst'
+                ? burstPollMin
+                : normalPollMin
+          var burstFiveHourPct =
+            state && typeof state.burstFiveHourThresholdPercent === 'number' ? state.burstFiveHourThresholdPercent : 90
+          var burstWeeklyPct =
+            state && typeof state.burstWeeklyThresholdPercent === 'number' ? state.burstWeeklyThresholdPercent : 95
           var autoSwitchEnabled = state && state.autoSwitchEnabled === true
           var autoSwitchStrategy =
             state && (state.autoSwitchStrategy === 'opus' || state.autoSwitchStrategy === 'either')
@@ -1675,6 +1705,12 @@
               : 'gemini'
           var autoSwitchThreshold =
             state && typeof state.autoSwitchThresholdPercent === 'number' ? state.autoSwitchThresholdPercent : 98
+          var thresholdLabel =
+            autoSwitchMode === 'burst'
+              ? zh
+                ? '5h ' + burstFiveHourPct + '% / 周 ' + burstWeeklyPct + '%'
+                : '5h ' + burstFiveHourPct + '% / Wk ' + burstWeeklyPct + '%'
+              : autoSwitchThreshold + '%'
 
           var uncapturedOrcaCount = 0
           for (var u = 0; u < accounts.length; u += 1) {
@@ -1741,18 +1777,18 @@
           }
           var autoSwitchShortTip = zh
             ? '自动切号（阈值 ' +
-              autoSwitchThreshold +
-              '%）：按所选策略在额度耗尽或账号异常时自动切到备用号。点击 ? 查看 3 种策略详解。'
+              thresholdLabel +
+              '）：按所选策略在额度达到阈值或账号异常时自动切到备用号。点击 ? 查看 3 种策略详解。'
             : 'Auto-switch (threshold ' +
-              autoSwitchThreshold +
-              '%): automatically switches to a healthy pooled account on exhaustion or block. Click ? for all 3 strategies.'
+              thresholdLabel +
+              '): automatically switches to a healthy pooled account on threshold breach or block. Click ? for all 3 strategies.'
           var autoSwitchSummary = zh
             ? '触发条件：① 当前号达到 ' +
-              autoSwitchThreshold +
-              '% 或异常时自动救场；② 全局重置、当前号自己重置跳到下周、或池里出现截止早至少 2 小时且余量 ≥ 10% 的健康号时，主动切去先把快重置/快到期（含 2 天宽限期、自动续订除外）的额度烧满：'
+              thresholdLabel +
+              ' 或异常时自动救场；② 全局重置、当前号自己重置跳到下周、或池里出现截止早至少 2 小时且余量 ≥ 10% 的健康号时，主动切去先把快重置/快到期（含 2 天宽限期、自动续订除外）的额度烧满：'
             : 'Triggers on (1) active account >= ' +
-              autoSwitchThreshold +
-              '% used or blocked, or (2) proactive Earliest-Deadline-First rotation after global/cycle resets when a healthy pooled account (5h < 90%, >= 10% left) resets or expires (+2d grace, auto-renew exempt) at least 2h sooner:'
+              thresholdLabel +
+              ' or blocked, or (2) proactive Earliest-Deadline-First rotation after global/cycle resets when a healthy pooled account (5h < 90%, >= 10% left) resets or expires (+2d grace, auto-renew exempt) at least 2h sooner:'
           var autoSwitchBullets = zh
             ? [
                 ['仅 Gemini（默认）', '仅看 Gemini 5h/周额度，Claude/GPT 用完不切；按最早重置/到期顺序先烧满快截止的号。'],
@@ -1766,6 +1802,32 @@
                 ['Gemini / Opus', 'Switches when either bucket hits threshold; prioritizes whichever bucket has the earliest deadline.'],
                 ['Manual hold & pool', 'Manual switches pause proactive EDF for the hold window (default 2h, adjustable or cancellable anytime) while keeping exhaustion, error, rollover, and global-reset switches active.']
               ]
+
+          if (elAutoSwitchModeRow && elAutoSwitchModeLabel && elAutoSwitchModeSelect) {
+            setTextIfChanged(elAutoSwitchModeLabel, zh ? '运行模式' : 'Run mode')
+            var modeLabels = zh
+              ? {
+                  normal: '常规（' + normalPollMin + 'm · ' + autoSwitchThreshold + '%）',
+                  burst: '并发（' + burstPollMin + 'm · 5h ' + burstFiveHourPct + '% / 周 ' + burstWeeklyPct + '%）'
+                }
+              : {
+                  normal: 'Normal (' + normalPollMin + 'm · ' + autoSwitchThreshold + '%)',
+                  burst: 'Burst (' + burstPollMin + 'm · 5h ' + burstFiveHourPct + '% / Wk ' + burstWeeklyPct + '%)'
+                }
+            if (elAutoSwitchModeSelect.options) {
+              for (var bmIdx = 0; bmIdx < elAutoSwitchModeSelect.options.length; bmIdx += 1) {
+                var bmOpt = elAutoSwitchModeSelect.options[bmIdx]
+                if (bmOpt && modeLabels[bmOpt.value]) {
+                  bmOpt.textContent = modeLabels[bmOpt.value]
+                }
+              }
+            }
+            elAutoSwitchModeSelect.value = autoSwitchMode
+            elAutoSwitchModeSelect.disabled = globalBusy
+            elAutoSwitchModeSelect.title = zh
+              ? '并发模式：仅高频单刷当前账号（默认 ' + burstPollMin + 'm），达到 5h ' + burstFiveHourPct + '% 或周 ' + burstWeeklyPct + '% 立即热切备用号。'
+              : 'Burst mode: polls active account only every ' + burstPollMin + 'm and hot-switches at 5h ' + burstFiveHourPct + '% or weekly ' + burstWeeklyPct + '%.'
+          }
 
           if (elAutoSwitchLabel) {
             setTextIfChanged(elAutoSwitchLabel, zh ? '自动切号' : 'Auto-switch')
@@ -1869,8 +1931,8 @@
                   var untilClock = formatLocalTime(manualHold.untilAt, currentMs)
                   var holdDurLabel = formatHoldDurationLabel(manualHoldMinutes, zh)
                   var holdMsg = zh
-                    ? '由于手动切号（' + holdDurLabel + ' 保护），剩 ' + remText + '（' + untilClock + ' 前）不会主动换号（用满 ' + autoSwitchThreshold + '%/报错/重置仍切）'
-                    : 'Manual switch hold (' + holdDurLabel + '): ' + remText + ' left (until ' + untilClock + ', exhaustion/error/reset still switches)'
+                    ? '由于手动切号（' + holdDurLabel + ' 保护），剩 ' + remText + '（' + untilClock + ' 前）不会主动换号（达 ' + thresholdLabel + '/报错/重置仍切）'
+                    : 'Manual switch hold (' + holdDurLabel + '): ' + remText + ' left (until ' + untilClock + ', ' + thresholdLabel + '/error/reset still switches)'
                   setTextIfChanged(elManualHoldStatusText, holdMsg)
                   if (elManualHoldBannerText) {
                     var bannerSuffix =
@@ -1903,8 +1965,8 @@
                       : 'Next auto-switch: ' + nextName + ' · in ' + planIn + ' (at ' + planClock + ' when hold ends), or click Cancel hold'
                   } else if (switchPlan.whenKind === 'after_active_reset' && hasFuturePlan) {
                     nextMsg = zh
-                      ? '下一个自动切号：' + nextName + ' · 预计 ' + planIn + '后（' + planClock + ' 当前号重置时）或用满 ' + autoSwitchThreshold + '% 时自动切'
-                      : 'Next auto-switch: ' + nextName + ' · in ' + planIn + ' (at ' + planClock + ' on reset) or at ' + autoSwitchThreshold + '%'
+                      ? '下一个自动切号：' + nextName + ' · 预计 ' + planIn + '后（' + planClock + ' 当前号重置时）或达 ' + thresholdLabel + ' 时自动切'
+                      : 'Next auto-switch: ' + nextName + ' · in ' + planIn + ' (at ' + planClock + ' on reset) or at ' + thresholdLabel
                   } else if (switchPlan.whenKind === 'after_cooldown' && hasFuturePlan) {
                     nextMsg = zh
                       ? '下一个自动切号：' + nextName + ' · 冷却结束后（' + planClock + '）自动切'
@@ -1915,8 +1977,8 @@
                       : 'Next auto-switch: ' + nextName + ' · ' + (hasFuturePlan ? 'at next check (' + planClock + ')' : 'on next check')
                   } else {
                     nextMsg = zh
-                      ? '下一个自动切号：' + nextName + ' · 当前号用满 ' + autoSwitchThreshold + '% 或异常时自动切'
-                      : 'Next auto-switch: ' + nextName + ' · when active reaches ' + autoSwitchThreshold + '% or errors'
+                      ? '下一个自动切号：' + nextName + ' · 当前号达 ' + thresholdLabel + ' 或异常时自动切'
+                      : 'Next auto-switch: ' + nextName + ' · when active reaches ' + thresholdLabel + ' or errors'
                   }
                 }
                 setTextIfChanged(elNextSwitchPlanText, nextMsg)
@@ -1935,7 +1997,9 @@
             elAutoSettingsPanel.hidden = !autoSettingsOpen
             setTextIfChanged(elAutoSettingsTitle, zh ? '自动化设置' : 'Automation')
             var summaryParts = []
-            if (autoSwitchEnabled) {
+            if (autoSwitchMode === 'burst') {
+              summaryParts.push(zh ? '并发 · ' + effectivePollMin + 'm' : 'Burst · ' + effectivePollMin + 'm')
+            } else if (autoSwitchEnabled) {
               summaryParts.push(manualHoldActiveNow ? (zh ? '切号（保护中）' : 'Switch (held)') : zh ? '切号' : 'Switch')
             }
             if (wakeupOn) summaryParts.push(zh ? '唤醒' : 'Wake-up')
@@ -2837,6 +2901,11 @@
             var target = pendingPinEmail
             pendingPinEmail = null
             void runAction('omp.pin', { email: target }, 30000)
+          })
+        }
+        if (elAutoSwitchModeSelect) {
+          elAutoSwitchModeSelect.addEventListener('change', function () {
+            void runAction('autoSwitch.setMode', { mode: elAutoSwitchModeSelect.value }, 25000)
           })
         }
         if (elStrategySelect) {

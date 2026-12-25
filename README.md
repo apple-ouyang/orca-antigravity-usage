@@ -54,6 +54,10 @@ Configure under **Settings → Plugins → Antigravity Usage**:
 | `autoSwitchEnabled` | `false` | Optional. Disabled by default (Orca supports native auto-switching). Turn on in plugin settings only if you want this plugin to automatically switch accounts when monitored usage reaches `autoSwitchThresholdPercent`. |
 | `autoSwitchStrategy` | `gemini` | Quota strategy for auto-switch and `switchNext`: `gemini` (Gemini quota only, default), `opus` (switch when Opus / Claude/GPT quota is exhausted), or `either` (either Gemini or Opus exhausted). Also switchable directly from the sidebar panel dropdown when auto-switch is enabled. |
 | `autoSwitchThresholdPercent` | `98` | Used-percentage threshold (`80`–`100`) on monitored windows that triggers auto-switch. |
+| `autoSwitchMode` | `normal` | Run mode: `normal` (uses `pollIntervalMinutes` and `autoSwitchThresholdPercent`) or `burst` (auto-enables auto-switch, polls active account only every `burstPollIntervalMinutes`, and hot-switches at `burstFiveHourThresholdPercent` / `burstWeeklyThresholdPercent`). |
+| `burstPollIntervalMinutes` | `2` | Active-account-only polling interval (`1`–`15` minutes) while in `burst` mode. Non-active accounts are never polled in the background. |
+| `burstFiveHourThresholdPercent` | `90` | 5-hour used-percentage threshold (`50`–`100`) in `burst` mode (default 90%, leaving 10% headroom for in-flight runs). |
+| `burstWeeklyThresholdPercent` | `95` | Weekly used-percentage threshold (`50`–`100`) in `burst` mode (default 95%, leaving 5% headroom for in-flight runs). |
 | `autoSwitchManualHoldMinutes` | `120` | Minutes (`0`–`1440`, default 2 hours; also adjustable inside the sidebar's Automation panel) to pause proactive EDF switching after a manual switch. Exhaustion, errors, cycle rollover, or global resets still switch immediately, and you can cancel the hold with one click. |
 | `globalResetFeedEnabled` | `true` | Automatically watch the global Gemini reset RSS feed and locally clear older cached Gemini windows on new global resets (Claude/GPT windows are never modified). |
 | `globalResetFeedUrl` | `https://resetgemini.com/rss.xml` | Public HTTPS RSS 2.0 feed listing global Antigravity Gemini quota resets. |
@@ -88,6 +92,8 @@ node cli.mjs status [--live] [--json]
 node cli.mjs reset-check [--dry-run] [--json]
 node cli.mjs switch-next [--max-used 98] [--allow-unread] [--refresh] [--dry-run] [--json]
 node cli.mjs switch <account-id|email|label> [--refresh] [--dry-run] [--json]
+node cli.mjs mode [status] [--json]
+node cli.mjs mode set <normal|burst> [--json]
 node cli.mjs refresh [--json]
 ```
 

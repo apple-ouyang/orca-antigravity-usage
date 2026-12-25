@@ -6,14 +6,20 @@ import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { selectOrcaAntigravityAccount } from './credentials.mjs'
 import {
+  DEFAULT_AUTO_SWITCH_MODE,
   DEFAULT_AUTO_SWITCH_THRESHOLD_PERCENT,
+  DEFAULT_BURST_FIVE_HOUR_THRESHOLD_PERCENT,
+  DEFAULT_BURST_POLL_INTERVAL_MINUTES,
+  DEFAULT_BURST_WEEKLY_THRESHOLD_PERCENT,
   DEFAULT_GLOBAL_RESET_FEED_URL,
   applyGlobalGeminiResetToCache,
   computeGeminiUsageSummary,
   computeStrategyUsageSummary,
+  evaluateWindowThresholds,
   fetchResetFeedText,
   isSafeResetFeedUrl,
   latestResetEventFromRss,
+  normalizeAutoSwitchMode,
   normalizeAutoSwitchStrategy,
   selectBestSwitchCandidate
 } from './global-reset.mjs'
@@ -129,6 +135,59 @@ function sanitizeAccountForOutput(account, nowMs) {
   }
 }
 
+function resolveModeState(rawSettings, cache) {
+  const normalPollMinutes =
+    typeof rawSettings.pollIntervalMinutes === 'number' && Number.isFinite(rawSettings.pollIntervalMinutes)
+      ? Math.min(120, Math.max(5, Math.round(rawSettings.pollIntervalMinutes)))
+      : 15
+  const burstPollMinutes =
+    typeof rawSettings.burstPollIntervalMinutes === 'number' && Number.isFinite(rawSettings.burstPollIntervalMinutes)
+      ? Math.min(15, Math.max(1, Math.round(rawSettings.burstPollIntervalMinutes)))
+      : DEFAULT_BURST_POLL_INTERVAL_MINUTES
+  const normalThresholdPct =
+    typeof rawSettings.autoSwitchThresholdPercent === 'number' &&
+    Number.isFinite(rawSettings.autoSwitchThresholdPercent)
+      ? Math.min(100, Math.max(80, Math.round(rawSettings.autoSwitchThresholdPercent)))
+      : DEFAULT_AUTO_SWITCH_THRESHOLD_PERCENT
+  const burstFiveHourPct =
+    typeof rawSettings.burstFiveHourThresholdPercent === 'number' &&
+    Number.isFinite(rawSettings.burstFiveHourThresholdPercent)
+      ? Math.min(100, Math.max(50, Math.round(rawSettings.burstFiveHourThresholdPercent)))
+      : DEFAULT_BURST_FIVE_HOUR_THRESHOLD_PERCENT
+  const burstWeeklyPct =
+    typeof rawSettings.burstWeeklyThresholdPercent === 'number' &&
+    Number.isFinite(rawSettings.burstWeeklyThresholdPercent)
+      ? Math.min(100, Math.max(50, Math.round(rawSettings.burstWeeklyThresholdPercent)))
+      : DEFAULT_BURST_WEEKLY_THRESHOLD_PERCENT
+  const mode = normalizeAutoSwitchMode(cache.autoSwitchModeOverride ?? rawSettings.autoSwitchMode ?? DEFAULT_AUTO_SWITCH_MODE)
+  const autoSwitchEnabled =
+    typeof cache.autoSwitchPanelOverride === 'boolean'
+      ? cache.autoSwitchPanelOverride
+      : mode === 'burst'
+        ? true
+        : rawSettings.autoSwitchEnabled === true
+  const pollIntervalMinutes = mode === 'burst' ? burstPollMinutes : normalPollMinutes
+  const fiveHourPct = mode === 'burst' ? burstFiveHourPct : normalThresholdPct
+  const weeklyPct = mode === 'burst' ? burstWeeklyPct : normalThresholdPct
+  const maxUsedPct = mode === 'burst' ? Math.max(burstFiveHourPct, burstWeeklyPct) : normalThresholdPct
+  return {
+    mode,
+    autoSwitchEnabled,
+    pollIntervalMinutes,
+    normalPollMinutes,
+    burstPollMinutes,
+    normalThresholdPct,
+    burstFiveHourPct,
+    burstWeeklyPct,
+    thresholds: {
+      fiveHourPct,
+      weeklyPct,
+      maxUsedPct,
+      normalThresholdPct
+    }
+  }
+}
+
 async function loadStateBundle(deps = {}) {
   const dataDir = resolvePluginDataDir(deps)
   const settingsPath = join(dataDir, 'settings.json')
@@ -152,11 +211,8 @@ async function loadStateBundle(deps = {}) {
       ledger = null
     }
   }
-  const thresholdPct =
-    typeof rawSettings.autoSwitchThresholdPercent === 'number' &&
-    Number.isFinite(rawSettings.autoSwitchThresholdPercent)
-      ? Math.min(100, Math.max(80, Math.round(rawSettings.autoSwitchThresholdPercent)))
-      : DEFAULT_AUTO_SWITCH_THRESHOLD_PERCENT
+  const modeState = resolveModeState(rawSettings, cache)
+  const thresholdPct = modeState.thresholds.maxUsedPct
   const strategy = normalizeAutoSwitchStrategy(cache.autoSwitchStrategyOverride ?? rawSettings.autoSwitchStrategy)
   const feedUrl =
     typeof rawSettings.globalResetFeedUrl === 'string' && isSafeResetFeedUrl(rawSettings.globalResetFeedUrl)
@@ -184,6 +240,7 @@ async function loadStateBundle(deps = {}) {
     roster,
     ledger,
     thresholdPct,
+    modeState,
     strategy,
     feedUrl,
     pausedAccountIds
@@ -196,7 +253,10 @@ function buildAccountsView(bundle, activeWindows, options = {}) {
   const cachedActive = activeId ? bundle.cache.accounts[activeId] : null
   const windows = activeWindows ?? cachedActive?.windows ?? null
   const activeUpdatedAt = options.activeUpdatedAt ?? (activeWindows ? new Date(nowMs).toISOString() : cachedActive?.updatedAt ?? null)
-  const thresholdPct = options.maxUsedPct ?? bundle.thresholdPct
+  const explicitMaxUsed = typeof options.maxUsedPct === 'number' && Number.isFinite(options.maxUsedPct)
+  const thresholdPct = explicitMaxUsed ? options.maxUsedPct : bundle.thresholdPct
+  const fiveHourMaxUsedPct = explicitMaxUsed ? options.maxUsedPct : bundle.modeState?.thresholds?.fiveHourPct ?? thresholdPct
+  const weeklyMaxUsedPct = explicitMaxUsed ? options.maxUsedPct : bundle.modeState?.thresholds?.weeklyPct ?? thresholdPct
   const strategy = normalizeAutoSwitchStrategy(options.strategy ?? bundle.strategy)
   const rows = mergeAccountsWithCache(bundle.roster, windows, {
     cache: bundle.cache,
@@ -206,6 +266,8 @@ function buildAccountsView(bundle, activeWindows, options = {}) {
     activeStatus: windows ? 'ok' : cachedActive ? 'cached' : 'idle',
     activeError: options.activeError ?? cachedActive?.lastError ?? null,
     maxUsedPct: thresholdPct,
+    fiveHourMaxUsedPct,
+    weeklyMaxUsedPct,
     strategy,
     nowMs
   })
@@ -214,6 +276,8 @@ function buildAccountsView(bundle, activeWindows, options = {}) {
   const best = selectBestSwitchCandidate(rows, {
     nowMs,
     maxUsedPct: thresholdPct,
+    fiveHourMaxUsedPct,
+    weeklyMaxUsedPct,
     strategy,
     allowUnread: options.allowUnread === true,
     currentAccountId: activeRow?.id ?? null
@@ -224,6 +288,8 @@ function buildAccountsView(bundle, activeWindows, options = {}) {
     activeSummary,
     best,
     thresholdPct,
+    fiveHourMaxUsedPct,
+    weeklyMaxUsedPct,
     strategy
   }
 }
@@ -353,7 +419,9 @@ function usageText() {
     '  refresh [--json]',
     '  reset-check [--dry-run] [--json]',
     '  switch-next [--max-used <pct>] [--allow-unread] [--no-reset-check] [--refresh] [--dry-run] [--json]',
-    '  switch <id|email|label> [--refresh] [--dry-run] [--json]'
+    '  switch <id|email|label> [--refresh] [--dry-run] [--json]',
+    '  mode [status] [--json]',
+    '  mode set <normal|burst> [--json]'
   ].join('\n')
 }
 
@@ -523,6 +591,8 @@ async function switchUntilLoginWorks({
     const best = selectBestSwitchCandidate(rows, {
       nowMs,
       maxUsedPct: thresholdPct,
+      fiveHourMaxUsedPct: maxUsedPct !== undefined ? thresholdPct : bundle.modeState?.thresholds?.fiveHourPct ?? thresholdPct,
+      weeklyMaxUsedPct: maxUsedPct !== undefined ? thresholdPct : bundle.modeState?.thresholds?.weeklyPct ?? thresholdPct,
       strategy: bundle.strategy,
       allowUnread,
       excludeAccountIds: [...excluded],
@@ -572,6 +642,84 @@ export async function runAgyQuotaCli(argv, deps = {}) {
 
   const bundle = await loadStateBundle(customDeps)
 
+  if (command === 'mode') {
+    const sub = args[0]?.trim().toLowerCase() ?? 'status'
+    const isStatus = sub === 'status' || sub === 'get'
+    const rawTarget = sub === 'set' ? args[1] : isStatus ? null : args[0]
+    if (isStatus) {
+      const ms = bundle.modeState
+      const payload = {
+        ok: true,
+        command: 'mode',
+        action: 'status',
+        mode: ms.mode,
+        pollIntervalMinutes: ms.pollIntervalMinutes,
+        normalPollIntervalMinutes: ms.normalPollMinutes,
+        burstPollIntervalMinutes: ms.burstPollMinutes,
+        autoSwitchEnabled: ms.autoSwitchEnabled,
+        strategy: bundle.strategy,
+        thresholds: ms.thresholds
+      }
+      return {
+        exitCode: 0,
+        payload,
+        text: asJson
+          ? JSON.stringify(payload, null, 2)
+          : `mode=${ms.mode} poll=${ms.pollIntervalMinutes}m autoSwitch=${ms.autoSwitchEnabled} strategy=${bundle.strategy} thresholds=5h:${ms.thresholds.fiveHourPct}%/weekly:${ms.thresholds.weeklyPct}%`
+      }
+    }
+    const normalizedInput = typeof rawTarget === 'string' ? rawTarget.trim().toLowerCase() : ''
+    const validTargets = new Set(['normal', 'default', 'burst', 'concurrent', 'concurrency', 'full_burst'])
+    if (!validTargets.has(normalizedInput)) {
+      return {
+        exitCode: 1,
+        payload: {
+          ok: false,
+          command: 'mode',
+          error: 'invalid_mode',
+          message: `Invalid mode: ${rawTarget ?? ''}. Use 'normal' or 'burst'.`
+        }
+      }
+    }
+    const previousMode = bundle.modeState.mode
+    const nextMode = normalizeAutoSwitchMode(normalizedInput)
+    if (nextMode === 'burst' && previousMode !== 'burst') {
+      bundle.cache.preBurstAutoSwitchPanelOverride = bundle.cache.autoSwitchPanelOverride
+      bundle.cache.autoSwitchPanelOverride = true
+    } else if (nextMode === 'normal' && previousMode === 'burst') {
+      bundle.cache.autoSwitchPanelOverride = bundle.cache.preBurstAutoSwitchPanelOverride ?? null
+      bundle.cache.preBurstAutoSwitchPanelOverride = null
+    }
+    bundle.cache.autoSwitchModeOverride = nextMode
+    bundle.cache.manualSelectedAccountId = null
+    bundle.cache.manualSelectedAt = null
+    bundle.cache.manualSelectedBaselineDueAt = null
+    await writeJsonAtomic(bundle.storagePath, { ...bundle.rawStorage, [STORAGE_CACHE_KEY]: bundle.cache })
+    const restarted = await (customDeps.restartPlugin ?? defaultRestartPlugin)(customDeps)
+    const ms = resolveModeState(bundle.rawSettings, bundle.cache)
+    const payload = {
+      ok: true,
+      command: 'mode',
+      action: 'set',
+      mode: ms.mode,
+      previousMode,
+      pollIntervalMinutes: ms.pollIntervalMinutes,
+      normalPollIntervalMinutes: ms.normalPollMinutes,
+      burstPollIntervalMinutes: ms.burstPollMinutes,
+      autoSwitchEnabled: ms.autoSwitchEnabled,
+      strategy: bundle.strategy,
+      thresholds: ms.thresholds,
+      restartedPlugin: restarted
+    }
+    return {
+      exitCode: 0,
+      payload,
+      text: asJson
+        ? JSON.stringify(payload, null, 2)
+        : `mode=${ms.mode} (was ${previousMode}) poll=${ms.pollIntervalMinutes}m autoSwitch=${ms.autoSwitchEnabled} thresholds=5h:${ms.thresholds.fiveHourPct}%/weekly:${ms.thresholds.weeklyPct}% restarted=${restarted}`
+    }
+  }
+
   if (command === 'status') {
     let liveResult = null
     if (flags.live === true) {
@@ -585,13 +733,38 @@ export async function runAgyQuotaCli(argv, deps = {}) {
       maxUsedPct,
       allowUnread: flags['allow-unread'] === true
     })
-    const activeExhausted =
-      view.activeSummary?.hasGemini === true && view.activeSummary.maxUsedPct >= view.thresholdPct
+    const activeEval = view.activeRow
+      ? evaluateWindowThresholds(view.activeRow.windows, view.strategy, {
+          fiveHourThresholdPct: view.fiveHourMaxUsedPct,
+          weeklyThresholdPct: view.weeklyMaxUsedPct,
+          nowMs,
+          isCached: liveResult === null
+        })
+      : null
+    const activeExhausted = activeEval?.triggered === true
     const payload = {
       ok: true,
       command: 'status',
+      mode: bundle.modeState.mode,
+      pollIntervalMinutes: bundle.modeState.pollIntervalMinutes,
+      autoSwitchEnabled: bundle.modeState.autoSwitchEnabled,
+      strategy: view.strategy,
       thresholdPct: view.thresholdPct,
+      thresholds: {
+        fiveHourPct: view.fiveHourMaxUsedPct,
+        weeklyPct: view.weeklyMaxUsedPct,
+        maxUsedPct: view.thresholdPct,
+        normalThresholdPct: bundle.modeState.normalThresholdPct
+      },
       activeExhausted,
+      activeTrigger: activeEval?.triggered
+        ? {
+            bucket: activeEval.triggerBucket,
+            window: activeEval.triggerWindow,
+            usedPct: activeEval.triggerUsedPct,
+            thresholdPct: activeEval.triggerThresholdPct
+          }
+        : null,
       activeAccount: sanitizeAccountForOutput(view.activeRow, nowMs),
       recommendedSwitch: view.best.candidate
         ? {
@@ -803,8 +976,11 @@ export async function runAgyQuotaCli(argv, deps = {}) {
 function formatStatusText(payload) {
   const lines = []
   const active = payload.activeAccount
+  const modeLabel = payload.mode === 'burst'
+    ? `burst (${payload.pollIntervalMinutes}m, 5h>=${payload.thresholds?.fiveHourPct ?? 90}% / wk>=${payload.thresholds?.weeklyPct ?? 95}%)`
+    : `normal (${payload.pollIntervalMinutes ?? 15}m, ${payload.thresholdPct}%)`
   lines.push(
-    `Active: ${active?.email ?? active?.id ?? 'none'} (Gemini max=${active?.gemini?.maxUsedPct ?? '?'}%, plan=${active?.plan ?? '?'})`
+    `Active: ${active?.email ?? active?.id ?? 'none'} (Gemini max=${active?.gemini?.maxUsedPct ?? '?'}%, plan=${active?.plan ?? '?'}, mode=${modeLabel})`
   )
   lines.push(
     `Recommended next: ${payload.recommendedSwitch?.email ?? 'none'} (eligible=${payload.eligibleCount}, threshold=${payload.thresholdPct}%)`
