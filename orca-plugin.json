@@ -4,7 +4,7 @@
   "execution": "trusted-worker",
   "id": "antigravity-usage",
   "name": "Antigravity Usage",
-  "version": "1.5.10",
+  "version": "1.5.11",
   "description": "Monitor Antigravity (agy CLI) and OMP (Google AI Ultra) quota and account health in Orca with manual/auto switching and OMP account pinning.",
   "author": {
     "name": "apple-ouyang",

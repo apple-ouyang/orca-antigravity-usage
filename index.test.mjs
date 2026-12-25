@@ -1124,7 +1124,7 @@ test('public release manifest and subscription defaults contain no private paths
   const manifest = JSON.parse(readFileSync(join(PLUGIN_DIR, 'orca-plugin.json'), 'utf8'))
   assert.equal(manifest.manifestVersion, 2)
   assert.equal(manifest.id, 'antigravity-usage')
-  assert.equal(manifest.version, '1.5.10')
+  assert.equal(manifest.version, '1.5.11')
   const autoSwitchSetting = manifest.contributes.settings.find((item) => item.key === 'autoSwitchEnabled')
   assert.equal(autoSwitchSetting?.default, false)
   const autoWakeupSetting = manifest.contributes.settings.find((item) => item.key === 'autoWakeupEnabled')
@@ -6145,7 +6145,7 @@ test('panel inline script renders account cards without throwing when auto wake-
   assert.ok(elements.get('rows').children.length > 0, 'account cards must render below automation panel')
 })
 
-test('bonus global reset keeps original future reset time in switch ranking, skips wakeup ping, skips no-credential wakeup, and shows both in panel', async () => {
+test('bonus global reset keeps original future reset time in switch ranking, skips ping when resetsAt exists, checks/pings when resetsAt is null, skips no-credential wakeup, and shows both in panel', async () => {
   const vm = await import('node:vm')
   const { applyGlobalGeminiResetToCache, selectBestSwitchCandidate } = await import('./global-reset.mjs')
   const { evaluateWeeklyWindowForWakeup, reconcileWeeklyWakeups } = await import('./weekly-wakeup.mjs')
@@ -6186,7 +6186,7 @@ test('bonus global reset keeps original future reset time in switch ranking, ski
   )
   assert.equal(picked.candidate.id, 'soon')
 
-  // Global reset never schedules a wake-up ping (neither with preserved future resetsAt nor legacy null resetsAt).
+  // Preserved future resetsAt does NOT trigger a ping; missing resetsAt (null) schedules a live check & ping if still unstarted.
   assert.deepEqual(
     evaluateWeeklyWindowForWakeup(cache.accounts.soon.windows[0], nowMs),
     { eligible: false, reason: 'active_countdown', cycleKey: null }
@@ -6196,7 +6196,7 @@ test('bonus global reset keeps original future reset time in switch ranking, ski
       { id: 'gemini-weekly', group: 'Gemini', window: 'weekly', usedPct: 0, resetsAt: null, globalResetAt: resetIso },
       nowMs
     ),
-    { eligible: false, reason: 'global_reset_bonus', cycleKey: null }
+    { eligible: true, reason: 'global_reset', cycleKey: `global:${resetIso}` }
   )
 
   // No-credential accounts are excluded from wake-up scheduling and stale pending entries are dropped.

@@ -166,15 +166,16 @@ export function evaluateWeeklyWindowForWakeup(win, nowMs) {
       cycleKey: `reset:${new Date(resetMs).toISOString()}`
     }
   }
-  // resetMs === null: unstarted window. Do NOT fire solely because a global/bonus reset cleared usage;
-  // official holiday resets keep existing future countdowns, so wait for a live quota read to clear globalResetAt.
+  // resetMs === null: no upcoming reset timestamp. Even after a global/bonus reset mark, treat as
+  // eligible so the worker runs a live quota pre-check first: if live /usage returns a future resetsAt
+  // it records skipped_active without pinging; if live /usage still has no resetsAt it sends one ping.
   if (win.usedPct === 0) {
     const globalResetMs = parseResetMs(win.globalResetAt)
     if (globalResetMs !== null) {
       return {
-        eligible: false,
-        reason: 'global_reset_bonus',
-        cycleKey: null
+        eligible: true,
+        reason: 'global_reset',
+        cycleKey: `global:${new Date(globalResetMs).toISOString()}`
       }
     }
     return {
