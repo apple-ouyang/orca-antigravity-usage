@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { execFile } from 'node:child_process'
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -85,16 +85,14 @@ function resolveOrcaBin(env = process.env) {
   return env?.ORCA_CLI_COMMAND || 'orca'
 }
 
-function defaultRestartPlugin(options = {}) {
-  const exec = options.exec ?? execFile
-  const env = options.env ?? process.env
+function runOrcaPluginArgs(exec, env, args, timeout = 8_000) {
   return new Promise((resolve) => {
     exec(
       resolveOrcaBin(env),
-      ['plugin', 'restart', PLUGIN_KEY, '--json'],
+      args,
       {
-        timeout: 8_000,
-        maxBuffer: 128 * 1024,
+        timeout,
+        maxBuffer: 256 * 1024,
         cwd: tmpdir(),
         env,
         windowsHide: true
@@ -104,6 +102,31 @@ function defaultRestartPlugin(options = {}) {
       }
     )
   })
+}
+
+async function defaultRestartPlugin(options = {}) {
+  const exec = options.exec ?? execFile
+  const env = options.env ?? process.env
+  const restarted = await runOrcaPluginArgs(exec, env, ['plugin', 'restart', PLUGIN_KEY, '--json'], 8_000)
+  if (!restarted) {
+    return false
+  }
+  // `orca plugin restart` stops the worker and leaves it idle until the next command/event.
+  // A background `plugin shot` wakes the worker without showing, raising, or focusing Orca's window.
+  if (options.wake !== false) {
+    const tmpShot = join(tmpdir(), `agy-quota-wake-${process.pid}-${Date.now()}.png`)
+    try {
+      await runOrcaPluginArgs(
+        exec,
+        env,
+        ['plugin', 'shot', PLUGIN_KEY, '--out', tmpShot, '--json'],
+        20_000
+      )
+    } finally {
+      await rm(tmpShot, { force: true }).catch(() => {})
+    }
+  }
+  return true
 }
 
 function sanitizeAccountForOutput(account, nowMs) {
