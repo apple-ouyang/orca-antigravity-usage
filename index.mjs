@@ -3115,11 +3115,60 @@ export function createAgyQuotaController(orca, options = {}) {
       return getPublicState()
     }
     await loadCache()
+    let externalModeChanged = false
+    let externalModeEnteredBurst = false
+    try {
+      const stored = await orca.host.call('storage.get', { key: STORAGE_CACHE_KEY })
+      const raw = stored?.value
+      if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+        const diskModeOverride =
+          typeof raw.autoSwitchModeOverride === 'string' && raw.autoSwitchModeOverride.trim()
+            ? normalizeAutoSwitchMode(raw.autoSwitchModeOverride)
+            : null
+        const diskPanelOverride =
+          typeof raw.autoSwitchPanelOverride === 'boolean' ? raw.autoSwitchPanelOverride : null
+        const diskPreBurst =
+          typeof raw.preBurstAutoSwitchPanelOverride === 'boolean'
+            ? raw.preBurstAutoSwitchPanelOverride
+            : null
+        const prevMode = effectiveAutoSwitchMode()
+        const prevEnabled = effectiveAutoSwitchEnabled()
+        if (
+          diskModeOverride !== cache.autoSwitchModeOverride ||
+          diskPanelOverride !== cache.autoSwitchPanelOverride ||
+          diskPreBurst !== cache.preBurstAutoSwitchPanelOverride
+        ) {
+          cache.autoSwitchModeOverride = diskModeOverride
+          cache.autoSwitchPanelOverride = diskPanelOverride
+          cache.preBurstAutoSwitchPanelOverride = diskPreBurst
+          const nextMode = effectiveAutoSwitchMode()
+          const nextEnabled = effectiveAutoSwitchEnabled()
+          if (nextMode !== prevMode) {
+            clearManualHoldFields()
+            startPolling({ resetSchedule: true })
+            externalModeEnteredBurst = nextMode === 'burst'
+            orca.log(
+              `[agy-usage-status] synced external mode change: ${prevMode} -> ${nextMode} (poll=${effectivePollIntervalMinutes()}m)`
+            )
+          }
+          if (nextMode !== prevMode || nextEnabled !== prevEnabled) {
+            externalModeChanged = true
+          }
+        }
+      }
+    } catch {
+      // Ignore storage read errors during background roster sync.
+    }
     const previousActiveId = (lastRoster.accounts ?? []).find((account) => account.active)?.id ?? null
     const previousSignature = rosterSignature()
     try {
       await loadHostRoster()
     } catch {
+      if (externalModeChanged) {
+        rebuildAccounts()
+        await syncStatusBar()
+        postStateToPanels()
+      }
       return getPublicState()
     }
     if (disposed) {
@@ -3160,12 +3209,15 @@ export function createAgyQuotaController(orca, options = {}) {
     if (cleared || manualChanged) {
       await persistCache()
     }
-    if (rosterSignature() === previousSignature && !cleared) {
+    if (rosterSignature() === previousSignature && !cleared && !externalModeChanged) {
       return getPublicState()
     }
     rebuildAccounts()
     await syncStatusBar()
     postStateToPanels()
+    if (externalModeEnteredBurst && effectiveAutoSwitchEnabled() && state.status === 'ok') {
+      await maybeAutoSwitch('mode-change').catch(() => {})
+    }
     return getPublicState()
   }
 
