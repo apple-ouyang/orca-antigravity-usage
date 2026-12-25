@@ -27,9 +27,11 @@ import {
   DEFAULT_AUTO_SWITCH_STRATEGY,
   DEFAULT_AUTO_SWITCH_THRESHOLD_PERCENT,
   DEFAULT_GLOBAL_RESET_FEED_URL,
+  DEFAULT_MANUAL_SWITCH_HOLD_MINUTES,
   DEFAULT_RESET_FEED_POLL_MS,
   PROACTIVE_DUE_MARGIN_MS,
   applyGlobalGeminiResetToCache,
+  buildAutoSwitchPlan,
   clearGeminiWindowsForGlobalReset,
   computeGeminiUsageSummary,
   computeStrategyUsageSummary,
@@ -40,6 +42,7 @@ import {
   isCachedLoginDead,
   isCachedSwitchBlocked,
   normalizeAutoSwitchStrategy,
+  normalizeManualSwitchHoldMinutes,
   selectBestSwitchCandidate,
   strategySwitchHeadroom
 } from './global-reset.mjs'
@@ -563,9 +566,11 @@ export function sanitizeStoredCache(raw) {
     autoSwitchOverride: null,
     autoSwitchPanelOverride: null,
     autoSwitchStrategyOverride: null,
+    autoSwitchManualHoldMinutesOverride: null,
     autoWakeupPanelOverride: null,
     autoWakeupScopeOverride: null,
     manualSelectedAccountId: null,
+    manualSelectedAt: null,
     manualSelectedBaselineDueAt: null,
     ompCache: null,
     lastGlobalReset: null,
@@ -657,6 +662,10 @@ export function sanitizeStoredCache(raw) {
     typeof raw.autoSwitchStrategyOverride === 'string' && raw.autoSwitchStrategyOverride.trim()
       ? normalizeAutoSwitchStrategy(raw.autoSwitchStrategyOverride)
       : null
+  const autoSwitchManualHoldMinutesOverride =
+    typeof raw.autoSwitchManualHoldMinutesOverride === 'number' && Number.isFinite(raw.autoSwitchManualHoldMinutesOverride)
+      ? normalizeManualSwitchHoldMinutes(raw.autoSwitchManualHoldMinutesOverride)
+      : null
   const autoWakeupPanelOverride = typeof raw.autoWakeupPanelOverride === 'boolean' ? raw.autoWakeupPanelOverride : null
   const autoWakeupScopeOverride =
     typeof raw.autoWakeupScopeOverride === 'string' && raw.autoWakeupScopeOverride.trim()
@@ -665,6 +674,12 @@ export function sanitizeStoredCache(raw) {
   const manualSelectedAccountId =
     typeof raw.manualSelectedAccountId === 'string' && raw.manualSelectedAccountId.trim()
       ? raw.manualSelectedAccountId.trim().slice(0, 80)
+      : null
+  const manualSelectedAt =
+    manualSelectedAccountId &&
+    typeof raw.manualSelectedAt === 'string' &&
+    Number.isFinite(Date.parse(raw.manualSelectedAt))
+      ? raw.manualSelectedAt
       : null
   const manualSelectedBaselineDueAt =
     manualSelectedAccountId &&
@@ -700,9 +715,11 @@ export function sanitizeStoredCache(raw) {
     autoSwitchOverride,
     autoSwitchPanelOverride,
     autoSwitchStrategyOverride,
+    autoSwitchManualHoldMinutesOverride,
     autoWakeupPanelOverride,
     autoWakeupScopeOverride,
     manualSelectedAccountId,
+    manualSelectedAt,
     manualSelectedBaselineDueAt,
     ompCache,
     lastGlobalReset,
@@ -1669,6 +1686,7 @@ export function createAgyQuotaController(orca, options = {}) {
     autoSwitchEnabled: false,
     autoSwitchStrategy: DEFAULT_AUTO_SWITCH_STRATEGY,
     autoSwitchThresholdPercent: DEFAULT_AUTO_SWITCH_THRESHOLD_PERCENT,
+    autoSwitchManualHoldMinutes: DEFAULT_MANUAL_SWITCH_HOLD_MINUTES,
     globalResetFeedEnabled: true,
     globalResetFeedUrl: DEFAULT_GLOBAL_RESET_FEED_URL,
     autoWakeupEnabled: false,
@@ -1688,6 +1706,9 @@ export function createAgyQuotaController(orca, options = {}) {
   let remoteAutoSwitchEnabled = false
   let remoteAutoSwitchStrategy = DEFAULT_AUTO_SWITCH_STRATEGY
   let remoteAutoSwitchThresholdPercent = DEFAULT_AUTO_SWITCH_THRESHOLD_PERCENT
+  let remoteAutoSwitchManualHoldMinutes = DEFAULT_MANUAL_SWITCH_HOLD_MINUTES
+  let remoteManualHold = null
+  let remoteAutoSwitchPlan = null
   let remoteLastAutoSwitch = null
   let remoteLastGlobalReset = null
   let remoteResetChecking = false
@@ -1918,6 +1939,16 @@ export function createAgyQuotaController(orca, options = {}) {
       typeof remotePayload.autoSwitchThresholdPercent === 'number'
         ? remotePayload.autoSwitchThresholdPercent
         : DEFAULT_AUTO_SWITCH_THRESHOLD_PERCENT
+    remoteAutoSwitchManualHoldMinutes = normalizeManualSwitchHoldMinutes(
+      remotePayload.autoSwitchManualHoldMinutes,
+      DEFAULT_MANUAL_SWITCH_HOLD_MINUTES
+    )
+    remoteManualHold =
+      remotePayload.manualHold && typeof remotePayload.manualHold === 'object' ? { ...remotePayload.manualHold } : null
+    remoteAutoSwitchPlan =
+      remotePayload.autoSwitchPlan && typeof remotePayload.autoSwitchPlan === 'object'
+        ? { ...remotePayload.autoSwitchPlan }
+        : null
     remoteLastAutoSwitch =
       remotePayload.lastAutoSwitch && typeof remotePayload.lastAutoSwitch === 'object'
         ? { ...remotePayload.lastAutoSwitch }
@@ -2072,6 +2103,71 @@ export function createAgyQuotaController(orca, options = {}) {
     return cache.autoSwitchStrategyOverride ?? config.autoSwitchStrategy ?? DEFAULT_AUTO_SWITCH_STRATEGY
   }
 
+  function effectiveAutoSwitchManualHoldMinutes() {
+    if (remoteModeState.mode === 'remote') {
+      return remoteAutoSwitchManualHoldMinutes
+    }
+    if (typeof cache.autoSwitchManualHoldMinutesOverride === 'number') {
+      return normalizeManualSwitchHoldMinutes(cache.autoSwitchManualHoldMinutesOverride)
+    }
+    return normalizeManualSwitchHoldMinutes(config.autoSwitchManualHoldMinutes, DEFAULT_MANUAL_SWITCH_HOLD_MINUTES)
+  }
+
+  function clearManualHoldFields() {
+    const had = Boolean(cache.manualSelectedAccountId || cache.manualSelectedAt || cache.manualSelectedBaselineDueAt)
+    cache.manualSelectedAccountId = null
+    cache.manualSelectedAt = null
+    cache.manualSelectedBaselineDueAt = null
+    return had
+  }
+
+  function computeManualHoldState(active, activeHeadroom, nowMs) {
+    const holdMinutes = effectiveAutoSwitchManualHoldMinutes()
+    const base = {
+      active: false,
+      accountId: null,
+      accountLabel: null,
+      startedAt: null,
+      untilAt: null,
+      remainingMs: 0,
+      holdMinutes,
+      expiredReason: null
+    }
+    if (holdMinutes <= 0 || !cache.manualSelectedAccountId || !active) {
+      return base
+    }
+    if (cache.manualSelectedAccountId !== active.id) {
+      return { ...base, expiredReason: 'account_changed' }
+    }
+    const startedMs = cache.manualSelectedAt ? Date.parse(cache.manualSelectedAt) : Number.NaN
+    if (!Number.isFinite(startedMs)) {
+      return { ...base, expiredReason: 'missing_timestamp' }
+    }
+    const untilMs = startedMs + holdMinutes * 60_000
+    if (nowMs >= untilMs) {
+      return { ...base, expiredReason: 'ttl_elapsed' }
+    }
+    const baselineMs = cache.manualSelectedBaselineDueAt ? Date.parse(cache.manualSelectedBaselineDueAt) : Number.NaN
+    if (
+      activeHeadroom?.known &&
+      Number.isFinite(activeHeadroom.dueAtMs) &&
+      Number.isFinite(baselineMs) &&
+      activeHeadroom.dueAtMs >= baselineMs + PROACTIVE_DUE_MARGIN_MS
+    ) {
+      return { ...base, expiredReason: 'cycle_rollover' }
+    }
+    return {
+      active: true,
+      accountId: active.id,
+      accountLabel: active.label || active.email || active.id,
+      startedAt: cache.manualSelectedAt,
+      untilAt: new Date(untilMs).toISOString(),
+      remainingMs: Math.max(0, untilMs - nowMs),
+      holdMinutes,
+      expiredReason: null
+    }
+  }
+
   function effectiveAutoWakeupEnabled() {
     if (remoteModeState.mode === 'remote') {
       return remoteAutoWakeupEnabled
@@ -2163,22 +2259,70 @@ export function createAgyQuotaController(orca, options = {}) {
     let recommendedSwitchLabel = null
     let recommendedSwitchGeminiUsedPct = null
     let recommendedSwitchBalancePct = null
+    let manualHold = null
+    let autoSwitchPlan = null
+    const currentNowMs = now()
     if (remoteModeState.mode === 'remote') {
       recommendedSwitchAccountId = remoteRecommendedSwitchAccountId
       recommendedSwitchLabel = remoteRecommendedSwitchLabel
       recommendedSwitchGeminiUsedPct = remoteRecommendedSwitchGeminiUsedPct
-    } else if (accounts && accounts.length > 0) {
-      const best = selectBestSwitchCandidate(accounts, {
-        nowMs: now(),
-        maxUsedPct: config.autoSwitchThresholdPercent,
-        strategy: effectiveAutoSwitchStrategy(),
-        allowUnread: true
-      })
-      if (best.candidate) {
-        recommendedSwitchAccountId = best.candidate.id
-        recommendedSwitchLabel = best.candidate.label
-        recommendedSwitchGeminiUsedPct = best.geminiUsedPct
-        recommendedSwitchBalancePct = best.geminiRemainingPct
+      manualHold = remoteManualHold
+        ? { ...remoteManualHold }
+        : { active: false, holdMinutes: effectiveAutoSwitchManualHoldMinutes(), untilAt: null, remainingMs: 0 }
+      autoSwitchPlan = remoteAutoSwitchPlan ? { ...remoteAutoSwitchPlan } : null
+    } else {
+      const strategy = effectiveAutoSwitchStrategy()
+      const activeAccount = accounts ? accounts.find((account) => account.active) ?? null : null
+      const activeWindows = state.windows ?? activeAccount?.windows ?? null
+      const activeHeadroom = activeAccount
+        ? strategySwitchHeadroom(activeWindows, strategy, currentNowMs, state.updatedAt ?? activeAccount.updatedAt ?? currentNowMs, activeAccount)
+        : null
+      const holdInfo = computeManualHoldState(activeAccount, activeHeadroom, currentNowMs)
+      manualHold = {
+        active: holdInfo.active,
+        accountId: holdInfo.accountId,
+        accountLabel: holdInfo.accountLabel,
+        startedAt: holdInfo.startedAt,
+        untilAt: holdInfo.untilAt,
+        remainingMs: holdInfo.remainingMs,
+        holdMinutes: holdInfo.holdMinutes
+      }
+      if (accounts && accounts.length > 0) {
+        const best = selectBestSwitchCandidate(accounts, {
+          nowMs: currentNowMs,
+          maxUsedPct: config.autoSwitchThresholdPercent,
+          strategy,
+          allowUnread: true
+        })
+        if (best.candidate) {
+          recommendedSwitchAccountId = best.candidate.id
+          recommendedSwitchLabel = best.candidate.label
+          recommendedSwitchGeminiUsedPct = best.geminiUsedPct
+          recommendedSwitchBalancePct = best.geminiRemainingPct
+        }
+        const cooldownUntilMs =
+          lastAutoSwitchAtMs > 0 && currentNowMs - lastAutoSwitchAtMs < autoSwitchCooldownMs
+            ? lastAutoSwitchAtMs + autoSwitchCooldownMs
+            : null
+        const activeExclusions = []
+        for (const [id, switchedAt] of recentAutoSwitchFromIds.entries()) {
+          if (Number.isFinite(switchedAt) && currentNowMs - switchedAt < autoSwitchPingPongMs) {
+            activeExclusions.push(id)
+          }
+        }
+        autoSwitchPlan = buildAutoSwitchPlan({
+          accounts,
+          activeAccount,
+          activeWindows,
+          activeUpdatedAt: state.updatedAt ?? activeAccount?.updatedAt ?? currentNowMs,
+          strategy,
+          maxUsedPct: config.autoSwitchThresholdPercent,
+          nowMs: currentNowMs,
+          manualHold,
+          cooldownUntilMs,
+          nextRefreshAt: promptLatched ? null : nextRefreshAt,
+          excludeAccountIds: activeExclusions
+        })
       }
     }
     return {
@@ -2191,7 +2335,7 @@ export function createAgyQuotaController(orca, options = {}) {
       updatedAt: state.updatedAt,
       nextRefreshAt: promptLatched ? null : nextRefreshAt,
       lastError: state.lastError ? { ...state.lastError } : null,
-      tone: formatStatusBarState(state, config.warnThresholdPercent, now()).tone,
+      tone: formatStatusBarState(state, config.warnThresholdPercent, currentNowMs).tone,
       uiLanguage: config.uiLanguage,
       warnThresholdPercent: config.warnThresholdPercent,
       pollIntervalMinutes: config.pollIntervalMinutes,
@@ -2199,6 +2343,9 @@ export function createAgyQuotaController(orca, options = {}) {
       autoSwitchStrategy: effectiveAutoSwitchStrategy(),
       autoSwitchThresholdPercent:
         remoteModeState.mode === 'remote' ? remoteAutoSwitchThresholdPercent : config.autoSwitchThresholdPercent,
+      autoSwitchManualHoldMinutes: effectiveAutoSwitchManualHoldMinutes(),
+      manualHold,
+      autoSwitchPlan,
       lastAutoSwitch: remoteModeState.mode === 'remote' ? remoteLastAutoSwitch : lastAutoSwitch ? { ...lastAutoSwitch } : null,
       globalResetFeedEnabled: config.globalResetFeedEnabled === true,
       lastGlobalReset:
@@ -2299,6 +2446,10 @@ export function createAgyQuotaController(orca, options = {}) {
         DEFAULT_AUTO_SWITCH_THRESHOLD_PERCENT,
         80,
         100
+      ),
+      autoSwitchManualHoldMinutes: normalizeManualSwitchHoldMinutes(
+        settings.autoSwitchManualHoldMinutes,
+        DEFAULT_MANUAL_SWITCH_HOLD_MINUTES
       ),
       globalResetFeedEnabled: settings.globalResetFeedEnabled !== false,
       globalResetFeedUrl,
@@ -2796,8 +2947,7 @@ export function createAgyQuotaController(orca, options = {}) {
       cache.tosNotifiedFor = null
     }
     if (typeof cache.manualSelectedAccountId === 'string' && stale.has(cache.manualSelectedAccountId)) {
-      cache.manualSelectedAccountId = null
-      cache.manualSelectedBaselineDueAt = null
+      clearManualHoldFields()
     }
     return true
   }
@@ -2842,13 +2992,19 @@ export function createAgyQuotaController(orca, options = {}) {
       state.status = windows ? 'stale' : 'idle'
       state.lastError = null
       if (!switchingAccountId) {
+        const switchNowMs = now()
         const nextRow = rebuildAccounts().find((account) => account.id === nextActiveId) ?? null
         const h = nextRow
-          ? strategySwitchHeadroom(windows, effectiveAutoSwitchStrategy(), now(), cached?.updatedAt ?? now(), nextRow)
+          ? strategySwitchHeadroom(windows, effectiveAutoSwitchStrategy(), switchNowMs, cached?.updatedAt ?? switchNowMs, nextRow)
           : null
-        cache.manualSelectedAccountId = nextActiveId
-        cache.manualSelectedBaselineDueAt =
-          h?.known && Number.isFinite(h.dueAtMs) ? new Date(h.dueAtMs).toISOString() : null
+        if (effectiveAutoSwitchManualHoldMinutes() > 0) {
+          cache.manualSelectedAccountId = nextActiveId
+          cache.manualSelectedAt = new Date(switchNowMs).toISOString()
+          cache.manualSelectedBaselineDueAt =
+            h?.known && Number.isFinite(h.dueAtMs) ? new Date(h.dueAtMs).toISOString() : null
+        } else {
+          clearManualHoldFields()
+        }
         manualChanged = true
       }
     }
@@ -3773,24 +3929,25 @@ export function createAgyQuotaController(orca, options = {}) {
       postStateToPanels()
     }
     const isManualSelection = opts.manual === true || (opts.reason !== 'auto-switch' && opts.autoAdvance !== true)
-    cache.serviceWatchSince = new Date(now()).toISOString()
-    if (isManualSelection) {
+    const switchNowMs = now()
+    cache.serviceWatchSince = new Date(switchNowMs).toISOString()
+    if (isManualSelection && effectiveAutoSwitchManualHoldMinutes() > 0) {
       const targetAfterSwitch = rebuildAccounts().find((account) => account.id === accountId) ?? target
       const initialHeadroom = strategySwitchHeadroom(
         state.windows ?? targetAfterSwitch?.windows,
         effectiveAutoSwitchStrategy(),
-        now(),
-        state.updatedAt ?? targetAfterSwitch?.updatedAt ?? now(),
+        switchNowMs,
+        state.updatedAt ?? targetAfterSwitch?.updatedAt ?? switchNowMs,
         targetAfterSwitch
       )
       cache.manualSelectedAccountId = accountId
+      cache.manualSelectedAt = new Date(switchNowMs).toISOString()
       cache.manualSelectedBaselineDueAt =
         initialHeadroom.known && Number.isFinite(initialHeadroom.dueAtMs)
           ? new Date(initialHeadroom.dueAtMs).toISOString()
           : null
     } else {
-      cache.manualSelectedAccountId = null
-      cache.manualSelectedBaselineDueAt = null
+      clearManualHoldFields()
     }
     await persistCache()
     if (opts.skipRefresh === true) {
@@ -4074,8 +4231,7 @@ export function createAgyQuotaController(orca, options = {}) {
     cache.autoSwitchOverride = Boolean(enabled)
     cache.autoSwitchPanelOverride = Boolean(enabled)
     if (cache.autoSwitchPanelOverride) {
-      cache.manualSelectedAccountId = null
-      cache.manualSelectedBaselineDueAt = null
+      clearManualHoldFields()
     }
     await persistCache()
     rebuildAccounts()
@@ -4096,14 +4252,53 @@ export function createAgyQuotaController(orca, options = {}) {
       return proxyRemoteAction('autoSwitch.setStrategy', { strategy: next })
     }
     cache.autoSwitchStrategyOverride = next
-    cache.manualSelectedAccountId = null
-    cache.manualSelectedBaselineDueAt = null
+    clearManualHoldFields()
     await persistCache()
     rebuildAccounts()
     postStateToPanels()
     orca.log(`[agy-usage-status] auto-switch strategy set to ${next}`)
     if (effectiveAutoSwitchEnabled() && state.status === 'ok') {
       await maybeAutoSwitch('strategy-change').catch(() => {})
+    }
+    return getPublicState()
+  }
+
+  async function setAutoSwitchManualHold({ minutes } = {}) {
+    await loadConfig()
+    await loadCache()
+    const next = normalizeManualSwitchHoldMinutes(minutes, DEFAULT_MANUAL_SWITCH_HOLD_MINUTES)
+    const source = await resolveDataSource()
+    if (source.mode === 'remote') {
+      return proxyRemoteAction('autoSwitch.setManualHold', { minutes: next })
+    }
+    cache.autoSwitchManualHoldMinutesOverride = next
+    if (next <= 0) {
+      clearManualHoldFields()
+    }
+    await persistCache()
+    rebuildAccounts()
+    postStateToPanels()
+    orca.log(`[agy-usage-status] auto-switch manual hold set to ${next}m`)
+    if (effectiveAutoSwitchEnabled() && state.status === 'ok') {
+      await maybeAutoSwitch('manual-hold-change').catch(() => {})
+    }
+    return getPublicState()
+  }
+
+  async function clearManualSwitchHold() {
+    await loadConfig()
+    await loadCache()
+    const source = await resolveDataSource()
+    if (source.mode === 'remote') {
+      return proxyRemoteAction('autoSwitch.clearManualHold', {})
+    }
+    clearManualHoldFields()
+    await persistCache()
+    rebuildAccounts()
+    postStateToPanels()
+    orca.log('[agy-usage-status] auto-switch manual hold cleared')
+    if (effectiveAutoSwitchEnabled() && state.status === 'ok') {
+      await maybeAutoSwitch('manual-hold-clear').catch(() => {})
     }
     return getPublicState()
   }
@@ -4240,8 +4435,7 @@ export function createAgyQuotaController(orca, options = {}) {
         const strategy = effectiveAutoSwitchStrategy()
         recentAutoSwitchFromIds.clear()
         if (strategy !== 'opus') {
-          cache.manualSelectedAccountId = null
-          cache.manualSelectedBaselineDueAt = null
+          clearManualHoldFields()
         }
         await persistCache()
         rebuildAccounts()
@@ -4292,7 +4486,12 @@ export function createAgyQuotaController(orca, options = {}) {
       return null
     }
     const nowMs = now()
-    const bypassCooldown = reason === 'global-reset' || reason === 'toggle' || reason === 'strategy-change'
+    const bypassCooldown =
+      reason === 'global-reset' ||
+      reason === 'toggle' ||
+      reason === 'strategy-change' ||
+      reason === 'manual-hold-clear' ||
+      reason === 'manual-hold-change'
     if (!bypassCooldown && lastAutoSwitchAtMs > 0 && nowMs - lastAutoSwitchAtMs < autoSwitchCooldownMs) {
       return null
     }
@@ -4346,33 +4545,20 @@ export function createAgyQuotaController(orca, options = {}) {
           return null
         }
         const activeHeadroom = strategySwitchHeadroom(state.windows, strategy, nowMs, nowMs, active)
-        let manualLockActive = false
-        if (cache.manualSelectedAccountId) {
-          if (cache.manualSelectedAccountId !== active.id) {
-            cache.manualSelectedAccountId = null
-            cache.manualSelectedBaselineDueAt = null
+        const holdState = computeManualHoldState(active, activeHeadroom, nowMs)
+        if (!holdState.active && cache.manualSelectedAccountId) {
+          clearManualHoldFields()
+          await persistCache()
+        } else if (holdState.active) {
+          const baselineMs = cache.manualSelectedBaselineDueAt ? Date.parse(cache.manualSelectedBaselineDueAt) : Number.NaN
+          if (
+            activeHeadroom.known &&
+            Number.isFinite(activeHeadroom.dueAtMs) &&
+            (!Number.isFinite(baselineMs) || activeHeadroom.dueAtMs < baselineMs)
+          ) {
+            cache.manualSelectedBaselineDueAt = new Date(activeHeadroom.dueAtMs).toISOString()
             await persistCache()
-          } else {
-            const baselineMs = cache.manualSelectedBaselineDueAt ? Date.parse(cache.manualSelectedBaselineDueAt) : Number.NaN
-            if (activeHeadroom.known && Number.isFinite(activeHeadroom.dueAtMs)) {
-              if (Number.isFinite(baselineMs) && activeHeadroom.dueAtMs >= baselineMs + PROACTIVE_DUE_MARGIN_MS) {
-                // Active account crossed its own reset window (deadline jumped forward to next cycle): release lock!
-                cache.manualSelectedAccountId = null
-                cache.manualSelectedBaselineDueAt = null
-                await persistCache()
-              } else {
-                if (!Number.isFinite(baselineMs) || activeHeadroom.dueAtMs < baselineMs) {
-                  cache.manualSelectedBaselineDueAt = new Date(activeHeadroom.dueAtMs).toISOString()
-                  await persistCache()
-                }
-                manualLockActive = true
-              }
-            } else {
-              manualLockActive = true
-            }
           }
-        }
-        if (manualLockActive) {
           return null
         }
         const proactive = evaluateProactiveSwitch({
@@ -4426,8 +4612,7 @@ export function createAgyQuotaController(orca, options = {}) {
     if (!isProactive && active?.id) {
       recentAutoSwitchFromIds.set(active.id, nowMs)
     }
-    cache.manualSelectedAccountId = null
-    cache.manualSelectedBaselineDueAt = null
+    clearManualHoldFields()
     lastAutoSwitch = {
       at: new Date(nowMs).toISOString(),
       fromId: active?.id ?? null,
@@ -4621,6 +4806,12 @@ export function createAgyQuotaController(orca, options = {}) {
     }
     if (op === 'autoSwitch.setStrategy') {
       return setAutoSwitchStrategy({ strategy: args.strategy })
+    }
+    if (op === 'autoSwitch.setManualHold') {
+      return setAutoSwitchManualHold({ minutes: args.minutes })
+    }
+    if (op === 'autoSwitch.clearManualHold') {
+      return clearManualSwitchHold()
     }
     if (op === 'autoWakeup.setEnabled') {
       return setAutoWakeupEnabled({ enabled: args.enabled === true })
@@ -4967,6 +5158,7 @@ export function createAgyQuotaController(orca, options = {}) {
     cache.autoSwitchOverride = null
     cache.autoSwitchPanelOverride = null
     cache.autoSwitchStrategyOverride = null
+    cache.autoSwitchManualHoldMinutesOverride = null
     cache.autoWakeupPanelOverride = null
     cache.autoWakeupScopeOverride = null
     await persistCache()
@@ -5016,6 +5208,8 @@ export function createAgyQuotaController(orca, options = {}) {
     setAccountSwitchPool,
     setAutoSwitchEnabled,
     setAutoSwitchStrategy,
+    setAutoSwitchManualHold,
+    clearManualSwitchHold,
     setAutoWakeupEnabled,
     setAutoWakeupScope,
     checkGlobalReset,
@@ -5082,6 +5276,8 @@ export default async function activate(orca, options = {}) {
     orca.panels.handle('account.setSwitchPool', (input) => activeController.setAccountSwitchPool(input ?? {})),
     orca.panels.handle('autoSwitch.setEnabled', (input) => activeController.setAutoSwitchEnabled(input ?? {})),
     orca.panels.handle('autoSwitch.setStrategy', (input) => activeController.setAutoSwitchStrategy(input ?? {})),
+    orca.panels.handle('autoSwitch.setManualHold', (input) => activeController.setAutoSwitchManualHold(input ?? {})),
+    orca.panels.handle('autoSwitch.clearManualHold', () => activeController.clearManualSwitchHold()),
     orca.panels.handle('autoWakeup.setEnabled', (input) => activeController.setAutoWakeupEnabled(input ?? {})),
     orca.panels.handle('autoWakeup.setScope', (input) => activeController.setAutoWakeupScope(input ?? {})),
     orca.panels.handle('reset.check', (input) => activeController.checkGlobalReset({ force: input?.force !== false })),

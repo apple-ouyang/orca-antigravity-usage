@@ -1124,7 +1124,7 @@ test('public release manifest and subscription defaults contain no private paths
   const manifest = JSON.parse(readFileSync(join(PLUGIN_DIR, 'orca-plugin.json'), 'utf8'))
   assert.equal(manifest.manifestVersion, 2)
   assert.equal(manifest.id, 'antigravity-usage')
-  assert.equal(manifest.version, '1.6.1')
+  assert.equal(manifest.version, '1.6.2')
   const autoSwitchSetting = manifest.contributes.settings.find((item) => item.key === 'autoSwitchEnabled')
   assert.equal(autoSwitchSetting?.default, false)
   const autoWakeupSetting = manifest.contributes.settings.find((item) => item.key === 'autoWakeupEnabled')
@@ -6809,4 +6809,296 @@ test('keychain lock guard: sandbox verifies native signed_out and circuit breake
     assert.equal(after.accounts.find((a) => a.id === 'acc-c').lastError, null)
     controller.dispose()
   }
+})
+
+test('timed manual switch hold: pauses proactive EDF for configured duration, supports live adjust/cancel, and exposes next auto-switch plan to panel', async () => {
+  const vm = await import('node:vm')
+  let currentNowMs = Date.parse('2026-12-25T04:00:00.000Z')
+  let activeId = 'acc-wang'
+  const switched = []
+  const storage = new Map()
+  const settings = {
+    autoSwitchEnabled: true,
+    autoSwitchThresholdPercent: 98,
+    autoSwitchManualHoldMinutes: 120,
+    globalResetFeedEnabled: false
+  }
+  const w = (id, usedPct, resetsAt) => ({
+    id,
+    group: 'Gemini',
+    groupShort: 'Gm',
+    window: 'weekly',
+    windowLabel: '每周',
+    summary: false,
+    label: 'Gemini 每周',
+    usedPct,
+    resetsAt
+  })
+  storage.set(STORAGE_CACHE_KEY, {
+    version: 1,
+    accounts: {
+      'acc-wang': {
+        id: 'acc-wang',
+        label: 'wang@example.com',
+        email: 'wang@example.com',
+        updatedAt: '2026-12-25T03:55:00.000Z',
+        windows: [w('gemini-weekly', 2, '2026-12-25T06:50:00.000Z')]
+      },
+      'acc-bao': {
+        id: 'acc-bao',
+        label: 'bao@example.com',
+        email: 'bao@example.com',
+        updatedAt: '2026-12-25T03:55:00.000Z',
+        windows: [w('gemini-weekly', 0, '2026-12-25T11:00:00.000Z')]
+      },
+      'acc-leo': {
+        id: 'acc-leo',
+        label: 'leo@example.com',
+        email: 'leo@example.com',
+        updatedAt: '2026-12-25T03:55:00.000Z',
+        windows: [w('gemini-weekly', 0, '2026-12-31T07:00:00.000Z')]
+      }
+    }
+  })
+
+  const orca = {
+    log() {},
+    host: {
+      async call(method, params) {
+        if (method === 'settings.get') return { settings }
+        if (method === 'storage.get') return { value: storage.get(params.key) }
+        if (method === 'storage.set') {
+          storage.set(params.key, params.value)
+          return { ok: true }
+        }
+        return { ok: true }
+      }
+    },
+    panels: { post() {} }
+  }
+
+  const controller = createAgyQuotaController(orca, {
+    now: () => currentNowMs,
+    fetchRoster: async () => ({
+      activeAccountId: activeId,
+      selectedAccountId: activeId,
+      accounts: ['acc-wang', 'acc-bao', 'acc-leo'].map((id) => ({
+        id,
+        label: `${id.replace('acc-', '')}@example.com`,
+        email: `${id.replace('acc-', '')}@example.com`,
+        active: activeId === id,
+        origin: 'orca'
+      }))
+    }),
+    selectOrcaAccount: async (id) => {
+      switched.push(id)
+      activeId = id
+    },
+    fetchQuota: async () => {
+      if (activeId === 'acc-wang') return { windows: [w('gemini-weekly', 2, '2026-12-25T06:50:00.000Z')] }
+      if (activeId === 'acc-bao') return { windows: [w('gemini-weekly', 0, '2026-12-25T11:00:00.000Z')] }
+      return { windows: [w('gemini-weekly', 0, '2026-12-31T07:00:00.000Z')] }
+    },
+    loadSubscriptionLedger: () => new Map(),
+    setInterval: () => 1,
+    clearInterval: () => {}
+  })
+
+  await controller.loadConfig()
+  await controller.hydrateFromCache()
+
+  // 1. On acc-wang (earliest reset 06:50), plan predicts switching to acc-bao at 06:50 when acc-wang resets.
+  const initial = await controller.refresh({ reason: 'poll' })
+  assert.equal(initial.manualHold.active, false)
+  assert.equal(initial.autoSwitchPlan.nextAccountId, 'acc-bao')
+  assert.equal(initial.autoSwitchPlan.whenKind, 'after_active_reset')
+  assert.equal(initial.autoSwitchPlan.plannedSwitchAt, '2026-12-25T06:50:00.000Z')
+
+  // 2. Manual switch to acc-leo activates a 2h hold; plan predicts switching to acc-wang when hold ends (06:00).
+  await controller.selectAccount('acc-leo', { manual: true })
+  switched.length = 0
+  const heldState = controller.getPublicState()
+  assert.equal(heldState.manualHold.active, true)
+  assert.equal(heldState.manualHold.untilAt, '2026-12-25T06:00:00.000Z')
+  assert.equal(heldState.autoSwitchPlan.nextAccountId, 'acc-wang')
+  assert.equal(heldState.autoSwitchPlan.whenKind, 'after_manual_hold')
+  assert.equal(heldState.autoSwitchPlan.plannedSwitchAt, '2026-12-25T06:00:00.000Z')
+
+  // 3. During the 2h window (after 60m), poll does NOT preempt acc-leo.
+  currentNowMs += 60 * 60_000
+  await controller.refresh({ reason: 'poll' })
+  assert.deepEqual(switched, [])
+
+  // 4. Lowering hold duration to 30m immediately expires the 60m-old hold and switches to acc-wang!
+  await controller.setAutoSwitchManualHold({ minutes: 30 })
+  assert.deepEqual(switched, ['acc-wang'])
+  assert.equal(activeId, 'acc-wang')
+
+  // 5. Manual switch to acc-leo again (with 60m hold), then click "Cancel hold" -> switches immediately to acc-wang!
+  await controller.setAutoSwitchManualHold({ minutes: 60 })
+  await controller.selectAccount('acc-leo', { manual: true })
+  switched.length = 0
+  assert.equal(controller.getPublicState().manualHold.active, true)
+  await controller.clearManualSwitchHold()
+  assert.deepEqual(switched, ['acc-wang'])
+  assert.equal(controller.getPublicState().manualHold.active, false)
+
+  // 6. Panel inline script renders both the manual hold countdown/cancel button and next-switch preview cleanly.
+  const html = readFileSync(join(PLUGIN_DIR, 'panel/index.html'), 'utf8')
+  const match = /<script>([\s\S]*?)<\/script>/.exec(html)
+  const elements = new Map()
+  function makeEl(id = '') {
+    return {
+      id,
+      hidden: false,
+      disabled: false,
+      checked: false,
+      value: '',
+      className: '',
+      textContent: '',
+      title: '',
+      dataset: {},
+      style: {},
+      options: [],
+      children: [],
+      attributes: {},
+      classList: { add() {}, remove() {}, toggle() {} },
+      setAttribute(name, val) {
+        this.attributes[name] = String(val)
+      },
+      addEventListener() {},
+      append(...nodes) {
+        this.children.push(...nodes)
+        if (this.id === 'manual-hold-select') this.options = this.children
+      },
+      replaceChildren(...nodes) {
+        this.children = [...nodes]
+      },
+      querySelectorAll() {
+        return []
+      },
+      querySelector() {
+        return null
+      }
+    }
+  }
+  for (const idMatch of html.matchAll(/\bid="([^"]+)"/g)) {
+    elements.set(idMatch[1], makeEl(idMatch[1]))
+  }
+  elements.get('strategy-select').options = [
+    { value: 'gemini', textContent: '' },
+    { value: 'opus', textContent: '' },
+    { value: 'either', textContent: '' }
+  ]
+  elements.get('wakeup-scope-select').options = [
+    { value: 'gemini', textContent: '' },
+    { value: 'both', textContent: '' }
+  ]
+  const panelNowMs = Date.parse('2026-12-25T04:15:00.000Z')
+  class FixedDate extends Date {
+    constructor(...args) {
+      super(...(args.length === 0 ? [panelNowMs] : args))
+    }
+    static now() {
+      return panelNowMs
+    }
+  }
+  const panelSample = {
+    status: 'ok',
+    uiLanguage: 'zh-CN',
+    updatedAt: '2026-12-25T04:10:00.000Z',
+    autoSwitchEnabled: true,
+    autoSwitchStrategy: 'gemini',
+    autoSwitchThresholdPercent: 98,
+    autoSwitchManualHoldMinutes: 120,
+    manualHold: {
+      active: true,
+      accountId: 'acc-leo',
+      accountLabel: 'leo@example.com',
+      startedAt: '2026-12-25T04:00:00.000Z',
+      untilAt: '2026-12-25T06:00:00.000Z',
+      remainingMs: 105 * 60_000,
+      holdMinutes: 120
+    },
+    autoSwitchPlan: {
+      strategy: 'gemini',
+      hasCandidate: true,
+      proactiveReady: true,
+      nextAccountId: 'acc-wang',
+      nextAccountLabel: 'wang@example.com',
+      nextDueAt: '2026-12-25T06:50:00.000Z',
+      leadHours: 144,
+      whenKind: 'after_manual_hold',
+      plannedSwitchAt: '2026-12-25T06:00:00.000Z'
+    },
+    accounts: [
+      {
+        id: 'acc-leo',
+        label: 'leo@example.com',
+        active: true,
+        status: 'ok',
+        hasCredential: true,
+        inSwitchPool: true,
+        windows: [w('gemini-weekly', 0, '2026-12-31T07:00:00.000Z')]
+      }
+    ],
+    omp: { status: 'no_binary', accounts: [] }
+  }
+  const sandbox = {
+    console,
+    Date: FixedDate,
+    Math,
+    Number,
+    String,
+    Array,
+    Object,
+    Boolean,
+    RegExp,
+    JSON,
+    Promise,
+    Error,
+    setTimeout: () => 0,
+    clearTimeout() {},
+    setInterval: () => 0,
+    clearInterval() {},
+    document: {
+      documentElement: makeEl('html'),
+      hidden: false,
+      addEventListener() {},
+      getElementById(id) {
+        if (!elements.has(id)) elements.set(id, makeEl(id))
+        return elements.get(id)
+      },
+      createElement(tag) {
+        return makeEl(tag)
+      },
+      createTextNode(text) {
+        return { textContent: String(text) }
+      }
+    },
+    navigator: { language: 'zh-CN' },
+    window: {
+      localStorage: { getItem: () => null, setItem() {} },
+      addEventListener() {},
+      orca: {
+        locale: 'zh-CN',
+        plugin: {
+          request: async () => panelSample,
+          on() {}
+        }
+      }
+    }
+  }
+  sandbox.globalThis = sandbox
+  vm.runInNewContext(match[1], sandbox, { filename: 'panel/index.html' })
+  await new Promise((resolve) => setImmediate(resolve))
+
+  assert.equal(elements.get('manual-hold-row').hidden, false)
+  assert.equal(elements.get('manual-hold-status-row').hidden, false)
+  assert.equal(elements.get('manual-hold-banner').hidden, false)
+  assert.match(elements.get('manual-hold-status-text').textContent, /由于手动切号.*不会主动换号/)
+  assert.match(elements.get('next-switch-plan-text').textContent, /wang@example\.com/)
+  assert.match(elements.get('next-switch-plan-text').textContent, /保护结束时/)
+  assert.equal(elements.get('btn-clear-manual-hold').textContent, '取消限制')
+  controller.dispose()
 })
