@@ -1124,7 +1124,7 @@ test('public release manifest and subscription defaults contain no private paths
   const manifest = JSON.parse(readFileSync(join(PLUGIN_DIR, 'orca-plugin.json'), 'utf8'))
   assert.equal(manifest.manifestVersion, 2)
   assert.equal(manifest.id, 'antigravity-usage')
-  assert.equal(manifest.version, '1.6.0')
+  assert.equal(manifest.version, '1.6.1')
   const autoSwitchSetting = manifest.contributes.settings.find((item) => item.key === 'autoSwitchEnabled')
   assert.equal(autoSwitchSetting?.default, false)
   const autoWakeupSetting = manifest.contributes.settings.find((item) => item.key === 'autoWakeupEnabled')
@@ -6618,4 +6618,195 @@ test('proactive EDF switch fires on global reset, cycle rollover after manual lo
   assert.equal(fallbackState.accounts.find((a) => a.active).id, 'acc-wang')
 
   controller.dispose()
+})
+
+test('keychain lock guard: sandbox verifies native signed_out and circuit breaker halts/rolls back consecutive generic signed_out while still skipping real invalid_grant revocations', async () => {
+  const nowMs = Date.parse('2026-12-25T03:32:00.000Z')
+  const w = (id, usedPct, resetsAt) => ({
+    id,
+    group: 'Gemini',
+    groupShort: 'Gm',
+    window: 'weekly',
+    windowLabel: '每周',
+    summary: false,
+    label: 'Gemini 每周',
+    usedPct,
+    resetsAt
+  })
+
+  // Case 1: Layer 1 — native agy throws generic signed_out, but saved sandbox credential succeeds -> no false signed_out, no switch.
+  {
+    const orca = createFakeOrca({ autoSwitchEnabled: true, autoSwitchThresholdPercent: 98, globalResetFeedEnabled: false })
+    const credA = makeCredJson({ email: 'a@example.com', subject: 'sub-a', accessToken: 'tok-a' })
+    orca.secrets.set(secretKeyForAccount('acc-a'), credA)
+    orca.storage.set(STORAGE_CACHE_KEY, {
+      version: 1,
+      credentialAccountIds: ['acc-a'],
+      accounts: {
+        'acc-a': {
+          id: 'acc-a',
+          label: 'a@example.com',
+          email: 'a@example.com',
+          subject: 'sub-a',
+          updatedAt: '2026-12-25T03:00:00.000Z',
+          windows: [w('gemini-weekly', 2, '2026-12-25T06:50:00.000Z')]
+        },
+        'acc-b': {
+          id: 'acc-b',
+          label: 'b@example.com',
+          email: 'b@example.com',
+          subject: 'sub-b',
+          updatedAt: '2026-12-25T03:00:00.000Z',
+          windows: [w('gemini-weekly', 0, '2026-12-25T11:00:00.000Z')]
+        }
+      }
+    })
+    const switched = []
+    let sandboxCalls = 0
+    const controller = createAgyQuotaController(orca, {
+      now: () => nowMs,
+      fetchRoster: async () => ({
+        activeAccountId: 'acc-a',
+        selectedAccountId: 'acc-a',
+        accounts: [
+          { id: 'acc-a', label: 'a@example.com', email: 'a@example.com', subject: 'sub-a', active: true, origin: 'orca' },
+          { id: 'acc-b', label: 'b@example.com', email: 'b@example.com', subject: 'sub-b', active: false, origin: 'orca' }
+        ]
+      }),
+      fetchQuota: async () => {
+        const err = new Error('agy is not signed in. Run agy in a terminal and sign in.')
+        err.kind = 'signed_out'
+        throw err
+      },
+      fetchQuotaWithCredential: async () => {
+        sandboxCalls += 1
+        return { windows: [w('gemini-weekly', 4, '2026-12-25T06:50:00.000Z')] }
+      },
+      selectOrcaAccount: async (id) => {
+        switched.push(id)
+      },
+      setInterval: () => 1,
+      clearInterval: () => {}
+    })
+    await controller.hydrateFromCache()
+    const stateAfter = await controller.refresh({ reason: 'poll' })
+    assert.equal(sandboxCalls, 1)
+    assert.deepEqual(switched, [])
+    assert.equal(stateAfter.status, 'ok')
+    assert.equal(stateAfter.accounts.find((a) => a.id === 'acc-a').lastError, null)
+    assert.equal(stateAfter.accounts.find((a) => a.id === 'acc-a').windows[0].usedPct, 4)
+    controller.dispose()
+  }
+
+  // Case 2: Layer 2 — no sandbox credentials, macOS lock screen makes every account report generic "agy is not signed in":
+  // circuit breaker trips after 2nd account, halts before touching acc-c/acc-d, clears false signed_out, and restores acc-a.
+  {
+    const orca = createFakeOrca({ autoSwitchEnabled: true, autoSwitchThresholdPercent: 98, globalResetFeedEnabled: false })
+    orca.storage.set(STORAGE_CACHE_KEY, {
+      version: 1,
+      credentialAccountIds: [],
+      accounts: {
+        'acc-a': { id: 'acc-a', label: 'a@example.com', email: 'a@example.com', updatedAt: '2026-12-25T03:00:00.000Z', windows: [w('gemini-weekly', 2, '2026-12-25T06:50:00.000Z')] },
+        'acc-b': { id: 'acc-b', label: 'b@example.com', email: 'b@example.com', updatedAt: '2026-12-25T03:00:00.000Z', windows: [w('gemini-weekly', 0, '2026-12-25T11:00:00.000Z')] },
+        'acc-c': { id: 'acc-c', label: 'c@example.com', email: 'c@example.com', updatedAt: '2026-12-25T03:00:00.000Z', windows: [w('gemini-weekly', 0, '2026-12-27T02:00:00.000Z')] },
+        'acc-d': { id: 'acc-d', label: 'd@example.com', email: 'd@example.com', updatedAt: '2026-12-25T03:00:00.000Z', windows: [w('gemini-weekly', 0, '2026-12-28T02:00:00.000Z')] }
+      }
+    })
+    let activeId = 'acc-a'
+    const switched = []
+    const controller = createAgyQuotaController(orca, {
+      now: () => nowMs,
+      fetchRoster: async () => ({
+        activeAccountId: activeId,
+        selectedAccountId: activeId,
+        accounts: ['acc-a', 'acc-b', 'acc-c', 'acc-d'].map((id) => ({
+          id,
+          label: `${id}@example.com`,
+          email: `${id}@example.com`,
+          active: activeId === id,
+          origin: 'orca'
+        }))
+      }),
+      fetchQuota: async () => {
+        const err = new Error('agy is not signed in. Run agy in a terminal and sign in.')
+        err.kind = 'signed_out'
+        throw err
+      },
+      selectOrcaAccount: async (id) => {
+        switched.push(id)
+        activeId = id
+      },
+      setInterval: () => 1,
+      clearInterval: () => {}
+    })
+    await controller.hydrateFromCache()
+    const after = await controller.refresh({ reason: 'poll' })
+    // Tried acc-b, tripped on 2nd consecutive generic signed_out, restored acc-a, never touched acc-c or acc-d!
+    assert.deepEqual(switched, ['acc-b', 'acc-a'])
+    assert.equal(activeId, 'acc-a')
+    assert.equal(after.lastError?.kind, 'keychain_locked')
+    assert.equal(after.accounts.find((a) => a.id === 'acc-a').lastError?.kind, 'keychain_locked')
+    for (const id of ['acc-b', 'acc-c', 'acc-d']) {
+      assert.equal(after.accounts.find((a) => a.id === id).lastError, null, `${id} must not be poisoned with signed_out`)
+    }
+    const persisted = orca.storage.get(STORAGE_CACHE_KEY)
+    for (const id of ['acc-a', 'acc-b', 'acc-c', 'acc-d']) {
+      assert.equal(persisted.accounts[id].lastError, null, `${id} persisted cache must not store signed_out`)
+    }
+    assert.ok(orca.notifications.some((n) => n.title.includes('钥匙串')))
+    controller.dispose()
+  }
+
+  // Case 3: Real OAuth revocations (invalid_grant) on two accounts still mark both signed_out and land on healthy acc-c.
+  {
+    const orca = createFakeOrca({ autoSwitchEnabled: true, autoSwitchThresholdPercent: 98, globalResetFeedEnabled: false })
+    orca.storage.set(STORAGE_CACHE_KEY, {
+      version: 1,
+      credentialAccountIds: [],
+      accounts: {
+        'acc-a': { id: 'acc-a', label: 'a@example.com', email: 'a@example.com', updatedAt: '2026-12-25T03:00:00.000Z', windows: [w('gemini-weekly', 2, '2026-12-25T06:50:00.000Z')] },
+        'acc-b': { id: 'acc-b', label: 'b@example.com', email: 'b@example.com', updatedAt: '2026-12-25T03:00:00.000Z', windows: [w('gemini-weekly', 0, '2026-12-25T11:00:00.000Z')] },
+        'acc-c': { id: 'acc-c', label: 'c@example.com', email: 'c@example.com', updatedAt: '2026-12-25T03:00:00.000Z', windows: [w('gemini-weekly', 0, '2026-12-27T02:00:00.000Z')] }
+      }
+    })
+    let activeId = 'acc-a'
+    const switched = []
+    const controller = createAgyQuotaController(orca, {
+      now: () => nowMs,
+      fetchRoster: async () => ({
+        activeAccountId: activeId,
+        selectedAccountId: activeId,
+        accounts: ['acc-a', 'acc-b', 'acc-c'].map((id) => ({
+          id,
+          label: `${id}@example.com`,
+          email: `${id}@example.com`,
+          active: activeId === id,
+          origin: 'orca'
+        }))
+      }),
+      fetchQuota: async () => {
+        if (activeId === 'acc-a' || activeId === 'acc-b') {
+          const err = new Error('token refresh failed: oauth2: "invalid_grant"')
+          err.kind = 'signed_out'
+          throw err
+        }
+        return { windows: [w('gemini-weekly', 0, '2026-12-27T02:00:00.000Z')] }
+      },
+      selectOrcaAccount: async (id) => {
+        switched.push(id)
+        activeId = id
+      },
+      setInterval: () => 1,
+      clearInterval: () => {}
+    })
+    await controller.hydrateFromCache()
+    const after = await controller.refresh({ reason: 'poll' })
+    assert.deepEqual(switched, ['acc-b', 'acc-c'])
+    assert.equal(activeId, 'acc-c')
+    assert.equal(after.status, 'ok')
+    assert.equal(after.accounts.find((a) => a.id === 'acc-a').lastError?.kind, 'signed_out')
+    assert.equal(after.accounts.find((a) => a.id === 'acc-b').lastError?.kind, 'signed_out')
+    assert.equal(after.accounts.find((a) => a.id === 'acc-c').lastError, null)
+    controller.dispose()
+  }
 })
