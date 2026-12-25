@@ -15,8 +15,8 @@ export const DEFAULT_RESET_FEED_POLL_MS = 15 * 60_000
 /** Default hold window (minutes) after a manual account switch during which proactive EDF preemption pauses (0 = off). */
 export const DEFAULT_MANUAL_SWITCH_HOLD_MINUTES = 120
 export const MAX_MANUAL_SWITCH_HOLD_MINUTES = 24 * 60
-/** Google generally allows ~2 days of billing grace period past nominal expiry. */
-export const EXPIRY_GRACE_DAYS = 2
+/** Non-auto-renewing plans expire at end of day on their nominal expiry date (no billing grace period for agy). */
+export const EXPIRY_GRACE_DAYS = 0
 /** Proactive EDF switch requires the candidate deadline to be at least 2 hours earlier (absorbs 1-60m wakeup jitter). */
 export const PROACTIVE_DUE_MARGIN_MS = 2 * 60 * 60 * 1000
 /** Proactive EDF switch requires candidate usage <= threshold - 8% (e.g. <= 90% at 98% threshold, >= 10% headroom). */
@@ -401,7 +401,7 @@ export function clearGeminiWindowsForGlobalReset(windows, resetIso) {
  * Compute local end-of-day expiry bounds for non-auto-renewing accounts.
  * Auto-renewing accounts (`autoRenew === true`) ignore `expiresAt` because billing dates do not reset
  * weekly quota or terminate access (and ledger dates may lag auto-renewal).
- * Non-auto-renewing accounts stay eligible through a 2-day grace period (`hardDeathMs`).
+ * Non-auto-renewing accounts expire at end of day on `expiresAt` (`hardDeathMs`, no grace period by default).
  */
 export function accountExpiryBounds(account, graceDays = EXPIRY_GRACE_DAYS) {
   if (account?.autoRenew === true) {
@@ -717,8 +717,8 @@ function accountExpiryAtMs(account, nowMs) {
 /**
  * Evaluate a cached account's usable headroom and EDF (Earliest Deadline First) schedule.
  * Usable remaining is the bottleneck across active windows in the group: `100 - max(usedPct)`.
- * `dueAtMs` is `min(weeklyResetAtMs ?? now + 7d, hardDeathMs)` where `hardDeathMs = expiresAt + 2d`
- * (ignored when `autoRenew === true`). 5h-only accounts without a weekly window use `now + 7d` so
+ * `dueAtMs` is `min(weeklyResetAtMs ?? now + 7d, hardDeathMs)` where `hardDeathMs` is end-of-day on `expiresAt`
+ * (plus `EXPIRY_GRACE_DAYS`, currently 0; ignored when `autoRenew === true`). 5h-only accounts without a weekly window use `now + 7d` so
  * they never preempt weekly accounts every 5 hours.
  * A weekly 0% older than 6 hours without a `globalResetAt` mark or a recent passed reset is unknown.
  */
@@ -1006,7 +1006,7 @@ export function compareSwitchScores(a, b) {
 /**
  * Select the best eligible Orca Antigravity account from the switch pool using pure EDF
  * (Earliest Deadline First) with 5h rate-cap tier protection:
- * 1. Exclude accounts at/above `maxUsedPct` (default 98%), 0% remaining, excluded, expired (+2d grace; autoRenew ignored), or blocked.
+ * 1. Exclude accounts at/above `maxUsedPct` (default 98%), 0% remaining, excluded, expired (no grace period; autoRenew ignored), or blocked.
  * 2. Tier 0 (5h rate cap < 90%; weekly 90-97% stays Tier 0 so expiring weekly budget is drained)
  *    goes ahead of Tier 1 (5h rate cap 90-97%).
  * 3. Inside Tier 0, sort strictly by earliest effective deadline `dueAtMs = min(weeklyReset ?? now+7d, hardDeath)`
@@ -1152,7 +1152,7 @@ function classifyDisplayAccount(account, { nowMs, strategy, maxUsedPct, fiveHour
  * 4. Unknown/stale-quota switch-pool accounts (needing refresh)
  * 5. Exhausted switch-pool accounts (soonest due/reset first)
  * 6. Out-of-pool healthy accounts (manually excluded → paused → local-only)
- * 7. Expired non-auto-renewing accounts (past +2d grace period)
+ * 7. Expired non-auto-renewing accounts (past end of day on `expiresAt`)
  * 8. Blocked / unavailable accounts (signed_out, tos_disabled, no_quota, region/verification/ineligible)
  */
 export function sortAccountsForDisplay(accounts = [], options = {}) {
