@@ -1124,7 +1124,7 @@ test('public release manifest and subscription defaults contain no private paths
   const manifest = JSON.parse(readFileSync(join(PLUGIN_DIR, 'orca-plugin.json'), 'utf8'))
   assert.equal(manifest.manifestVersion, 2)
   assert.equal(manifest.id, 'antigravity-usage')
-  assert.equal(manifest.version, '1.7.2')
+  assert.equal(manifest.version, '1.7.3')
   const autoSwitchSetting = manifest.contributes.settings.find((item) => item.key === 'autoSwitchEnabled')
   assert.equal(autoSwitchSetting?.default, false)
   const autoWakeupSetting = manifest.contributes.settings.find((item) => item.key === 'autoWakeupEnabled')
@@ -4560,7 +4560,7 @@ test('region-unsupported error on active account is saved verbatim and auto-swit
   controller.dispose()
 })
 
-test('EDF selection prioritizes earliest deadline (reset or +2d grace expiry), guards 5h>=90%, and keeps expiring weekly<98%', async () => {
+test('EDF selection prioritizes earliest deadline (reset or end-of-day expiry), guards 5h>=90%, and keeps expiring weekly<98%', async () => {
   const { selectBestSwitchCandidate, evaluateProactiveSwitch } = await import('./global-reset.mjs')
   const nowMs = Date.parse('2026-12-06T03:00:00.000Z')
   const makeAccount = (id, windows, extra = {}) => ({
@@ -6386,15 +6386,16 @@ test('bonus global reset keeps original future reset time in switch ranking, ski
   assert.match(joined, /重置/)
 })
 
-test('EDF expiry +2d grace period, autoRenew exemption, 5h-only guard, and either-strategy min deadline', async () => {
-  const { isAccountExpired, selectBestSwitchCandidate, strategySwitchHeadroom } = await import('./global-reset.mjs')
+test('EDF expiry has no grace period, preserves autoRenew exemption, 5h-only guard, and either-strategy min deadline', async () => {
+  const { EXPIRY_GRACE_DAYS, isAccountExpired, selectBestSwitchCandidate, strategySwitchHeadroom } = await import('./global-reset.mjs')
   const nowMs = new Date(2026, 11, 25, 11, 0, 0).getTime()
 
+  assert.equal(EXPIRY_GRACE_DAYS, 0)
   // Auto-renew account past CSV billing date (e.g. 2026-12-24 on 12-25) stays eligible and ignores expiresAt.
   assert.equal(isAccountExpired({ expiresAt: '2026-12-24', autoRenew: true }, nowMs), false)
-  // Non-auto-renew account within +2d grace period (12-24 + 2d = 12-26 23:59) stays eligible; past +2d (12-22) is expired.
-  assert.equal(isAccountExpired({ expiresAt: '2026-12-24', autoRenew: false }, nowMs), false)
-  assert.equal(isAccountExpired({ expiresAt: '2026-12-22', autoRenew: false }, nowMs), true)
+  // Non-auto-renew account expires at end of day on expiresAt (no grace period): 12-24 is expired on 12-25, 12-25 stays eligible until 23:59:59.999.
+  assert.equal(isAccountExpired({ expiresAt: '2026-12-24', autoRenew: false }, nowMs), true)
+  assert.equal(isAccountExpired({ expiresAt: '2026-12-25', autoRenew: false }, nowMs), false)
 
   const makeAcc = (id, windows, extra = {}) => ({
     id,
@@ -6406,7 +6407,7 @@ test('EDF expiry +2d grace period, autoRenew exemption, 5h-only guard, and eithe
     ...extra
   })
 
-  // Galaxy (autoRenew, resets 12-27) is NOT dropped and beats 12-28 accounts; 5h-only account does not preempt weekly.
+  // Galaxy (autoRenew, resets 12-27) is NOT dropped and beats 12-28 accounts; 5h-only account does not preempt weekly; non-auto-renew 12-24 is expired.
   const ranked = selectBestSwitchCandidate(
     [
       makeAcc('five-hour-only', [
@@ -6418,14 +6419,14 @@ test('EDF expiry +2d grace period, autoRenew exemption, 5h-only guard, and eithe
         { expiresAt: '2026-12-24', autoRenew: true }
       ),
       makeAcc(
-        'futu-grace',
+        'futu-active',
         [{ id: 'gemini-weekly', group: 'Gemini', window: 'weekly', usedPct: 1, resetsAt: new Date(2026, 11, 29, 7, 25, 0).toISOString() }],
         { expiresAt: '2026-12-28', autoRenew: false }
       ),
       makeAcc(
-        'expired-past-grace',
+        'expired-yesterday',
         [{ id: 'gemini-weekly', group: 'Gemini', window: 'weekly', usedPct: 0, resetsAt: new Date(2026, 11, 25, 13, 0, 0).toISOString() }],
-        { expiresAt: '2026-12-22', autoRenew: false }
+        { expiresAt: '2026-12-24', autoRenew: false }
       )
     ],
     { nowMs }
@@ -6433,8 +6434,8 @@ test('EDF expiry +2d grace period, autoRenew exemption, 5h-only guard, and eithe
   assert.equal(ranked.candidate.id, 'galaxy')
   assert.equal(ranked.eligibleCount, 3)
 
-  // Non-auto-renew account in grace period (12-24 + 2d = 12-26 23:59) beats a 12-27 reset because hardDeath < 12-27.
-  const graceUrgent = selectBestSwitchCandidate(
+  // Non-auto-renew account expiring tomorrow end-of-day (12-26 23:59) beats a 12-27 reset because hardDeath < 12-27.
+  const expiryUrgent = selectBestSwitchCandidate(
     [
       makeAcc(
         'galaxy',
@@ -6442,15 +6443,15 @@ test('EDF expiry +2d grace period, autoRenew exemption, 5h-only guard, and eithe
         { expiresAt: '2026-12-24', autoRenew: true }
       ),
       makeAcc(
-        'dying-in-grace',
+        'dying-soon',
         [{ id: 'gemini-weekly', group: 'Gemini', window: 'weekly', usedPct: 10, resetsAt: new Date(2026, 11, 30, 10, 0, 0).toISOString() }],
-        { expiresAt: '2026-12-24', autoRenew: false }
+        { expiresAt: '2026-12-26', autoRenew: false }
       )
     ],
     { nowMs }
   )
-  assert.equal(graceUrgent.candidate.id, 'dying-in-grace')
-  assert.equal(graceUrgent.isExpiryDriven, true)
+  assert.equal(expiryUrgent.candidate.id, 'dying-soon')
+  assert.equal(expiryUrgent.isExpiryDriven, true)
 
   // Stale (>6h) weekly reading whose reset just passed recently is treated as known (0%), not dropped.
   const justReset = selectBestSwitchCandidate(
@@ -7132,7 +7133,7 @@ test('sortAccountsForDisplay puts active first, follows exact EDF auto-switch or
     { id: 'tier1-high', label: 't1-high@example.com', active: false, inSwitchPool: true, hasCredential: true, updatedAt: nowIso, windows: makeWin(20, '2026-12-28T00:00:00.000Z', 91) },
     // Tier 0 (5h < 90%, EDF order)
     { id: 'tier0-latest', label: 't0-latest@example.com', active: false, inSwitchPool: true, hasCredential: true, updatedAt: nowIso, autoRenew: true, expiresAt: '2026-12-25', windows: makeWin(5, '2026-12-31T00:00:00.000Z') },
-    { id: 'tier0-expiry', label: 't0-expiry@example.com', active: false, inSwitchPool: true, hasCredential: true, updatedAt: nowIso, autoRenew: false, expiresAt: '2026-12-24', windows: makeWin(20, '2026-12-31T00:00:00.000Z') },
+    { id: 'tier0-expiry', label: 't0-expiry@example.com', active: false, inSwitchPool: true, hasCredential: true, updatedAt: nowIso, autoRenew: false, expiresAt: '2026-12-26', windows: makeWin(20, '2026-12-31T00:00:00.000Z') },
     { id: 'tier0-soon-reset', label: 't0-reset@example.com', active: false, inSwitchPool: true, hasCredential: true, updatedAt: nowIso, windows: makeWin(50, '2026-12-28T00:00:00.000Z') },
     // Active account (even if exhausted or blocked, stays first)
     { id: 'active-now', label: 'active@example.com', active: true, inSwitchPool: true, hasCredential: true, updatedAt: nowIso, windows: makeWin(99, '2026-12-31T00:00:00.000Z'), lastError: { kind: 'tos_disabled', message: 'disabled' } }

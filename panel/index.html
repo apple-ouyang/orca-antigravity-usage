@@ -1785,10 +1785,10 @@
           var autoSwitchSummary = zh
             ? '触发条件：① 当前号达到 ' +
               thresholdLabel +
-              ' 或异常时自动救场；② 全局重置、当前号自己重置跳到下周、或池里出现截止早至少 2 小时且余量 ≥ 10% 的健康号时，主动切去先把快重置/快到期（含 2 天宽限期、自动续订除外）的额度烧满：'
+              ' 或异常时自动救场；② 全局重置、当前号自己重置跳到下周、或池里出现截止早至少 2 小时且余量 ≥ 10% 的健康号时，主动切去先把快重置/快到期（无宽限期、自动续订除外）的额度烧满：'
             : 'Triggers on (1) active account >= ' +
               thresholdLabel +
-              ' or blocked, or (2) proactive Earliest-Deadline-First rotation after global/cycle resets when a healthy pooled account (5h < 90%, >= 10% left) resets or expires (+2d grace, auto-renew exempt) at least 2h sooner:'
+              ' or blocked, or (2) proactive Earliest-Deadline-First rotation after global/cycle resets when a healthy pooled account (5h < 90%, >= 10% left) resets or expires (no grace period, auto-renew exempt) at least 2h sooner:'
           var autoSwitchBullets = zh
             ? [
                 ['仅 Gemini（默认）', '仅看 Gemini 5h/周额度，Claude/GPT 用完不切；按最早重置/到期顺序先烧满快截止的号。'],
