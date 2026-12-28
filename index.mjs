@@ -34,6 +34,7 @@ import {
   DEFAULT_MANUAL_SWITCH_HOLD_MINUTES,
   DEFAULT_RESET_FEED_POLL_MS,
   PROACTIVE_DUE_MARGIN_MS,
+  SWITCH_READING_MAX_AGE_MS,
   applyGlobalGeminiResetToCache,
   buildAutoSwitchPlan,
   clearGeminiWindowsForGlobalReset,
@@ -42,6 +43,7 @@ import {
   evaluateProactiveSwitch,
   evaluateWindowThresholds,
   fetchResetFeedText,
+  isAccountExpired,
   isSafeResetFeedUrl,
   latestResetEventFromRss,
   isCachedLoginDead,
@@ -1539,6 +1541,10 @@ function delayMs(ms) {
 }
 
 const CLOCK_TICK_INTERVAL_MS = 60_000
+const DEFAULT_BACKUP_REFRESH_MAX_AGE_MS = 4 * 60 * 60 * 1000
+const DEFAULT_BACKUP_REFRESH_RETRY_COOLDOWN_MS = 30 * 60 * 1000
+const PRE_SWITCH_BACKUP_REFRESH_RETRY_COOLDOWN_MS = 5 * 60 * 1000
+const PRE_SWITCH_BACKUP_REFRESH_LIMIT = 3
 
 export function createAgyQuotaController(orca, options = {}) {
   const now = options.now ?? (() => Date.now())
@@ -1574,6 +1580,11 @@ export function createAgyQuotaController(orca, options = {}) {
   const autoSwitchCooldownMs = options.autoSwitchCooldownMs ?? DEFAULT_AUTO_SWITCH_COOLDOWN_MS
   const autoSwitchPingPongMs = options.autoSwitchPingPongMs ?? DEFAULT_AUTO_SWITCH_PINGPONG_MS
   const resetFeedPollMs = options.resetFeedPollMs ?? DEFAULT_RESET_FEED_POLL_MS
+  const backupRefreshEnabled =
+    options.backupRefreshEnabled ?? (!options.fetchQuota || Boolean(options.fetchQuotaWithCredential))
+  const backupRefreshMaxAgeMs = options.backupRefreshMaxAgeMs ?? DEFAULT_BACKUP_REFRESH_MAX_AGE_MS
+  const backupRefreshRetryCooldownMs =
+    options.backupRefreshRetryCooldownMs ?? DEFAULT_BACKUP_REFRESH_RETRY_COOLDOWN_MS
   const findServiceDisabled =
     options.findServiceDisabled ??
     (options.fetchQuota ? async () => null : (sinceMs) => findTosDisabledSince(agyCliLogDir(options.home), sinceMs))
@@ -1773,6 +1784,7 @@ export function createAgyQuotaController(orca, options = {}) {
   let lastAutoSwitchAtMs = 0
   let lastAutoSwitch = null
   const recentAutoSwitchFromIds = new Map()
+  const lastBackupRefreshAttemptById = new Map()
   const refreshingIds = new Set()
   let pollTimer = null
   let clockTimer = null
@@ -3508,6 +3520,9 @@ export function createAgyQuotaController(orca, options = {}) {
       if (effectiveAutoWakeupEnabled() && !disposed) {
         await runWeeklyWakeupTick().catch(() => {})
       }
+      if (reason === 'poll' && !disposed) {
+        await refreshStaleSavedBackups({ maxCount: 1 }).catch(() => {})
+      }
       if (reason !== 'account-switch' && reason !== 'auto-switch' && !disposed) {
         await maybeAutoSwitch(reason).catch(() => {})
       }
@@ -3699,10 +3714,80 @@ export function createAgyQuotaController(orca, options = {}) {
       await syncStatusBar()
       postStateToPanels()
     }
-    if (!inFlightBatch && !disposed && effectiveAutoSwitchEnabled()) {
+    if (opts.skipAutoSwitch !== true && !inFlightBatch && !disposed && effectiveAutoSwitchEnabled()) {
       await maybeAutoSwitch('refresh-account').catch(() => {})
     }
     return getPublicState()
+  }
+
+  function accountNeedsBackupRefresh(account, nowMs, maxAgeMs) {
+    if (!account || account.active || account.origin !== 'orca') {
+      return false
+    }
+    if (account.hasCredential !== true || account.inSwitchPool === false || account.paused === true) {
+      return false
+    }
+    if (refreshingIds.has(account.id)) {
+      return false
+    }
+    if (isAccountExpired(account, nowMs) || isCachedSwitchBlocked(account)) {
+      return false
+    }
+    const updatedAtMs = account.updatedAt ? Date.parse(account.updatedAt) : Number.NaN
+    if (!Number.isFinite(updatedAtMs) || nowMs - updatedAtMs >= maxAgeMs) {
+      return true
+    }
+    if (!Array.isArray(account.windows) || account.windows.length === 0) {
+      return true
+    }
+    for (const window of account.windows) {
+      if (window?.window !== 'weekly' || !window?.resetsAt) {
+        continue
+      }
+      const resetTs = Date.parse(window.resetsAt)
+      if (Number.isFinite(resetTs) && resetTs > updatedAtMs && resetTs <= nowMs) {
+        return true
+      }
+    }
+    return false
+  }
+
+  async function refreshStaleSavedBackups({
+    maxCount = 1,
+    maxAgeMs = backupRefreshMaxAgeMs,
+    retryCooldownMs = backupRefreshRetryCooldownMs
+  } = {}) {
+    if (!backupRefreshEnabled || disposed || inFlightBatch || switchingAccountId) {
+      return 0
+    }
+    if (remoteModeState.mode === 'remote') {
+      return 0
+    }
+    const nowMs = now()
+    const staleBackups = rebuildAccounts()
+      .filter((account) => {
+        if (!accountNeedsBackupRefresh(account, nowMs, maxAgeMs)) {
+          return false
+        }
+        const lastAttempt = lastBackupRefreshAttemptById.get(account.id)
+        return !Number.isFinite(lastAttempt) || nowMs - lastAttempt >= retryCooldownMs
+      })
+      .sort((a, b) => {
+        const aTs = a.updatedAt ? Date.parse(a.updatedAt) : Number.NEGATIVE_INFINITY
+        const bTs = b.updatedAt ? Date.parse(b.updatedAt) : Number.NEGATIVE_INFINITY
+        return aTs - bTs
+      })
+      .slice(0, Math.max(0, maxCount))
+    let refreshedCount = 0
+    for (const account of staleBackups) {
+      if (disposed || inFlightBatch || switchingAccountId) {
+        break
+      }
+      lastBackupRefreshAttemptById.set(account.id, now())
+      await refreshAccount(account.id, { sandboxOnly: true, skipAutoSwitch: true }).catch(() => {})
+      refreshedCount += 1
+    }
+    return refreshedCount
   }
 
   async function captureCurrentAccount() {
@@ -4614,6 +4699,11 @@ export function createAgyQuotaController(orca, options = {}) {
     }
     const strategy = normalizeAutoSwitchStrategy(opts.strategy ?? effectiveAutoSwitchStrategy())
     const bucketName = strategyBucketDisplayName(strategy)
+    await refreshStaleSavedBackups({
+      maxCount: PRE_SWITCH_BACKUP_REFRESH_LIMIT,
+      maxAgeMs: SWITCH_READING_MAX_AGE_MS,
+      retryCooldownMs: PRE_SWITCH_BACKUP_REFRESH_RETRY_COOLDOWN_MS
+    }).catch(() => 0)
     const accounts = rebuildAccounts()
     const active = accounts.find((account) => account.active) ?? null
     const thresholds = effectiveSwitchThresholds()
@@ -4855,8 +4945,15 @@ export function createAgyQuotaController(orca, options = {}) {
     }
 
     if (!isProactive) {
-      best = selectBestSwitchCandidate(accounts, {
-        nowMs,
+      const refreshedBackups = await refreshStaleSavedBackups({
+        maxCount: PRE_SWITCH_BACKUP_REFRESH_LIMIT,
+        maxAgeMs: SWITCH_READING_MAX_AGE_MS,
+        retryCooldownMs: PRE_SWITCH_BACKUP_REFRESH_RETRY_COOLDOWN_MS
+      }).catch(() => 0)
+      const selectionAccounts = refreshedBackups > 0 ? rebuildAccounts() : accounts
+      const selectionNowMs = refreshedBackups > 0 ? now() : nowMs
+      best = selectBestSwitchCandidate(selectionAccounts, {
+        nowMs: selectionNowMs,
         maxUsedPct: thresholds.maxUsedPct,
         fiveHourMaxUsedPct: thresholds.fiveHourPct,
         weeklyMaxUsedPct: thresholds.weeklyPct,
@@ -4867,8 +4964,8 @@ export function createAgyQuotaController(orca, options = {}) {
       })
       if (!best.candidate && recentAutoSwitchFromIds.size > 0) {
         recentAutoSwitchFromIds.clear()
-        best = selectBestSwitchCandidate(accounts, {
-          nowMs,
+        best = selectBestSwitchCandidate(selectionAccounts, {
+          nowMs: selectionNowMs,
           maxUsedPct: thresholds.maxUsedPct,
           fiveHourMaxUsedPct: thresholds.fiveHourPct,
           weeklyMaxUsedPct: thresholds.weeklyPct,

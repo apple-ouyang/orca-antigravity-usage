@@ -720,17 +720,21 @@ function accountExpiryAtMs(account, nowMs) {
  * `dueAtMs` is `min(weeklyResetAtMs ?? now + 7d, hardDeathMs)` where `hardDeathMs` is end-of-day on `expiresAt`
  * (plus `EXPIRY_GRACE_DAYS`, currently 0; ignored when `autoRenew === true`). 5h-only accounts without a weekly window use `now + 7d` so
  * they never preempt weekly accounts every 5 hours.
- * A weekly 0% older than 6 hours without a `globalResetAt` mark or a recent passed reset is unknown.
+ * Cached weekly 0% readings with a valid `updatedAt` (or passed/global reset) remain EDF-eligible so idle backups
+ * and post-reset accounts are not skipped behind later-deadline accounts; `staleZero` only breaks ties within the
+ * same deadline hour bucket in favor of fresher readings.
  */
 function windowGroupSwitchHeadroom(windows, predicate, nowMs = Date.now(), updatedAt = null, account = null) {
   const updatedAtMs =
     typeof updatedAt === 'number' ? updatedAt : typeof updatedAt === 'string' ? Date.parse(updatedAt) : Number.NaN
+  const hasKnownUpdatedAt = Number.isFinite(updatedAtMs)
   const fresh = readingIsFresh(updatedAtMs, nowMs)
   const matchingWindows = (Array.isArray(windows) ? windows : []).filter((window) => predicate(window))
   if (matchingWindows.length === 0) {
     return {
       hasGroup: false,
       known: false,
+      staleZero: false,
       maxUsedPct: null,
       remainingPct: 0,
       weeklyRemainingPct: null,
@@ -752,6 +756,8 @@ function windowGroupSwitchHeadroom(windows, predicate, nowMs = Date.now(), updat
   let weeklyResetAtMs = null
   let fiveHourResetAtMs = null
   let hasUnknownWeekly = false
+  let staleWeeklyZero = false
+  let staleFiveHourZero = false
 
   for (const window of matchingWindows) {
     const eff = effectiveWindowUsedPct(window, nowMs, true)
@@ -766,9 +772,12 @@ function windowGroupSwitchHeadroom(windows, predicate, nowMs = Date.now(), updat
     const futureReset = hasValidReset && resetTs > nowMs ? resetTs : null
 
     if (window.window === 'weekly') {
-      if (!fresh && !hasGlobalReset && !resetFresh && eff === 0) {
+      if (!hasKnownUpdatedAt && !hasGlobalReset && !resetPassed && eff === 0) {
         hasUnknownWeekly = true
         continue
+      }
+      if (!fresh && !hasGlobalReset && !resetFresh && eff === 0) {
+        staleWeeklyZero = true
       }
       weeklyUsedPct = weeklyUsedPct === null ? eff : Math.max(weeklyUsedPct, eff)
       maxUsedPct = maxUsedPct === null ? eff : Math.max(maxUsedPct, eff)
@@ -778,8 +787,11 @@ function windowGroupSwitchHeadroom(windows, predicate, nowMs = Date.now(), updat
       continue
     }
 
-    if (fresh || hasGlobalReset || resetPassed || eff > 0) {
+    if (fresh || hasGlobalReset || resetPassed || eff > 0 || hasKnownUpdatedAt) {
       if (window.window === '5h') {
+        if (!fresh && !hasGlobalReset && !resetPassed && eff === 0) {
+          staleFiveHourZero = true
+        }
         fiveHourUsedPct = fiveHourUsedPct === null ? eff : Math.max(fiveHourUsedPct, eff)
         if (futureReset !== null && (fiveHourResetAtMs === null || futureReset < fiveHourResetAtMs)) {
           fiveHourResetAtMs = futureReset
@@ -793,6 +805,7 @@ function windowGroupSwitchHeadroom(windows, predicate, nowMs = Date.now(), updat
     return {
       hasGroup: true,
       known: false,
+      staleZero: false,
       maxUsedPct: null,
       remainingPct: 0,
       weeklyRemainingPct: null,
@@ -825,6 +838,7 @@ function windowGroupSwitchHeadroom(windows, predicate, nowMs = Date.now(), updat
   return {
     hasGroup: true,
     known: true,
+    staleZero: staleWeeklyZero || (weeklyUsedPct === null && staleFiveHourZero),
     maxUsedPct,
     remainingPct,
     weeklyRemainingPct,
@@ -894,6 +908,7 @@ export function strategySwitchHeadroom(
       return {
         hasGroup: true,
         known: true,
+        staleZero: gemini.staleZero === true || opus.staleZero === true,
         maxUsedPct,
         remainingPct,
         weeklyRemainingPct,
@@ -954,6 +969,7 @@ function buildSwitchScore(account, headroom, { hasQuota, tier }) {
       account,
       hasQuota: false,
       tier,
+      staleZero: false,
       pacePerHour: -1,
       weeklyResetAtMs: null,
       fiveHourResetAtMs: null,
@@ -970,6 +986,7 @@ function buildSwitchScore(account, headroom, { hasQuota, tier }) {
     account,
     hasQuota: true,
     tier,
+    staleZero: headroom.staleZero === true,
     pacePerHour: headroom.pacePerHour,
     weeklyResetAtMs: headroom.weeklyResetAtMs,
     fiveHourResetAtMs: headroom.fiveHourResetAtMs,
@@ -992,6 +1009,7 @@ export function compareSwitchScores(a, b) {
     if (a.isExpiryDriven !== b.isExpiryDriven) return Number(b.isExpiryDriven) - Number(a.isExpiryDriven)
     const expiryCmp = compareOptionalHourBucket(a.expiryAtMs, b.expiryAtMs)
     if (expiryCmp !== 0) return expiryCmp
+    if (a.staleZero !== b.staleZero) return Number(a.staleZero) - Number(b.staleZero)
     if (a.geminiRemaining !== b.geminiRemaining) return b.geminiRemaining - a.geminiRemaining
     if (a.weeklyRemaining !== b.weeklyRemaining) return b.weeklyRemaining - a.weeklyRemaining
     const fiveHourCmp = compareOptionalHourBucket(a.fiveHourResetAtMs, b.fiveHourResetAtMs)

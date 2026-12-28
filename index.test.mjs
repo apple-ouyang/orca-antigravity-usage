@@ -1124,7 +1124,7 @@ test('public release manifest and subscription defaults contain no private paths
   const manifest = JSON.parse(readFileSync(join(PLUGIN_DIR, 'orca-plugin.json'), 'utf8'))
   assert.equal(manifest.manifestVersion, 2)
   assert.equal(manifest.id, 'antigravity-usage')
-  assert.equal(manifest.version, '1.7.3')
+  assert.equal(manifest.version, '1.7.4')
   const autoSwitchSetting = manifest.contributes.settings.find((item) => item.key === 'autoSwitchEnabled')
   assert.equal(autoSwitchSetting?.default, false)
   const autoWakeupSetting = manifest.contributes.settings.find((item) => item.key === 'autoWakeupEnabled')
@@ -1637,7 +1637,7 @@ test('switch candidate ranks strictly by highest usable Gemini remaining, ignori
   assert.equal(skippedEmpty.eligibleCount, 1)
 })
 
-test('a weekly 0% older than 6 hours is not a full switch candidate', async () => {
+test('a weekly 0% older than 6 hours keeps EDF priority on earlier deadline while losing same-deadline ties to fresh readings', async () => {
   const { selectBestSwitchCandidate, SWITCH_READING_MAX_AGE_MS } = await import('./global-reset.mjs')
   const nowMs = Date.parse('2026-12-05T06:00:00.000Z')
   const weekly = (id, group, usedPct, extra = {}) => ({
@@ -1660,6 +1660,7 @@ test('a weekly 0% older than 6 hours is not a full switch candidate', async () =
   const staleAt = new Date(nowMs - SWITCH_READING_MAX_AGE_MS - 1).toISOString()
   const edgeAt = new Date(nowMs - SWITCH_READING_MAX_AGE_MS).toISOString()
 
+  // Same deadline hour: fresh reading wins the tie over stale 0%, while stale 0% remains eligible.
   const staleZero = selectBestSwitchCandidate(
     [
       account('stale-zero', staleAt, [weekly('gemini-weekly', 'Gemini', 0), weekly('3p-weekly', 'Claude/GPT', 0)]),
@@ -1668,7 +1669,44 @@ test('a weekly 0% older than 6 hours is not a full switch candidate', async () =
     { nowMs }
   )
   assert.equal(staleZero.candidate.id, 'fresh-partial')
-  assert.equal(staleZero.eligibleCount, 1)
+  assert.equal(staleZero.eligibleCount, 2)
+
+  // Earlier deadline: idle stale 0% (resets in 2d) beats fresher partial (resets in 6d).
+  const earlierStaleZero = selectBestSwitchCandidate(
+    [
+      account('idle-soon', staleAt, [
+        weekly('gemini-weekly', 'Gemini', 0, { resetsAt: '2026-12-07T06:00:00.000Z' }),
+        weekly('3p-weekly', 'Claude/GPT', 38, { resetsAt: '2026-12-07T12:00:00.000Z' })
+      ]),
+      account('fresh-later', freshAt, [
+        weekly('gemini-weekly', 'Gemini', 18, { resetsAt: '2026-12-11T06:00:00.000Z' }),
+        weekly('3p-weekly', 'Claude/GPT', 100, { resetsAt: '2026-12-05T14:00:00.000Z' })
+      ])
+    ],
+    { nowMs }
+  )
+  assert.equal(earlierStaleZero.candidate.id, 'idle-soon')
+  assert.equal(earlierStaleZero.eligibleCount, 2)
+
+  // Missing updatedAt without a reset mark remains unknown.
+  const undatedZero = selectBestSwitchCandidate(
+    [account('undated-zero', null, [weekly('gemini-weekly', 'Gemini', 0)])],
+    { nowMs }
+  )
+  assert.equal(undatedZero.candidate, null)
+  assert.equal(undatedZero.eligibleCount, 0)
+
+  // Previously exhausted account whose reset passed > 6 hours ago stays eligible instead of disappearing.
+  const postResetPassed = selectBestSwitchCandidate(
+    [
+      account('post-reset', '2026-12-01T00:00:00.000Z', [
+        weekly('gemini-weekly', 'Gemini', 95, { resetsAt: '2026-12-04T20:00:00.000Z' })
+      ])
+    ],
+    { nowMs }
+  )
+  assert.equal(postResetPassed.candidate.id, 'post-reset')
+  assert.equal(postResetPassed.geminiRemainingPct, 100)
 
   const freshZero = selectBestSwitchCandidate(
     [
@@ -7125,8 +7163,9 @@ test('sortAccountsForDisplay puts active first, follows exact EDF auto-switch or
     // Exhausted in pool
     { id: 'exhausted-late', label: 'ex-late@example.com', active: false, inSwitchPool: true, hasCredential: true, updatedAt: nowIso, windows: makeWin(99, '2026-12-30T00:00:00.000Z') },
     { id: 'exhausted-soon', label: 'ex-soon@example.com', active: false, inSwitchPool: true, hasCredential: true, updatedAt: nowIso, windows: makeWin(100, '2026-12-26T12:00:00.000Z') },
-    // Stale unknown (weekly 0% older than 6h) & unread
-    { id: 'stale-unknown', label: 'stale@example.com', active: false, inSwitchPool: true, hasCredential: true, updatedAt: '2026-12-24T12:00:00.000Z', windows: makeWin(0, '2026-12-30T00:00:00.000Z') },
+    // Unknown (undated weekly 0%) & unread, plus idle stale-0% that stays in Tier 0 EDF
+    { id: 'stale-unknown', label: 'stale@example.com', active: false, inSwitchPool: true, hasCredential: true, updatedAt: null, windows: makeWin(0, '2026-12-30T00:00:00.000Z') },
+    { id: 'tier0-idle-zero', label: 'idle0@example.com', active: false, inSwitchPool: true, hasCredential: false, updatedAt: '2026-12-22T02:00:00.000Z', windows: makeWin(0, '2026-12-29T00:00:00.000Z', 0, '2026-12-22T07:00:00.000Z') },
     { id: 'unread', label: 'unread@example.com', active: false, inSwitchPool: true, hasCredential: true, updatedAt: null, windows: null },
     // Tier 1 (5h >= 90%)
     { id: 'tier1-low', label: 't1-low@example.com', active: false, inSwitchPool: true, hasCredential: true, updatedAt: nowIso, windows: makeWin(40, '2026-12-26T00:00:00.000Z', 95) },
@@ -7146,6 +7185,7 @@ test('sortAccountsForDisplay puts active first, follows exact EDF auto-switch or
       'active-now',
       'tier0-expiry', // hardDeath = 2026-12-26T23:59:59 local (earliest deadline)
       'tier0-soon-reset', // weekly reset 2026-12-28T00:00Z
+      'tier0-idle-zero', // 3d-old cached 0% still ranks by EDF (2026-12-29T00:00Z < 2026-12-31)
       'tier0-latest', // autoRenew ignores ledger expiry 2026-12-25, uses weekly reset 2026-12-31
       'tier1-high', // 5h 91% (remaining 9%)
       'tier1-low', // 5h 95% (remaining 5%)
@@ -7669,5 +7709,211 @@ test('syncRosterOnly picks up external CLI mode change from storage without rest
   assert.equal(stateAfter.effectivePollIntervalMinutes, 2)
   assert.ok(intervals.some((h) => !h.cleared && h.ms === 2 * 60_000))
   assert.equal(activeId, 'acc-2', 'live sync into burst mode should immediately hot-switch active 5h=91% account')
+  controller.dispose()
+})
+
+test('burst auto-switch prefers 3d-idle 0% earlier-reset account over fresher 6d-reset account, and keeps saved backups fresh', async () => {
+  const nowIso = '2026-12-28T11:45:07.000Z'
+  let nowMs = Date.parse(nowIso)
+  let activeId = 'acc-ceg'
+  const selectHistory = []
+  const sandboxRefreshed = []
+
+  const liveQuotas = {
+    'acc-ceg': [
+      { id: 'gemini-weekly', group: 'Gemini', groupShort: 'Gm', window: 'weekly', label: 'Gemini 每周', usedPct: 48, resetsAt: '2027-01-04T03:49:45.000Z' },
+      { id: 'gemini-5h', group: 'Gemini', groupShort: 'Gm', window: '5h', label: 'Gemini 5 小时', usedPct: 90, resetsAt: '2026-12-28T14:50:09.000Z' }
+    ],
+    'acc-leo1': [
+      { id: 'gemini-weekly', group: 'Gemini', groupShort: 'Gm', window: 'weekly', label: 'Gemini 每周', usedPct: 0, resetsAt: '2026-12-31T02:23:02.000Z' },
+      { id: 'gemini-5h', group: 'Gemini', groupShort: 'Gm', window: '5h', label: 'Gemini 5 小时', usedPct: 0, resetsAt: '2026-12-28T16:45:07.000Z' }
+    ],
+    'acc-wang': [
+      { id: 'gemini-weekly', group: 'Gemini', groupShort: 'Gm', window: 'weekly', label: 'Gemini 每周', usedPct: 0, resetsAt: '2027-01-02T08:23:29.000Z' },
+      { id: 'gemini-5h', group: 'Gemini', groupShort: 'Gm', window: '5h', label: 'Gemini 5 小时', usedPct: 0, resetsAt: '2026-12-28T16:45:07.000Z' }
+    ],
+    'acc-amber': [
+      { id: 'gemini-weekly', group: 'Gemini', groupShort: 'Gm', window: 'weekly', label: 'Gemini 每周', usedPct: 18, resetsAt: '2027-01-04T07:12:46.000Z' },
+      { id: 'gemini-5h', group: 'Gemini', groupShort: 'Gm', window: '5h', label: 'Gemini 5 小时', usedPct: 69, resetsAt: '2026-12-28T13:25:20.000Z' }
+    ]
+  }
+
+  const orca = createFakeOrca({
+    settings: { autoSwitchEnabled: true, autoSwitchMode: 'burst' }
+  })
+  const credWang = makeCredJson({ email: 'wang@example.com', subject: 'sub-wang', accessToken: 'tok-wang' })
+  orca.secrets.set(secretKeyForAccount('acc-wang'), credWang)
+  orca.storage.set(STORAGE_CACHE_KEY, {
+    version: 1,
+    accounts: {
+      'acc-leo1': {
+        id: 'acc-leo1',
+        label: 'leo1@example.com',
+        email: 'leo1@example.com',
+        windows: [
+          { id: 'gemini-weekly', group: 'Gemini', groupShort: 'Gm', window: 'weekly', label: 'Gemini 每周', usedPct: 0, resetsAt: '2026-12-31T02:23:02.000Z' },
+          { id: 'gemini-5h', group: 'Gemini', groupShort: 'Gm', window: '5h', label: 'Gemini 5 小时', usedPct: 0, resetsAt: '2026-12-25T07:36:00.000Z' }
+        ],
+        updatedAt: '2026-12-25T02:36:00.000Z',
+        lastError: null
+      },
+      'acc-wang': {
+        id: 'acc-wang',
+        label: 'wang@example.com',
+        email: 'wang@example.com',
+        windows: [
+          { id: 'gemini-weekly', group: 'Gemini', groupShort: 'Gm', window: 'weekly', label: 'Gemini 每周', usedPct: 0, resetsAt: '2027-01-02T08:23:29.000Z' },
+          { id: 'gemini-5h', group: 'Gemini', groupShort: 'Gm', window: '5h', label: 'Gemini 5 小时', usedPct: 0, resetsAt: '2026-12-27T03:14:07.000Z' }
+        ],
+        updatedAt: '2026-12-26T22:14:02.000Z',
+        lastError: null
+      },
+      'acc-amber': {
+        id: 'acc-amber',
+        label: 'amber@example.com',
+        email: 'amber@example.com',
+        windows: liveQuotas['acc-amber'],
+        updatedAt: '2026-12-28T11:30:00.000Z',
+        lastError: null
+      }
+    },
+    extraAccounts: [],
+    credentialAccountIds: ['acc-wang'],
+    accountMeta: {},
+    switchPoolDisabledIds: [],
+    autoSwitchPanelOverride: true,
+    autoSwitchModeOverride: 'burst'
+  })
+
+  const controller = createAgyQuotaController(orca, {
+    now: () => nowMs,
+    setInterval: () => ({ unref() {} }),
+    clearInterval: () => {},
+    fetchRoster: async () => ({
+      activeAccountId: activeId,
+      selectedAccountId: activeId,
+      accounts: [
+        { id: 'acc-ceg', label: 'ceg@example.com', email: 'ceg@example.com', subject: 'sub-ceg', active: activeId === 'acc-ceg' },
+        { id: 'acc-leo1', label: 'leo1@example.com', email: 'leo1@example.com', subject: 'sub-leo1', active: activeId === 'acc-leo1' },
+        { id: 'acc-wang', label: 'wang@example.com', email: 'wang@example.com', subject: 'sub-wang', active: activeId === 'acc-wang' },
+        { id: 'acc-amber', label: 'amber@example.com', email: 'amber@example.com', subject: 'sub-amber', active: activeId === 'acc-amber' }
+      ]
+    }),
+    fetchPausedAccountIds: async () => [],
+    fetchQuota: async () => ({ kind: 'ok', windows: liveQuotas[activeId] }),
+    fetchQuotaWithCredential: async (contents) => {
+      sandboxRefreshed.push(contents)
+      return { windows: liveQuotas['acc-wang'] }
+    },
+    selectOrcaAccount: async (id) => {
+      selectHistory.push(id)
+      activeId = id
+    },
+    loadLedger: () => new Map(),
+    fetchGlobalResetFeed: async () => ''
+  })
+
+  await controller.loadConfig()
+  await controller.hydrateFromCache()
+  await controller.refresh({ reason: 'poll' })
+
+  assert.equal(sandboxRefreshed.length, 1, 'stale saved-credential backup should be sandbox-refreshed during poll/pre-switch')
+  assert.deepEqual(selectHistory, ['acc-leo1'], 'must switch to earlier-reset idle 0% leo1 instead of 6d-later amber')
+  assert.equal(activeId, 'acc-leo1')
+  controller.dispose()
+})
+
+test('pre-switch sandbox refresh catches stale saved-credential backup that is actually exhausted before switching', async () => {
+  const nowMs = Date.parse('2026-12-28T11:45:07.000Z')
+  let activeId = 'acc-active'
+  const selectHistory = []
+  let sandboxCalls = 0
+
+  const liveQuotas = {
+    'acc-active': [
+      { id: 'gemini-weekly', group: 'Gemini', groupShort: 'Gm', window: 'weekly', label: 'Gemini 每周', usedPct: 40, resetsAt: '2027-01-04T00:00:00.000Z' },
+      { id: 'gemini-5h', group: 'Gemini', groupShort: 'Gm', window: '5h', label: 'Gemini 5 小时', usedPct: 92, resetsAt: '2026-12-28T15:00:00.000Z' }
+    ],
+    'acc-saved-exhausted': [
+      { id: 'gemini-weekly', group: 'Gemini', groupShort: 'Gm', window: 'weekly', label: 'Gemini 每周', usedPct: 99, resetsAt: '2026-12-30T00:00:00.000Z' },
+      { id: 'gemini-5h', group: 'Gemini', groupShort: 'Gm', window: '5h', label: 'Gemini 5 小时', usedPct: 10, resetsAt: '2026-12-28T15:00:00.000Z' }
+    ],
+    'acc-healthy': [
+      { id: 'gemini-weekly', group: 'Gemini', groupShort: 'Gm', window: 'weekly', label: 'Gemini 每周', usedPct: 10, resetsAt: '2027-01-02T00:00:00.000Z' },
+      { id: 'gemini-5h', group: 'Gemini', groupShort: 'Gm', window: '5h', label: 'Gemini 5 小时', usedPct: 10, resetsAt: '2026-12-28T15:00:00.000Z' }
+    ]
+  }
+
+  const orca = createFakeOrca({
+    settings: { autoSwitchEnabled: true, autoSwitchMode: 'burst' }
+  })
+  const credEx = makeCredJson({ email: 'ex@example.com', subject: 'sub-ex', accessToken: 'tok-ex' })
+  orca.secrets.set(secretKeyForAccount('acc-saved-exhausted'), credEx)
+  orca.storage.set(STORAGE_CACHE_KEY, {
+    version: 1,
+    accounts: {
+      'acc-saved-exhausted': {
+        id: 'acc-saved-exhausted',
+        label: 'ex@example.com',
+        email: 'ex@example.com',
+        windows: [
+          { id: 'gemini-weekly', group: 'Gemini', groupShort: 'Gm', window: 'weekly', label: 'Gemini 每周', usedPct: 0, resetsAt: '2026-12-30T00:00:00.000Z' },
+          { id: 'gemini-5h', group: 'Gemini', groupShort: 'Gm', window: '5h', label: 'Gemini 5 小时', usedPct: 0, resetsAt: '2026-12-27T00:00:00.000Z' }
+        ],
+        updatedAt: '2026-12-27T00:00:00.000Z',
+        lastError: null
+      },
+      'acc-healthy': {
+        id: 'acc-healthy',
+        label: 'healthy@example.com',
+        email: 'healthy@example.com',
+        windows: liveQuotas['acc-healthy'],
+        updatedAt: new Date(nowMs - 10 * 60_000).toISOString(),
+        lastError: null
+      }
+    },
+    extraAccounts: [],
+    credentialAccountIds: ['acc-saved-exhausted'],
+    accountMeta: {},
+    switchPoolDisabledIds: [],
+    autoSwitchPanelOverride: true,
+    autoSwitchModeOverride: 'burst'
+  })
+
+  const controller = createAgyQuotaController(orca, {
+    now: () => nowMs,
+    setInterval: () => ({ unref() {} }),
+    clearInterval: () => {},
+    fetchRoster: async () => ({
+      activeAccountId: activeId,
+      selectedAccountId: activeId,
+      accounts: [
+        { id: 'acc-active', label: 'active@example.com', email: 'active@example.com', subject: 'sub-active', active: activeId === 'acc-active' },
+        { id: 'acc-saved-exhausted', label: 'ex@example.com', email: 'ex@example.com', subject: 'sub-ex', active: activeId === 'acc-saved-exhausted' },
+        { id: 'acc-healthy', label: 'healthy@example.com', email: 'healthy@example.com', subject: 'sub-healthy', active: activeId === 'acc-healthy' }
+      ]
+    }),
+    fetchPausedAccountIds: async () => [],
+    fetchQuota: async () => ({ kind: 'ok', windows: liveQuotas[activeId] }),
+    fetchQuotaWithCredential: async () => {
+      sandboxCalls += 1
+      return { windows: liveQuotas['acc-saved-exhausted'] }
+    },
+    selectOrcaAccount: async (id) => {
+      selectHistory.push(id)
+      activeId = id
+    },
+    loadLedger: () => new Map(),
+    fetchGlobalResetFeed: async () => ''
+  })
+
+  await controller.loadConfig()
+  await controller.hydrateFromCache()
+  // Trigger manual refresh (not poll) so only pre-switch refresh runs inside maybeAutoSwitch.
+  await controller.refresh({ reason: 'manual' })
+
+  assert.equal(sandboxCalls, 1)
+  assert.deepEqual(selectHistory, ['acc-healthy'], 'pre-switch sandbox check should reveal 99% exhaustion and switch directly to acc-healthy')
+  assert.equal(activeId, 'acc-healthy')
   controller.dispose()
 })
