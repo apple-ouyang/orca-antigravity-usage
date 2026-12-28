@@ -2,6 +2,9 @@ import { execFile } from 'node:child_process'
 import { isAccountBlockingError, isTosDisabled } from './tos-disabled.mjs'
 
 export const DEFAULT_GLOBAL_RESET_FEED_URL = 'https://resetgemini.com/rss.xml'
+export const DEFAULT_GEMINI_RESET_STATUS_URL = 'https://www.geminireset.net/api/v1/status.json'
+export const DEFAULT_GEMINI_RESET_FORECAST_URL = 'https://www.geminireset.net/api/v1/forecast.json'
+export const DEFAULT_ANTIGRAVITY_RESETS_URL = 'https://antigravity-resets.com/api/v1/status'
 export const AUTO_SWITCH_MODES = Object.freeze(['normal', 'burst'])
 export const DEFAULT_AUTO_SWITCH_MODE = 'normal'
 export const DEFAULT_BURST_POLL_INTERVAL_MINUTES = 2
@@ -12,6 +15,8 @@ export const AUTO_SWITCH_STRATEGIES = Object.freeze(['gemini', 'opus', 'either']
 export const DEFAULT_AUTO_SWITCH_STRATEGY = 'gemini'
 export const DEFAULT_AUTO_SWITCH_COOLDOWN_MS = 5 * 60_000
 export const DEFAULT_RESET_FEED_POLL_MS = 15 * 60_000
+export const DEFAULT_RESET_FORECAST_URGENT_POLL_MS = 5 * 60_000
+const GLOBAL_RESET_DEDUP_WINDOW_MS = 10 * 60_000
 /** Default hold window (minutes) after a manual account switch during which proactive EDF preemption pauses (0 = off). */
 export const DEFAULT_MANUAL_SWITCH_HOLD_MINUTES = 120
 export const MAX_MANUAL_SWITCH_HOLD_MINUTES = 24 * 60
@@ -211,6 +216,423 @@ export function latestResetEventFromRss(xmlText) {
   return events.length > 0 ? events[0] : null
 }
 
+function parseJsonObjectSafe(input) {
+  if (input && typeof input === 'object' && !Array.isArray(input)) {
+    return input
+  }
+  if (typeof input !== 'string' || input.trim().length === 0) {
+    return null
+  }
+  try {
+    const parsed = JSON.parse(input)
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null
+  } catch {
+    return null
+  }
+}
+
+function normalizeIsoDateOnly(value) {
+  if (typeof value !== 'string') {
+    return null
+  }
+  const trimmed = value.trim()
+  return /^\d{4}-\d{2}-\d{2}$/.test(trimmed) ? trimmed : null
+}
+
+function normalizePositiveNumber(value) {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null
+}
+
+function extractTweetId(value) {
+  if (typeof value !== 'string' || value.length === 0) {
+    return null
+  }
+  const statusMatch = /\/status\/(\d{10,25})/.exec(value)
+  if (statusMatch) {
+    return statusMatch[1]
+  }
+  const guidMatch = /(?:resetgemini|geminireset|antigravity-resets|x)-(\d{10,25})/.exec(value)
+  if (guidMatch) {
+    return guidMatch[1]
+  }
+  const digitsMatch = /^(\d{10,25})$/.exec(value.trim())
+  return digitsMatch ? digitsMatch[1] : null
+}
+
+/**
+ * Determine whether two global reset events represent the same announcement across mirror feeds
+ * (matching guid, matching tweet ID, or timestamps within 10 minutes).
+ */
+export function isSameGlobalResetEvent(existing, candidate) {
+  if (!existing || typeof existing !== 'object' || !candidate || typeof candidate !== 'object') {
+    return false
+  }
+  if (existing.guid && candidate.guid && existing.guid === candidate.guid) {
+    return true
+  }
+  const existingTweet =
+    extractTweetId(existing.guid) ?? extractTweetId(existing.link) ?? extractTweetId(existing.sourceUrl)
+  const candidateTweet =
+    extractTweetId(candidate.guid) ?? extractTweetId(candidate.link) ?? extractTweetId(candidate.sourceUrl)
+  if (existingTweet && candidateTweet && existingTweet === candidateTweet) {
+    return true
+  }
+  const existingMs =
+    typeof existing.resetAtMs === 'number' && Number.isFinite(existing.resetAtMs)
+      ? existing.resetAtMs
+      : Date.parse(existing.pubDate ?? existing.iso ?? '')
+  const candidateMs =
+    typeof candidate.resetAtMs === 'number' && Number.isFinite(candidate.resetAtMs)
+      ? candidate.resetAtMs
+      : Date.parse(candidate.pubDate ?? candidate.iso ?? '')
+  if (
+    Number.isFinite(existingMs) &&
+    Number.isFinite(candidateMs) &&
+    existingMs >= EARLIEST_VALID_RESET_MS &&
+    candidateMs >= EARLIEST_VALID_RESET_MS &&
+    Math.abs(existingMs - candidateMs) <= GLOBAL_RESET_DEDUP_WINDOW_MS
+  ) {
+    return true
+  }
+  return false
+}
+
+export function parseGeminiResetStatusJson(input) {
+  const root = parseJsonObjectSafe(input)
+  if (!root) {
+    return { lastReset: null, stale48h: null }
+  }
+  const rawLast = root.last_reset && typeof root.last_reset === 'object' ? root.last_reset : null
+  let lastReset = null
+  if (rawLast) {
+    const isoRaw = typeof rawLast.iso === 'string' ? rawLast.iso : typeof rawLast.date === 'string' ? `${rawLast.date}T00:00:00Z` : ''
+    const resetAtMs = Date.parse(isoRaw)
+    if (Number.isFinite(resetAtMs) && resetAtMs >= EARLIEST_VALID_RESET_MS) {
+      const title = typeof rawLast.title === 'string' && rawLast.title.trim() ? rawLast.title.trim().slice(0, 160) : 'Gemini quota reset'
+      const scopeRaw = typeof rawLast.scope === 'string' ? rawLast.scope : ''
+      const link = typeof rawLast.source === 'string' && isSafeResetFeedUrl(rawLast.source) ? rawLast.source.trim() : null
+      const tweetId = extractTweetId(link)
+      const author = typeof rawLast.author === 'string' && rawLast.author.trim() ? rawLast.author.trim().slice(0, 60) : null
+      lastReset = {
+        guid: `geminireset-${tweetId || Math.round(resetAtMs / 1000)}`,
+        title,
+        link,
+        pubDate: new Date(resetAtMs).toISOString(),
+        resetAtMs,
+        scope: parseResetScope(title, scopeRaw),
+        author,
+        source: 'geminireset.net'
+      }
+    }
+  }
+  const stale48h =
+    root.freshness && typeof root.freshness === 'object' && typeof root.freshness.stale_48h === 'boolean'
+      ? root.freshness.stale_48h
+      : null
+  return { lastReset, stale48h }
+}
+
+export function parseGeminiResetForecastJson(input) {
+  const root = parseJsonObjectSafe(input)
+  if (!root) {
+    return null
+  }
+  const sample = root.sample && typeof root.sample === 'object' ? root.sample : {}
+  const intervals = root.interval_estimate_days && typeof root.interval_estimate_days === 'object' ? root.interval_estimate_days : {}
+  const windowUtc = root.estimate_window_utc && typeof root.estimate_window_utc === 'object' ? root.estimate_window_utc : {}
+  const anchor = root.anchor && typeof root.anchor === 'object' ? root.anchor : {}
+  const p25Date = normalizeIsoDateOnly(windowUtc.p25_date)
+  const p50Date = normalizeIsoDateOnly(windowUtc.p50_date)
+  const p75Date = normalizeIsoDateOnly(windowUtc.p75_date)
+  const medianDays = normalizePositiveNumber(sample.median_days ?? intervals.p50)
+  const meanDays = normalizePositiveNumber(sample.mean_days)
+  const verifiedGaps = normalizePositiveNumber(sample.verified_gaps)
+  const p25Days = normalizePositiveNumber(intervals.p25)
+  const p50Days = normalizePositiveNumber(intervals.p50)
+  const p75Days = normalizePositiveNumber(intervals.p75)
+  const anchorIso = typeof anchor.last_reset_iso === 'string' && Number.isFinite(Date.parse(anchor.last_reset_iso))
+    ? new Date(Date.parse(anchor.last_reset_iso)).toISOString()
+    : null
+  if (!p25Date && !p50Date && !p75Date && medianDays === null) {
+    return null
+  }
+  return {
+    verifiedGaps: verifiedGaps === null ? null : Math.round(verifiedGaps),
+    medianDays,
+    meanDays,
+    p25Days,
+    p50Days,
+    p75Days,
+    p25Date,
+    p50Date,
+    p75Date,
+    anchorIso,
+    anchorDate: normalizeIsoDateOnly(anchor.last_reset_date)
+  }
+}
+
+export function parseAntigravityResetsStatusJson(input) {
+  const root = parseJsonObjectSafe(input)
+  if (!root) {
+    return { lastReset: null, upcomingReset: null }
+  }
+  const latest = root.latest && typeof root.latest === 'object' ? root.latest : null
+  let lastReset = null
+  if (latest) {
+    const models = Array.isArray(latest.models) ? latest.models.map((m) => String(m ?? '').toLowerCase()) : []
+    const isGeminiReset = models.length === 0 || models.some((m) => m.includes('gemini'))
+    const resetAtMs = Date.parse(typeof latest.timestamp === 'string' ? latest.timestamp : '')
+    if (isGeminiReset && Number.isFinite(resetAtMs) && resetAtMs >= EARLIEST_VALID_RESET_MS) {
+      const tweetId =
+        extractTweetId(typeof latest.tweetId === 'string' ? latest.tweetId : '') ??
+        extractTweetId(typeof latest.id === 'string' ? latest.id : '') ??
+        extractTweetId(typeof latest.url === 'string' ? latest.url : '')
+      const titleRaw =
+        (latest.textI18n && typeof latest.textI18n === 'object' && typeof latest.textI18n['zh-CN'] === 'string'
+          ? latest.textI18n['zh-CN']
+          : '') ||
+        (typeof latest.quoteText === 'string' ? latest.quoteText : '') ||
+        'Gemini quota reset'
+      const title = titleRaw.split(/\r?\n/)[0].trim().slice(0, 160) || 'Gemini quota reset'
+      const link = typeof latest.url === 'string' && isSafeResetFeedUrl(latest.url) ? latest.url.trim() : null
+      const author =
+        typeof latest.authorHandle === 'string' && latest.authorHandle.trim()
+          ? latest.authorHandle.trim().slice(0, 60)
+          : null
+      lastReset = {
+        guid: `antigravity-resets-${tweetId || Math.round(resetAtMs / 1000)}`,
+        title,
+        link,
+        pubDate: new Date(resetAtMs).toISOString(),
+        resetAtMs,
+        scope: 'all',
+        author,
+        source: 'antigravity-resets.com'
+      }
+    }
+  }
+  let upcomingReset = null
+  if (root.upcomingReset && typeof root.upcomingReset === 'object' && !Array.isArray(root.upcomingReset)) {
+    const raw = root.upcomingReset
+    const targetRaw = raw.targetAt ?? raw.target_at ?? raw.timestamp ?? raw.eta ?? raw.date ?? null
+    const targetMs = typeof targetRaw === 'string' || typeof targetRaw === 'number' ? Date.parse(String(targetRaw)) : Number.NaN
+    const targetAt = Number.isFinite(targetMs) && targetMs >= EARLIEST_VALID_RESET_MS ? new Date(targetMs).toISOString() : null
+    const titleRaw =
+      (typeof raw.title === 'string' && raw.title.trim()) ||
+      (typeof raw.summary === 'string' && raw.summary.trim()) ||
+      (typeof raw.quoteText === 'string' && raw.quoteText.trim()) ||
+      'Upcoming Gemini reset announced'
+    const linkRaw = typeof raw.url === 'string' ? raw.url : typeof raw.link === 'string' ? raw.link : null
+    upcomingReset = {
+      title: titleRaw.split(/\r?\n/)[0].trim().slice(0, 160),
+      targetAt,
+      link: linkRaw && isSafeResetFeedUrl(linkRaw) ? linkRaw.trim() : null,
+      author:
+        typeof raw.authorHandle === 'string' && raw.authorHandle.trim()
+          ? raw.authorHandle.trim().slice(0, 60)
+          : typeof raw.author === 'string' && raw.author.trim()
+            ? raw.author.trim().slice(0, 60)
+            : null
+    }
+  } else if (typeof root.upcomingReset === 'string' && root.upcomingReset.trim()) {
+    upcomingReset = {
+      title: root.upcomingReset.trim().slice(0, 160),
+      targetAt: null,
+      link: null,
+      author: null
+    }
+  }
+  return { lastReset, upcomingReset }
+}
+
+export function pickNewestGlobalResetEvent(events) {
+  let newest = null
+  for (const event of Array.isArray(events) ? events : []) {
+    if (!event || typeof event !== 'object') {
+      continue
+    }
+    const resetAtMs =
+      typeof event.resetAtMs === 'number' && Number.isFinite(event.resetAtMs)
+        ? event.resetAtMs
+        : Date.parse(event.pubDate ?? '')
+    if (!Number.isFinite(resetAtMs) || resetAtMs < EARLIEST_VALID_RESET_MS || !event.guid) {
+      continue
+    }
+    if (!newest || resetAtMs > newest.resetAtMs) {
+      newest = { ...event, resetAtMs, pubDate: new Date(resetAtMs).toISOString() }
+    }
+  }
+  return newest
+}
+
+export function buildResetForecastSummary({
+  statusData = null,
+  forecastData = null,
+  agyStatusData = null,
+  lastGlobalReset = null,
+  nowMs = Date.now(),
+  checkedAt = null,
+  normalPollMs = DEFAULT_RESET_FEED_POLL_MS,
+  urgentPollMs = DEFAULT_RESET_FORECAST_URGENT_POLL_MS
+} = {}) {
+  const statusParsed = parseGeminiResetStatusJson(statusData)
+  const forecastParsed = parseGeminiResetForecastJson(forecastData)
+  const agyParsed = parseAntigravityResetsStatusJson(agyStatusData)
+  const newestEvent = pickNewestGlobalResetEvent([statusParsed.lastReset, agyParsed.lastReset, lastGlobalReset])
+  const todayUtc = new Date(nowMs).toISOString().slice(0, 10)
+  const p25Date = forecastParsed?.p25Date ?? null
+  const p50Date = forecastParsed?.p50Date ?? null
+  const p75Date = forecastParsed?.p75Date ?? null
+  const p25Reached = Boolean(p25Date && todayUtc >= p25Date)
+  const p50Passed = Boolean(p50Date && todayUtc > p50Date)
+  const upcomingReset = agyParsed.upcomingReset
+  let windowState = 'unknown'
+  if (upcomingReset) {
+    windowState = 'upcoming_announced'
+  } else if (p50Passed) {
+    windowState = 'past_p50'
+  } else if (p25Reached) {
+    windowState = 'in_window'
+  } else if (p25Date || p50Date) {
+    windowState = 'before_window'
+  }
+  const urgent = windowState === 'upcoming_announced' || windowState === 'in_window' || windowState === 'past_p50'
+  const sources = []
+  if (statusParsed.lastReset || statusParsed.stale48h !== null || forecastParsed) sources.push('geminireset.net')
+  if (agyParsed.lastReset || upcomingReset) sources.push('antigravity-resets.com')
+  return {
+    checkedAt:
+      typeof checkedAt === 'string' && Number.isFinite(Date.parse(checkedAt))
+        ? checkedAt
+        : new Date(nowMs).toISOString(),
+    lastReset: newestEvent
+      ? {
+          iso: newestEvent.pubDate,
+          date: newestEvent.pubDate.slice(0, 10),
+          title: newestEvent.title ?? 'Gemini quota reset',
+          link: newestEvent.link && isSafeResetFeedUrl(newestEvent.link) ? newestEvent.link : null,
+          author: newestEvent.author ?? null,
+          source: newestEvent.source ?? null
+        }
+      : null,
+    upcomingReset,
+    stale48h: statusParsed.stale48h,
+    intervalStats: forecastParsed
+      ? {
+          verifiedGaps: forecastParsed.verifiedGaps,
+          medianDays: forecastParsed.medianDays,
+          meanDays: forecastParsed.meanDays,
+          p25Days: forecastParsed.p25Days,
+          p50Days: forecastParsed.p50Days,
+          p75Days: forecastParsed.p75Days,
+          p25Date,
+          p50Date,
+          p75Date,
+          p25Reached,
+          p50Passed,
+          windowState
+        }
+      : {
+          verifiedGaps: null,
+          medianDays: null,
+          meanDays: null,
+          p25Days: null,
+          p50Days: null,
+          p75Days: null,
+          p25Date: null,
+          p50Date: null,
+          p75Date: null,
+          p25Reached: false,
+          p50Passed: false,
+          windowState
+        },
+    windowState,
+    recommendedPollMs: urgent ? urgentPollMs : normalPollMs,
+    sources
+  }
+}
+
+export function sanitizeResetForecast(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return null
+  }
+  const checkedAt = typeof raw.checkedAt === 'string' && Number.isFinite(Date.parse(raw.checkedAt)) ? raw.checkedAt : null
+  const rawLast = raw.lastReset && typeof raw.lastReset === 'object' ? raw.lastReset : null
+  const lastIso = rawLast && typeof rawLast.iso === 'string' && Number.isFinite(Date.parse(rawLast.iso))
+    ? new Date(Date.parse(rawLast.iso)).toISOString()
+    : null
+  const lastReset = lastIso
+    ? {
+        iso: lastIso,
+        date: normalizeIsoDateOnly(rawLast.date) ?? lastIso.slice(0, 10),
+        title: typeof rawLast.title === 'string' && rawLast.title.trim() ? rawLast.title.trim().slice(0, 160) : 'Gemini quota reset',
+        link: typeof rawLast.link === 'string' && isSafeResetFeedUrl(rawLast.link) ? rawLast.link.trim() : null,
+        author: typeof rawLast.author === 'string' && rawLast.author.trim() ? rawLast.author.trim().slice(0, 60) : null,
+        source: typeof rawLast.source === 'string' && rawLast.source.trim() ? rawLast.source.trim().slice(0, 60) : null
+      }
+    : null
+  const rawUpcoming = raw.upcomingReset && typeof raw.upcomingReset === 'object' ? raw.upcomingReset : null
+  const upcomingReset = rawUpcoming
+    ? {
+        title:
+          typeof rawUpcoming.title === 'string' && rawUpcoming.title.trim()
+            ? rawUpcoming.title.trim().slice(0, 160)
+            : 'Upcoming Gemini reset announced',
+        targetAt:
+          typeof rawUpcoming.targetAt === 'string' && Number.isFinite(Date.parse(rawUpcoming.targetAt))
+            ? new Date(Date.parse(rawUpcoming.targetAt)).toISOString()
+            : null,
+        link:
+          typeof rawUpcoming.link === 'string' && isSafeResetFeedUrl(rawUpcoming.link)
+            ? rawUpcoming.link.trim()
+            : null,
+        author:
+          typeof rawUpcoming.author === 'string' && rawUpcoming.author.trim()
+            ? rawUpcoming.author.trim().slice(0, 60)
+            : null
+      }
+    : null
+  const rawStats = raw.intervalStats && typeof raw.intervalStats === 'object' ? raw.intervalStats : {}
+  const allowedStates = ['before_window', 'in_window', 'past_p50', 'upcoming_announced', 'unknown']
+  const windowState = allowedStates.includes(raw.windowState)
+    ? raw.windowState
+    : allowedStates.includes(rawStats.windowState)
+      ? rawStats.windowState
+      : 'unknown'
+  const sources = Array.isArray(raw.sources)
+    ? [...new Set(raw.sources.filter((s) => typeof s === 'string' && s.trim()).map((s) => s.trim().slice(0, 40)))]
+    : []
+  const recommendedPollMs =
+    typeof raw.recommendedPollMs === 'number' && Number.isFinite(raw.recommendedPollMs) && raw.recommendedPollMs >= 60_000
+      ? Math.round(raw.recommendedPollMs)
+      : windowState === 'upcoming_announced' || windowState === 'in_window' || windowState === 'past_p50'
+        ? DEFAULT_RESET_FORECAST_URGENT_POLL_MS
+        : DEFAULT_RESET_FEED_POLL_MS
+  return {
+    checkedAt,
+    lastReset,
+    upcomingReset,
+    stale48h: typeof raw.stale48h === 'boolean' ? raw.stale48h : null,
+    intervalStats: {
+      verifiedGaps: normalizePositiveNumber(rawStats.verifiedGaps),
+      medianDays: normalizePositiveNumber(rawStats.medianDays),
+      meanDays: normalizePositiveNumber(rawStats.meanDays),
+      p25Days: normalizePositiveNumber(rawStats.p25Days),
+      p50Days: normalizePositiveNumber(rawStats.p50Days),
+      p75Days: normalizePositiveNumber(rawStats.p75Days),
+      p25Date: normalizeIsoDateOnly(rawStats.p25Date),
+      p50Date: normalizeIsoDateOnly(rawStats.p50Date),
+      p75Date: normalizeIsoDateOnly(rawStats.p75Date),
+      p25Reached: rawStats.p25Reached === true,
+      p50Passed: rawStats.p50Passed === true,
+      windowState
+    },
+    windowState,
+    recommendedPollMs,
+    sources
+  }
+}
+
 /**
  * Fetch the RSS feed text, respecting HTTP_PROXY / HTTPS_PROXY via curl when available,
  * with a clean fallback to Node's built-in fetch.
@@ -318,7 +740,7 @@ export function applyGlobalGeminiResetToCache(cache, resetEvent, accounts = [], 
   }
   const force = options.force === true
   const nowMs = typeof options.nowMs === 'number' && Number.isFinite(options.nowMs) ? options.nowMs : Date.now()
-  if (!force && cache.lastGlobalReset?.guid === resetEvent.guid) {
+  if (!force && isSameGlobalResetEvent(cache.lastGlobalReset, resetEvent)) {
     return { applied: false, alreadyApplied: true, affectedAccountIds: [], event: cache.lastGlobalReset }
   }
 

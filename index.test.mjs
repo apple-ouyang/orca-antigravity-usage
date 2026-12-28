@@ -1124,7 +1124,7 @@ test('public release manifest and subscription defaults contain no private paths
   const manifest = JSON.parse(readFileSync(join(PLUGIN_DIR, 'orca-plugin.json'), 'utf8'))
   assert.equal(manifest.manifestVersion, 2)
   assert.equal(manifest.id, 'antigravity-usage')
-  assert.equal(manifest.version, '1.7.4')
+  assert.equal(manifest.version, '1.7.5')
   const autoSwitchSetting = manifest.contributes.settings.find((item) => item.key === 'autoSwitchEnabled')
   assert.equal(autoSwitchSetting?.default, false)
   const autoWakeupSetting = manifest.contributes.settings.find((item) => item.key === 'autoWakeupEnabled')
@@ -7915,5 +7915,349 @@ test('pre-switch sandbox refresh catches stale saved-credential backup that is a
   assert.equal(sandboxCalls, 1)
   assert.deepEqual(selectHistory, ['acc-healthy'], 'pre-switch sandbox check should reveal 99% exhaustion and switch directly to acc-healthy')
   assert.equal(activeId, 'acc-healthy')
+  controller.dispose()
+})
+
+test('burst poll never blindly refreshes idle saved backups older than 4h, while refreshing once near/after reset or after global reset', async () => {
+  let nowMs = Date.parse('2026-12-28T12:00:00.000Z')
+  const refreshedIds = []
+
+  const orca = createFakeOrca({
+    settings: { autoSwitchEnabled: true, autoSwitchMode: 'burst', globalResetFeedEnabled: false }
+  })
+  const credIdle = makeCredJson({ email: 'idle@example.com', subject: 'sub-idle', accessToken: 'tok-idle' })
+  const credSoon = makeCredJson({ email: 'soon@example.com', subject: 'sub-soon', accessToken: 'tok-soon' })
+  const credCap = makeCredJson({ email: 'cap@example.com', subject: 'sub-cap', accessToken: 'tok-cap' })
+  orca.secrets.set(secretKeyForAccount('acc-idle'), credIdle)
+  orca.secrets.set(secretKeyForAccount('acc-soon'), credSoon)
+  orca.secrets.set(secretKeyForAccount('acc-cap'), credCap)
+
+  orca.storage.set(STORAGE_CACHE_KEY, {
+    version: 1,
+    accounts: {
+      'acc-idle': {
+        id: 'acc-idle',
+        label: 'idle@example.com',
+        email: 'idle@example.com',
+        windows: [
+          { id: 'gemini-weekly', group: 'Gemini', groupShort: 'Gm', window: 'weekly', label: 'Gemini 每周', usedPct: 0, resetsAt: '2027-01-02T08:00:00.000Z' },
+          { id: 'gemini-5h', group: 'Gemini', groupShort: 'Gm', window: '5h', label: 'Gemini 5 小时', usedPct: 0, resetsAt: '2026-12-28T11:00:00.000Z' }
+        ],
+        updatedAt: '2026-12-28T05:00:00.000Z', // 7h stale, but future weekly reset and idle 5h
+        lastError: null
+      },
+      'acc-soon': {
+        id: 'acc-soon',
+        label: 'soon@example.com',
+        email: 'soon@example.com',
+        windows: [
+          { id: 'gemini-weekly', group: 'Gemini', groupShort: 'Gm', window: 'weekly', label: 'Gemini 每周', usedPct: 40, resetsAt: '2026-12-28T12:25:00.000Z' }
+        ],
+        updatedAt: '2026-12-28T08:00:00.000Z',
+        lastError: null
+      },
+      'acc-cap': {
+        id: 'acc-cap',
+        label: 'cap@example.com',
+        email: 'cap@example.com',
+        windows: [
+          { id: 'gemini-weekly', group: 'Gemini', groupShort: 'Gm', window: 'weekly', label: 'Gemini 每周', usedPct: 30, resetsAt: '2027-01-03T00:00:00.000Z' },
+          { id: 'gemini-5h', group: 'Gemini', groupShort: 'Gm', window: '5h', label: 'Gemini 5 小时', usedPct: 95, resetsAt: '2026-12-28T11:55:00.000Z' }
+        ],
+        updatedAt: '2026-12-28T10:00:00.000Z',
+        lastError: null
+      }
+    },
+    extraAccounts: [],
+    credentialAccountIds: ['acc-idle', 'acc-soon', 'acc-cap'],
+    accountMeta: {},
+    switchPoolDisabledIds: [],
+    autoSwitchPanelOverride: true,
+    autoSwitchModeOverride: 'burst'
+  })
+
+  const activeWindows = [
+    { id: 'gemini-weekly', group: 'Gemini', groupShort: 'Gm', window: 'weekly', label: 'Gemini 每周', usedPct: 10, resetsAt: '2026-12-29T00:00:00.000Z' },
+    { id: 'gemini-5h', group: 'Gemini', groupShort: 'Gm', window: '5h', label: 'Gemini 5 小时', usedPct: 10, resetsAt: '2026-12-28T17:00:00.000Z' }
+  ]
+
+  const controller = createAgyQuotaController(orca, {
+    now: () => nowMs,
+    setInterval: () => ({ unref() {} }),
+    clearInterval: () => {},
+    fetchRoster: async () => ({
+      activeAccountId: 'acc-active',
+      selectedAccountId: 'acc-active',
+      accounts: [
+        { id: 'acc-active', label: 'active@example.com', email: 'active@example.com', subject: 'sub-active', active: true },
+        { id: 'acc-idle', label: 'idle@example.com', email: 'idle@example.com', subject: 'sub-idle', active: false },
+        { id: 'acc-soon', label: 'soon@example.com', email: 'soon@example.com', subject: 'sub-soon', active: false },
+        { id: 'acc-cap', label: 'cap@example.com', email: 'cap@example.com', subject: 'sub-cap', active: false }
+      ]
+    }),
+    fetchPausedAccountIds: async () => [],
+    fetchQuota: async () => ({ kind: 'ok', windows: activeWindows }),
+    fetchQuotaWithCredential: async (contents) => {
+      if (contents.includes('tok-idle')) {
+        refreshedIds.push('acc-idle')
+        return {
+          windows: [
+            { id: 'gemini-weekly', group: 'Gemini', groupShort: 'Gm', window: 'weekly', label: 'Gemini 每周', usedPct: 0, resetsAt: '2027-01-02T08:00:00.000Z' }
+          ]
+        }
+      }
+      if (contents.includes('tok-soon')) {
+        refreshedIds.push('acc-soon')
+        return {
+          windows: [
+            {
+              id: 'gemini-weekly',
+              group: 'Gemini',
+              groupShort: 'Gm',
+              window: 'weekly',
+              label: 'Gemini 每周',
+              usedPct: nowMs >= Date.parse('2026-12-28T12:25:00.000Z') ? 0 : 40,
+              resetsAt: nowMs >= Date.parse('2026-12-28T12:25:00.000Z') ? '2027-01-04T12:25:00.000Z' : '2026-12-28T12:25:00.000Z'
+            }
+          ]
+        }
+      }
+      refreshedIds.push('acc-cap')
+      return {
+        windows: [
+          { id: 'gemini-weekly', group: 'Gemini', groupShort: 'Gm', window: 'weekly', label: 'Gemini 每周', usedPct: 30, resetsAt: '2027-01-03T00:00:00.000Z' },
+          { id: 'gemini-5h', group: 'Gemini', groupShort: 'Gm', window: '5h', label: 'Gemini 5 小时', usedPct: 0, resetsAt: '2026-12-28T17:00:00.000Z' }
+        ]
+      }
+    },
+    loadLedger: () => new Map(),
+    fetchGlobalResetFeed: async () => ''
+  })
+
+  await controller.loadConfig()
+  await controller.hydrateFromCache()
+
+  // Poll 1 (12:00): acc-soon (oldest eligible, within 30m of weekly reset) refreshes once.
+  await controller.refresh({ reason: 'poll' })
+  assert.deepEqual(refreshedIds, ['acc-soon'])
+
+  // Poll 2 (12:02): acc-cap (rate-capped 5h reset passed) refreshes once.
+  nowMs += 2 * 60_000
+  await controller.refresh({ reason: 'poll' })
+  assert.deepEqual(refreshedIds, ['acc-soon', 'acc-cap'])
+
+  // Poll 3 (12:04): acc-idle is 7h old but NOT near/past reset -> MUST NOT be polled.
+  // acc-soon already refreshed at 12:00 (>= resetTs - 30m) -> MUST NOT loop.
+  nowMs += 2 * 60_000
+  await controller.refresh({ reason: 'poll' })
+  assert.deepEqual(refreshedIds, ['acc-soon', 'acc-cap'])
+
+  // Poll 4 (12:26): acc-soon's weekly reset just passed (12:25) -> refreshes once post-reset.
+  nowMs = Date.parse('2026-12-28T12:26:00.000Z')
+  await controller.refresh({ reason: 'poll' })
+  assert.deepEqual(refreshedIds, ['acc-soon', 'acc-cap', 'acc-soon'])
+
+  // Poll 5 (12:28): nothing due anymore -> still no refresh of acc-idle.
+  nowMs = Date.parse('2026-12-28T12:28:00.000Z')
+  await controller.refresh({ reason: 'poll' })
+  assert.deepEqual(refreshedIds, ['acc-soon', 'acc-cap', 'acc-soon'])
+  controller.dispose()
+})
+
+test('global reset forecast monitors geminireset.net & antigravity-resets.com, deduplicates mirrors, tightens HTTP checks without clearing on announcements, and verifies backups once after confirmed reset', async () => {
+  const {
+    DEFAULT_ANTIGRAVITY_RESETS_URL,
+    DEFAULT_GEMINI_RESET_FORECAST_URL,
+    DEFAULT_GEMINI_RESET_STATUS_URL,
+    DEFAULT_RESET_FORECAST_URGENT_POLL_MS,
+    buildResetForecastSummary,
+    isSameGlobalResetEvent
+  } = await import('./global-reset.mjs')
+
+  assert.equal(
+    isSameGlobalResetEvent(
+      { guid: 'resetgemini-2136233307503525904', pubDate: '2026-12-24T22:51:24.000Z' },
+      { guid: 'geminireset-2136233307503525904', pubDate: '2026-12-24T22:51:24.000Z' }
+    ),
+    true
+  )
+  assert.equal(
+    isSameGlobalResetEvent(
+      { guid: 'resetgemini-111', pubDate: '2026-12-24T22:51:24.000Z' },
+      { guid: 'antigravity-resets-222', pubDate: '2026-12-24T22:55:00.000Z' }
+    ),
+    true
+  )
+  assert.equal(
+    isSameGlobalResetEvent(
+      { guid: 'resetgemini-2136233307503525904', pubDate: '2026-12-24T22:51:24.000Z' },
+      { guid: 'antigravity-resets-999999999999', pubDate: '2026-12-29T01:00:00.000Z' }
+    ),
+    false
+  )
+
+  const summary = buildResetForecastSummary({
+    statusData: JSON.stringify({
+      last_reset: {
+        iso: '2026-12-24T22:51:24Z',
+        title: 'Gemini quota reset',
+        scope: 'Gemini quotas (Antigravity)',
+        source: 'https://x.com/_mohansolo/status/2136233307503525904',
+        author: '@_mohansolo'
+      },
+      freshness: { stale_48h: true }
+    }),
+    forecastData: JSON.stringify({
+      sample: { verified_gaps: 19, median_days: 7.0, mean_days: 11.5 },
+      interval_estimate_days: { p25: 2.9, p50: 7.0, p75: 15.8 },
+      estimate_window_utc: { p25_date: '2026-12-27', p50_date: '2026-12-31', p75_date: '2027-01-09' }
+    }),
+    agyStatusData: JSON.stringify({ upcomingReset: null }),
+    nowMs: Date.parse('2026-12-28T12:00:00.000Z')
+  })
+  assert.equal(summary.windowState, 'in_window')
+  assert.equal(summary.recommendedPollMs, DEFAULT_RESET_FORECAST_URGENT_POLL_MS)
+
+  // Controller end-to-end: same Dec 24 reset across mirrors must NOT re-apply; upcoming announcement tightens poll without clearing usage; new Dec 29 reset clears cache and refreshes backup once.
+  let nowMs = Date.parse('2026-12-28T12:00:00.000Z')
+  let upcomingPayload = { title: 'Reset coming soon', url: 'https://x.com/_mohansolo/status/999000111222' }
+  let latestConfirmed = {
+    id: 'x-2136233307503525904',
+    tweetId: '2136233307503525904',
+    timestamp: '2026-12-24T22:51:24.000Z',
+    models: ['Gemini'],
+    url: 'https://x.com/_mohansolo/status/2136233307503525904',
+    authorHandle: '@_mohansolo',
+    quoteText: 'Holiday reset'
+  }
+  const forecastCalls = []
+  const backupRefreshes = []
+  const notifications = []
+
+  const orca = createFakeOrca({
+    settings: { autoSwitchEnabled: true, autoSwitchMode: 'burst', globalResetFeedEnabled: true }
+  })
+  orca.host.call = (orig => async (method, params) => {
+    if (method === 'notifications.show') {
+      notifications.push(params)
+      return { ok: true }
+    }
+    return orig(method, params)
+  })(orca.host.call)
+  orca.secrets.set(
+    secretKeyForAccount('acc-bak'),
+    makeCredJson({ email: 'bak@example.com', subject: 'sub-bak', accessToken: 'tok-bak' })
+  )
+  orca.storage.set(STORAGE_CACHE_KEY, {
+    version: 1,
+    accounts: {
+      'acc-bak': {
+        id: 'acc-bak',
+        label: 'bak@example.com',
+        email: 'bak@example.com',
+        windows: [
+          { id: 'gemini-weekly', group: 'Gemini', groupShort: 'Gm', window: 'weekly', label: 'Gemini 每周', usedPct: 75, resetsAt: '2027-01-03T00:00:00.000Z' }
+        ],
+        updatedAt: '2026-12-28T11:00:00.000Z',
+        lastError: null
+      }
+    },
+    credentialAccountIds: ['acc-bak'],
+    lastGlobalReset: {
+      guid: 'resetgemini-2136233307503525904',
+      pubDate: '2026-12-24T22:51:24.000Z',
+      title: 'Gemini quota reset (all plans) — 2026-12-24',
+      scope: 'all',
+      appliedAt: '2026-12-25T01:18:50.114Z',
+      affectedCount: 1
+    },
+    autoSwitchPanelOverride: true,
+    autoSwitchModeOverride: 'burst'
+  })
+
+  const controller = createAgyQuotaController(orca, {
+    now: () => nowMs,
+    setInterval: () => ({ unref() {} }),
+    clearInterval: () => {},
+    fetchRoster: async () => ({
+      activeAccountId: 'acc-active',
+      selectedAccountId: 'acc-active',
+      accounts: [
+        { id: 'acc-active', label: 'active@example.com', email: 'active@example.com', subject: 'sub-active', active: true },
+        { id: 'acc-bak', label: 'bak@example.com', email: 'bak@example.com', subject: 'sub-bak', active: false }
+      ]
+    }),
+    fetchPausedAccountIds: async () => [],
+    fetchQuota: async () => ({
+      kind: 'ok',
+      windows: [{ id: 'gemini-weekly', group: 'Gemini', groupShort: 'Gm', window: 'weekly', label: 'Gemini 每周', usedPct: 20, resetsAt: '2027-01-02T00:00:00.000Z' }]
+    }),
+    fetchQuotaWithCredential: async () => {
+      backupRefreshes.push(nowMs)
+      return {
+        windows: [{ id: 'gemini-weekly', group: 'Gemini', groupShort: 'Gm', window: 'weekly', label: 'Gemini 每周', usedPct: 0, resetsAt: '2027-01-03T00:00:00.000Z' }]
+      }
+    },
+    fetchGlobalResetFeed: async () => '',
+    fetchResetForecastText: async (url) => {
+      forecastCalls.push(url)
+      if (url === DEFAULT_GEMINI_RESET_STATUS_URL) {
+        return JSON.stringify({
+          last_reset: { iso: '2026-12-24T22:51:24Z', title: 'Holiday reset', source: 'https://x.com/_mohansolo/status/2136233307503525904' },
+          freshness: { stale_48h: true }
+        })
+      }
+      if (url === DEFAULT_GEMINI_RESET_FORECAST_URL) {
+        return JSON.stringify({
+          sample: { verified_gaps: 19, median_days: 7.0, mean_days: 11.5 },
+          interval_estimate_days: { p25: 2.9, p50: 7.0, p75: 15.8 },
+          estimate_window_utc: { p25_date: '2026-12-27', p50_date: '2026-12-31', p75_date: '2027-01-09' }
+        })
+      }
+      if (url === DEFAULT_ANTIGRAVITY_RESETS_URL) {
+        return JSON.stringify({ latest: latestConfirmed, upcomingReset: upcomingPayload })
+      }
+      return ''
+    },
+    loadLedger: () => new Map()
+  })
+
+  await controller.loadConfig()
+  await controller.hydrateFromCache()
+  // Poll 1: fetches forecast, sees same Dec 24 reset (deduped!) + upcoming announcement -> does NOT clear 75% usage or poll backup.
+  const state1 = await controller.refresh({ reason: 'poll' })
+  assert.equal(state1.resetForecast.windowState, 'upcoming_announced')
+  assert.equal(state1.resetForecast.recommendedPollMs, DEFAULT_RESET_FORECAST_URGENT_POLL_MS)
+  assert.equal(state1.accounts.find((a) => a.id === 'acc-bak').windows[0].usedPct, 75)
+  assert.equal(backupRefreshes.length, 0)
+  assert.ok(notifications.some((n) => n.title.includes('预告')))
+
+  // Poll 2 (+2m): throttled by 5m urgent poll cadence -> no HTTP re-fetch yet.
+  const callsAfterFirst = forecastCalls.length
+  nowMs += 2 * 60_000
+  await controller.refresh({ reason: 'poll' })
+  assert.equal(forecastCalls.length, callsAfterFirst)
+
+  // Poll 3 (+5m total): urgent cadence elapsed -> fetches HTTP again, sees NEW confirmed global reset -> clears usage & verifies backup once!
+  nowMs += 4 * 60_000
+  upcomingPayload = null
+  latestConfirmed = {
+    id: 'x-2200000000000000001',
+    tweetId: '2200000000000000001',
+    timestamp: '2026-12-28T12:05:00.000Z',
+    models: ['Gemini'],
+    url: 'https://x.com/_mohansolo/status/2200000000000000001',
+    authorHandle: '@_mohansolo',
+    quoteText: 'New year reset!'
+  }
+  const state3 = await controller.refresh({ reason: 'poll' })
+  assert.ok(forecastCalls.length > callsAfterFirst)
+  assert.equal(backupRefreshes.length, 1, 'confirmed new global reset should verify saved backup once')
+  assert.equal(state3.accounts.find((a) => a.id === 'acc-bak').windows[0].usedPct, 0)
+
+  // Poll 4 (+2m): backup updatedAt is now >= global reset time -> must NOT refresh again.
+  nowMs += 2 * 60_000
+  await controller.refresh({ reason: 'poll' })
+  assert.equal(backupRefreshes.length, 1)
   controller.dispose()
 })

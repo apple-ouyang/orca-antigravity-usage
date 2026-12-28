@@ -23,6 +23,7 @@ import { collectStalePluginAccountIds, readOrcaPausedAntigravityIds } from './or
 import { isAmbiguousUltraPlan, loadSubscriptionLedger, sanitizeAccountMeta } from './subscriptions.mjs'
 import { invokeRemoteAntigravityAction, listPairedOrcaServers, resolveTargetServer } from './remote-bridge.mjs'
 import {
+  DEFAULT_ANTIGRAVITY_RESETS_URL,
   DEFAULT_AUTO_SWITCH_COOLDOWN_MS,
   DEFAULT_AUTO_SWITCH_MODE,
   DEFAULT_AUTO_SWITCH_STRATEGY,
@@ -30,13 +31,17 @@ import {
   DEFAULT_BURST_FIVE_HOUR_THRESHOLD_PERCENT,
   DEFAULT_BURST_POLL_INTERVAL_MINUTES,
   DEFAULT_BURST_WEEKLY_THRESHOLD_PERCENT,
+  DEFAULT_GEMINI_RESET_FORECAST_URL,
+  DEFAULT_GEMINI_RESET_STATUS_URL,
   DEFAULT_GLOBAL_RESET_FEED_URL,
   DEFAULT_MANUAL_SWITCH_HOLD_MINUTES,
   DEFAULT_RESET_FEED_POLL_MS,
+  DEFAULT_RESET_FORECAST_URGENT_POLL_MS,
   PROACTIVE_DUE_MARGIN_MS,
   SWITCH_READING_MAX_AGE_MS,
   applyGlobalGeminiResetToCache,
   buildAutoSwitchPlan,
+  buildResetForecastSummary,
   clearGeminiWindowsForGlobalReset,
   computeGeminiUsageSummary,
   computeStrategyUsageSummary,
@@ -44,8 +49,13 @@ import {
   evaluateWindowThresholds,
   fetchResetFeedText,
   isAccountExpired,
+  isGeminiWindow,
   isSafeResetFeedUrl,
   latestResetEventFromRss,
+  parseAntigravityResetsStatusJson,
+  parseGeminiResetStatusJson,
+  pickNewestGlobalResetEvent,
+  sanitizeResetForecast,
   isCachedLoginDead,
   isCachedSwitchBlocked,
   normalizeAutoSwitchMode,
@@ -585,6 +595,8 @@ export function sanitizeStoredCache(raw) {
     manualSelectedBaselineDueAt: null,
     ompCache: null,
     lastGlobalReset: null,
+    resetForecast: null,
+    upcomingResetNotifiedKey: null,
     serviceWatchSince: null,
     tosNotifiedFor: null,
     quotaNotifiedAccountIds: [],
@@ -706,6 +718,11 @@ export function sanitizeStoredCache(raw) {
       : null
   const ompCache = sanitizeStoredOmpCache(raw.ompCache)
   const lastGlobalReset = sanitizeLastGlobalReset(raw.lastGlobalReset)
+  const resetForecast = sanitizeResetForecast(raw.resetForecast)
+  const upcomingResetNotifiedKey =
+    typeof raw.upcomingResetNotifiedKey === 'string' && raw.upcomingResetNotifiedKey.trim()
+      ? raw.upcomingResetNotifiedKey.trim().slice(0, 200)
+      : null
   const serviceWatchSince =
     typeof raw.serviceWatchSince === 'string' && Number.isFinite(Date.parse(raw.serviceWatchSince)) ? raw.serviceWatchSince : null
   const tosNotifiedFor =
@@ -742,6 +759,8 @@ export function sanitizeStoredCache(raw) {
     manualSelectedBaselineDueAt,
     ompCache,
     lastGlobalReset,
+    resetForecast,
+    upcomingResetNotifiedKey,
     serviceWatchSince,
     tosNotifiedFor,
     quotaNotifiedAccountIds,
@@ -1541,7 +1560,8 @@ function delayMs(ms) {
 }
 
 const CLOCK_TICK_INTERVAL_MS = 60_000
-const DEFAULT_BACKUP_REFRESH_MAX_AGE_MS = 4 * 60 * 60 * 1000
+const BACKUP_RESET_SOON_MS = 30 * 60 * 1000
+const BACKUP_FIVE_HOUR_RATE_CAP_PCT = 90
 const DEFAULT_BACKUP_REFRESH_RETRY_COOLDOWN_MS = 30 * 60 * 1000
 const PRE_SWITCH_BACKUP_REFRESH_RETRY_COOLDOWN_MS = 5 * 60 * 1000
 const PRE_SWITCH_BACKUP_REFRESH_LIMIT = 3
@@ -1577,12 +1597,18 @@ export function createAgyQuotaController(orca, options = {}) {
     (options.fetchQuota
       ? async () => ''
       : (url) => fetchResetFeedText(url, { env: envForAgy(options.env ?? process.env, options).env }))
+  const fetchResetForecastText =
+    options.fetchResetForecastText ??
+    (options.fetchQuota
+      ? async () => ''
+      : (url) => fetchResetFeedText(url, { env: envForAgy(options.env ?? process.env, options).env }))
   const autoSwitchCooldownMs = options.autoSwitchCooldownMs ?? DEFAULT_AUTO_SWITCH_COOLDOWN_MS
   const autoSwitchPingPongMs = options.autoSwitchPingPongMs ?? DEFAULT_AUTO_SWITCH_PINGPONG_MS
+  const hasCustomResetFeedPollMs = options.resetFeedPollMs !== undefined
   const resetFeedPollMs = options.resetFeedPollMs ?? DEFAULT_RESET_FEED_POLL_MS
   const backupRefreshEnabled =
     options.backupRefreshEnabled ?? (!options.fetchQuota || Boolean(options.fetchQuotaWithCredential))
-  const backupRefreshMaxAgeMs = options.backupRefreshMaxAgeMs ?? DEFAULT_BACKUP_REFRESH_MAX_AGE_MS
+  const backupRefreshMaxAgeMs = options.backupRefreshMaxAgeMs ?? SWITCH_READING_MAX_AGE_MS
   const backupRefreshRetryCooldownMs =
     options.backupRefreshRetryCooldownMs ?? DEFAULT_BACKUP_REFRESH_RETRY_COOLDOWN_MS
   const findServiceDisabled =
@@ -1749,6 +1775,7 @@ export function createAgyQuotaController(orca, options = {}) {
   let remoteAutoSwitchPlan = null
   let remoteLastAutoSwitch = null
   let remoteLastGlobalReset = null
+  let remoteResetForecast = null
   let remoteResetChecking = false
   let remoteAutoWakeupEnabled = false
   let remoteAutoWakeupScope = DEFAULT_WEEKLY_WAKEUP_SCOPE
@@ -2012,6 +2039,7 @@ export function createAgyQuotaController(orca, options = {}) {
         ? { ...remotePayload.lastAutoSwitch }
         : null
     remoteLastGlobalReset = sanitizeLastGlobalReset(remotePayload.lastGlobalReset)
+    remoteResetForecast = sanitizeResetForecast(remotePayload.resetForecast)
     remoteResetChecking = remotePayload.resetChecking === true
     remoteAutoWakeupEnabled = remotePayload.autoWakeupEnabled === true
     remoteAutoWakeupScope = normalizeWeeklyWakeupScope(remotePayload.autoWakeupScope)
@@ -2489,6 +2517,12 @@ export function createAgyQuotaController(orca, options = {}) {
           ? remoteLastGlobalReset
           : cache.lastGlobalReset
             ? { ...cache.lastGlobalReset }
+            : null,
+      resetForecast:
+        remoteModeState.mode === 'remote'
+          ? remoteResetForecast
+          : cache.resetForecast
+            ? sanitizeResetForecast(cache.resetForecast)
             : null,
       resetChecking: remoteModeState.mode === 'remote' ? remoteResetChecking : resetChecking,
       autoWakeupEnabled: effectiveAutoWakeupEnabled(),
@@ -3521,7 +3555,7 @@ export function createAgyQuotaController(orca, options = {}) {
         await runWeeklyWakeupTick().catch(() => {})
       }
       if (reason === 'poll' && !disposed) {
-        await refreshStaleSavedBackups({ maxCount: 1 }).catch(() => {})
+        await refreshStaleSavedBackups({ maxCount: 1, mode: 'reset-only' }).catch(() => {})
       }
       if (reason !== 'account-switch' && reason !== 'auto-switch' && !disposed) {
         await maybeAutoSwitch(reason).catch(() => {})
@@ -3720,40 +3754,73 @@ export function createAgyQuotaController(orca, options = {}) {
     return getPublicState()
   }
 
-  function accountNeedsBackupRefresh(account, nowMs, maxAgeMs) {
+  function backupRefreshReason(account, nowMs, { mode = 'reset-only', maxAgeMs = backupRefreshMaxAgeMs } = {}) {
     if (!account || account.active || account.origin !== 'orca') {
-      return false
+      return null
     }
     if (account.hasCredential !== true || account.inSwitchPool === false || account.paused === true) {
-      return false
+      return null
     }
     if (refreshingIds.has(account.id)) {
-      return false
+      return null
     }
     if (isAccountExpired(account, nowMs) || isCachedSwitchBlocked(account)) {
-      return false
-    }
-    const updatedAtMs = account.updatedAt ? Date.parse(account.updatedAt) : Number.NaN
-    if (!Number.isFinite(updatedAtMs) || nowMs - updatedAtMs >= maxAgeMs) {
-      return true
+      return null
     }
     if (!Array.isArray(account.windows) || account.windows.length === 0) {
-      return true
+      return 'missing_windows'
+    }
+    const updatedAtMs = account.updatedAt ? Date.parse(account.updatedAt) : Number.NaN
+    if (!Number.isFinite(updatedAtMs)) {
+      return mode === 'pre-switch' ? 'stale_age' : null
+    }
+    // After a confirmed global Gemini reset, verify each eligible saved backup once.
+    const lastReset = cache.lastGlobalReset
+    if (lastReset?.pubDate) {
+      const globalResetMs = Date.parse(lastReset.pubDate)
+      const isFree = typeof account.plan === 'string' && /^\s*free\b/i.test(account.plan)
+      const hasGemini = account.windows.some((win) => isGeminiWindow(win))
+      if (
+        Number.isFinite(globalResetMs) &&
+        updatedAtMs < globalResetMs &&
+        hasGemini &&
+        !(lastReset.scope === 'paid' && isFree)
+      ) {
+        return 'global_reset_unverified'
+      }
     }
     for (const window of account.windows) {
-      if (window?.window !== 'weekly' || !window?.resetsAt) {
+      if (!window?.resetsAt) {
         continue
       }
       const resetTs = Date.parse(window.resetsAt)
-      if (Number.isFinite(resetTs) && resetTs > updatedAtMs && resetTs <= nowMs) {
-        return true
+      if (!Number.isFinite(resetTs)) {
+        continue
+      }
+      if (window.window === 'weekly') {
+        if (resetTs > updatedAtMs && resetTs <= nowMs) {
+          return 'weekly_reset_passed'
+        }
+        // Trigger at most once within 30m before a weekly reset (updatedAt moves past resetTs - 30m).
+        if (resetTs > nowMs && resetTs - nowMs <= BACKUP_RESET_SOON_MS && updatedAtMs < resetTs - BACKUP_RESET_SOON_MS) {
+          return 'weekly_reset_soon'
+        }
+      } else if (window.window === '5h') {
+        const usedPct = typeof window.usedPct === 'number' && Number.isFinite(window.usedPct) ? window.usedPct : 0
+        if (usedPct >= BACKUP_FIVE_HOUR_RATE_CAP_PCT && resetTs > updatedAtMs && resetTs <= nowMs) {
+          return 'five_hour_reset_passed'
+        }
       }
     }
-    return false
+    if (mode === 'pre-switch' && nowMs - updatedAtMs >= maxAgeMs) {
+      return 'stale_age'
+    }
+    return null
   }
 
   async function refreshStaleSavedBackups({
     maxCount = 1,
+    mode = 'reset-only',
     maxAgeMs = backupRefreshMaxAgeMs,
     retryCooldownMs = backupRefreshRetryCooldownMs
   } = {}) {
@@ -3765,25 +3832,32 @@ export function createAgyQuotaController(orca, options = {}) {
     }
     const nowMs = now()
     const staleBackups = rebuildAccounts()
-      .filter((account) => {
-        if (!accountNeedsBackupRefresh(account, nowMs, maxAgeMs)) {
+      .map((account) => ({
+        account,
+        reason: backupRefreshReason(account, nowMs, { mode, maxAgeMs })
+      }))
+      .filter(({ account, reason }) => {
+        if (!reason) {
           return false
         }
         const lastAttempt = lastBackupRefreshAttemptById.get(account.id)
-        return !Number.isFinite(lastAttempt) || nowMs - lastAttempt >= retryCooldownMs
+        const sameReason = lastAttempt && typeof lastAttempt === 'object' ? lastAttempt.reason === reason : true
+        const lastAttemptAt = lastAttempt && typeof lastAttempt === 'object' ? lastAttempt.atMs : lastAttempt
+        return !sameReason || !Number.isFinite(lastAttemptAt) || nowMs - lastAttemptAt >= retryCooldownMs
       })
       .sort((a, b) => {
-        const aTs = a.updatedAt ? Date.parse(a.updatedAt) : Number.NEGATIVE_INFINITY
-        const bTs = b.updatedAt ? Date.parse(b.updatedAt) : Number.NEGATIVE_INFINITY
+        const aTs = a.account.updatedAt ? Date.parse(a.account.updatedAt) : Number.NEGATIVE_INFINITY
+        const bTs = b.account.updatedAt ? Date.parse(b.account.updatedAt) : Number.NEGATIVE_INFINITY
         return aTs - bTs
       })
       .slice(0, Math.max(0, maxCount))
     let refreshedCount = 0
-    for (const account of staleBackups) {
+    for (const { account, reason } of staleBackups) {
       if (disposed || inFlightBatch || switchingAccountId) {
         break
       }
-      lastBackupRefreshAttemptById.set(account.id, now())
+      lastBackupRefreshAttemptById.set(account.id, { atMs: now(), reason })
+      orca.log(`[agy-usage-status] sandbox backup refresh (${account.id.slice(0, 8)}, ${reason})`)
       await refreshAccount(account.id, { sandboxOnly: true, skipAutoSwitch: true }).catch(() => {})
       refreshedCount += 1
     }
@@ -4701,6 +4775,7 @@ export function createAgyQuotaController(orca, options = {}) {
     const bucketName = strategyBucketDisplayName(strategy)
     await refreshStaleSavedBackups({
       maxCount: PRE_SWITCH_BACKUP_REFRESH_LIMIT,
+      mode: 'pre-switch',
       maxAgeMs: SWITCH_READING_MAX_AGE_MS,
       retryCooldownMs: PRE_SWITCH_BACKUP_REFRESH_RETRY_COOLDOWN_MS
     }).catch(() => 0)
@@ -4746,7 +4821,10 @@ export function createAgyQuotaController(orca, options = {}) {
       return getPublicState()
     }
     const nowMs = now()
-    if (!force && lastResetFeedCheckAtMs > 0 && nowMs - lastResetFeedCheckAtMs < resetFeedPollMs) {
+    const effectiveResetPollMs = hasCustomResetFeedPollMs
+      ? resetFeedPollMs
+      : Math.max(60_000, cache.resetForecast?.recommendedPollMs ?? resetFeedPollMs)
+    if (!force && lastResetFeedCheckAtMs > 0 && nowMs - lastResetFeedCheckAtMs < effectiveResetPollMs) {
       return getPublicState()
     }
     if (resetChecking) {
@@ -4759,16 +4837,75 @@ export function createAgyQuotaController(orca, options = {}) {
       postStateToPanels()
     }
     try {
-      const xmlText = await fetchGlobalResetFeed(feedUrl)
+      const [rssRes, statusRes, forecastRes, agyStatusRes] = await Promise.allSettled([
+        fetchGlobalResetFeed(feedUrl),
+        fetchResetForecastText(DEFAULT_GEMINI_RESET_STATUS_URL),
+        fetchResetForecastText(DEFAULT_GEMINI_RESET_FORECAST_URL),
+        fetchResetForecastText(DEFAULT_ANTIGRAVITY_RESETS_URL)
+      ])
       if (disposed) {
         return getPublicState()
       }
-      const latest = latestResetEventFromRss(xmlText)
+      if (
+        rssRes.status === 'rejected' &&
+        statusRes.status === 'rejected' &&
+        forecastRes.status === 'rejected' &&
+        agyStatusRes.status === 'rejected'
+      ) {
+        throw rssRes.reason
+      }
+      const rssEvent = rssRes.status === 'fulfilled' ? latestResetEventFromRss(rssRes.value) : null
+      const statusText = statusRes.status === 'fulfilled' ? statusRes.value : ''
+      const forecastText = forecastRes.status === 'fulfilled' ? forecastRes.value : ''
+      const agyStatusText = agyStatusRes.status === 'fulfilled' ? agyStatusRes.value : ''
+      const statusParsed = parseGeminiResetStatusJson(statusText)
+      const agyParsed = parseAntigravityResetsStatusJson(agyStatusText)
+      const latest = pickNewestGlobalResetEvent([rssEvent, statusParsed.lastReset, agyParsed.lastReset])
+      const checkNowMs = now()
+      const hasForecastPayload = Boolean(
+        (typeof statusText === 'string' && statusText.trim()) ||
+          (typeof forecastText === 'string' && forecastText.trim()) ||
+          (typeof agyStatusText === 'string' && agyStatusText.trim())
+      )
+      let cacheDirty = false
+      if (hasForecastPayload) {
+        const forecastSummary = buildResetForecastSummary({
+          statusData: statusText,
+          forecastData: forecastText,
+          agyStatusData: agyStatusText,
+          lastGlobalReset: latest ?? cache.lastGlobalReset,
+          nowMs: checkNowMs,
+          checkedAt: new Date(checkNowMs).toISOString()
+        })
+        if (forecastSummary.sources.length > 0) {
+          const prevSig = JSON.stringify(cache.resetForecast ?? null)
+          cache.resetForecast = forecastSummary
+          if (JSON.stringify(cache.resetForecast) !== prevSig) {
+            cacheDirty = true
+          }
+          if (forecastSummary.upcomingReset) {
+            const upcomingKey = `${forecastSummary.upcomingReset.targetAt ?? ''}|${forecastSummary.upcomingReset.title}`
+            if (cache.upcomingResetNotifiedKey !== upcomingKey) {
+              cache.upcomingResetNotifiedKey = upcomingKey
+              cacheDirty = true
+              await orca.host
+                .call('notifications.show', {
+                  title: 'Gemini 全局重置预告',
+                  body: forecastSummary.upcomingReset.title
+                })
+                .catch(() => {})
+            }
+          }
+        }
+      }
       if (!latest) {
+        if (cacheDirty) {
+          await persistCache()
+        }
         return getPublicState()
       }
       const currentAccounts = rebuildAccounts()
-      const applied = applyGlobalGeminiResetToCache(cache, latest, currentAccounts, { nowMs: now() })
+      const applied = applyGlobalGeminiResetToCache(cache, latest, currentAccounts, { nowMs: checkNowMs })
       if (applied.applied) {
         // Also clear active in-memory Gemini windows if their reading predates this global reset.
         const activeAccount = currentAccounts.find((account) => account.active) ?? null
@@ -4797,13 +4934,15 @@ export function createAgyQuotaController(orca, options = {}) {
           await orca.host
             .call('notifications.show', {
               title: 'Gemini 全局额度已重置',
-              body: `已将本地 ${applied.affectedAccountIds.length} 个账号的 Gemini 已用量清零（保留原未来重置时间，Claude/GPT 不变），可优先切到即将重置的号`
+              body: `已将本地 ${applied.affectedAccountIds.length} 个账号的 Gemini 已用量清零（保留原未来重置时间，Claude/GPT 不变），后续轮询将逐个复核备用号`
             })
             .catch(() => {})
         }
         if (strategy !== 'opus' && effectiveAutoSwitchEnabled() && !disposed) {
           await maybeAutoSwitch('global-reset').catch(() => {})
         }
+      } else if (cacheDirty) {
+        await persistCache()
       }
     } catch (error) {
       if (!silent) {
@@ -4947,6 +5086,7 @@ export function createAgyQuotaController(orca, options = {}) {
     if (!isProactive) {
       const refreshedBackups = await refreshStaleSavedBackups({
         maxCount: PRE_SWITCH_BACKUP_REFRESH_LIMIT,
+        mode: 'pre-switch',
         maxAgeMs: SWITCH_READING_MAX_AGE_MS,
         retryCooldownMs: PRE_SWITCH_BACKUP_REFRESH_RETRY_COOLDOWN_MS
       }).catch(() => 0)

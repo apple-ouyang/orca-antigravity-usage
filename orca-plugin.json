@@ -4,7 +4,7 @@
   "execution": "trusted-worker",
   "id": "antigravity-usage",
   "name": "Antigravity Usage",
-  "version": "1.7.4",
+  "version": "1.7.5",
   "description": "Monitor Antigravity (agy CLI) and OMP (Google AI Ultra) quota and account health in Orca with manual/auto switching and OMP account pinning.",
   "author": {
     "name": "apple-ouyang",
@@ -142,7 +142,7 @@
       {
         "key": "autoSwitchMode",
         "title": "Auto-switch run mode",
-        "description": "Normal mode uses pollIntervalMinutes (default 15m) and autoSwitchThresholdPercent (default 98%). Burst mode enables auto-switch, shortens active-account polling to burstPollIntervalMinutes (default 2m, never polls non-active accounts), and hot-switches at burstFiveHourThresholdPercent (default 90%) or burstWeeklyThresholdPercent (default 95%).",
+        "description": "Normal mode uses pollIntervalMinutes (default 15m) and autoSwitchThresholdPercent (default 98%). Burst mode enables auto-switch, polls the active account every burstPollIntervalMinutes (default 2m), and hot-switches at burstFiveHourThresholdPercent (default 90%) or burstWeeklyThresholdPercent (default 95%). Saved backup accounts are never blindly polled on age; they refresh only near/after their own reset, after a confirmed global reset, or right before switching.",
         "type": "string",
         "default": "normal",
         "enum": [
@@ -157,7 +157,7 @@
       {
         "key": "burstPollIntervalMinutes",
         "title": "Burst mode active-account poll interval (minutes)",
-        "description": "How often to poll the active account only while in burst mode (1-15 minutes, default 2). Non-active accounts are never polled in the background.",
+        "description": "How often to poll the active account while in burst mode (1-15 minutes, default 2). Saved backups only refresh near/after a reset, after a confirmed global reset, or right before switching.",
         "type": "integer",
         "default": 2,
         "minimum": 1,
@@ -192,8 +192,8 @@
       },
       {
         "key": "globalResetFeedEnabled",
-        "title": "Sync global Gemini resets (ResetGemini)",
-        "description": "Watch the global Gemini quota reset feed. When a new global Gemini reset is published, locally clear cached Gemini usage to 0% for older account snapshots without touching Claude/GPT usage.",
+        "title": "Sync global Gemini resets & forecast",
+        "description": "Watch global Gemini reset feeds (ResetGemini RSS + geminireset.net + antigravity-resets.com). Checks tighten from 15m to 5m during historical reset windows or announced upcoming resets (HTTP only, no agy calls). Confirmed resets clear cached Gemini usage to 0% for older snapshots without touching Claude/GPT usage, and verify saved backups once.",
         "type": "boolean",
         "default": true
       },

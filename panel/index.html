@@ -972,6 +972,12 @@
           <div id="auto-wakeup-help-text" class="confirm-text"></div>
           <ul id="auto-wakeup-help-list" class="help-list"></ul>
         </div>
+
+        <div id="reset-forecast-row" class="auto-plan-box" hidden>
+          <div class="auto-plan-row">
+            <span id="reset-forecast-text" class="auto-plan-text"></span>
+          </div>
+        </div>
       </div>
 
       <div id="sync-confirm" class="confirm-box" hidden>
@@ -1112,6 +1118,8 @@
         var elAutoWakeupHelpText = document.getElementById('auto-wakeup-help-text')
         var elAutoWakeupHelpList = document.getElementById('auto-wakeup-help-list')
         var elWakeupScopeSelect = document.getElementById('wakeup-scope-select')
+        var elResetForecastRow = document.getElementById('reset-forecast-row')
+        var elResetForecastText = document.getElementById('reset-forecast-text')
         var elManualHoldRow = document.getElementById('manual-hold-row')
         var elManualHoldLabel = document.getElementById('manual-hold-label')
         var elManualHoldSelect = document.getElementById('manual-hold-select')
@@ -1825,8 +1833,8 @@
             elAutoSwitchModeSelect.value = autoSwitchMode
             elAutoSwitchModeSelect.disabled = globalBusy
             elAutoSwitchModeSelect.title = zh
-              ? '并发模式：仅高频单刷当前账号（默认 ' + burstPollMin + 'm），达到 5h ' + burstFiveHourPct + '% 或周 ' + burstWeeklyPct + '% 立即热切备用号。'
-              : 'Burst mode: polls active account only every ' + burstPollMin + 'm and hot-switches at 5h ' + burstFiveHourPct + '% or weekly ' + burstWeeklyPct + '%.'
+              ? '并发模式：每 ' + burstPollMin + 'm 只刷当前账号；备用号仅在即将/刚过重置、全局重置后或切号前刷新；达 5h ' + burstFiveHourPct + '% 或周 ' + burstWeeklyPct + '% 热切。'
+              : 'Burst mode: polls active account only every ' + burstPollMin + 'm; saved backups refresh only near/after reset, after a global reset, or right before switching. Hot-switches at 5h ' + burstFiveHourPct + '% or weekly ' + burstWeeklyPct + '%.'
           }
 
           if (elAutoSwitchLabel) {
@@ -2068,6 +2076,45 @@
             elWakeupScopeSelect.hidden = !wakeupOn
             elWakeupScopeSelect.disabled = globalBusy
             elWakeupScopeSelect.value = wakeupScope
+          }
+
+          if (elResetForecastRow && elResetForecastText) {
+            var rf = state && state.resetForecast ? state.resetForecast : null
+            if (rf && (rf.lastReset || rf.upcomingReset || (rf.intervalStats && (rf.intervalStats.p50Date || rf.intervalStats.p75Date)))) {
+              var rfParts = []
+              var rfCadenceMin = rf.recommendedPollMs ? Math.max(1, Math.round(rf.recommendedPollMs / 60000)) : 15
+              if (rf.upcomingReset && rf.upcomingReset.title) {
+                rfParts.push(zh ? '重置预告：' + rf.upcomingReset.title : 'Upcoming reset: ' + rf.upcomingReset.title)
+              } else {
+                if (rf.lastReset && rf.lastReset.date) {
+                  rfParts.push(zh ? '上次全局重置 ' + rf.lastReset.date : 'Last global reset ' + rf.lastReset.date)
+                }
+                var rs = rf.intervalStats || {}
+                if (rs.p50Date) {
+                  if (rs.p50Passed) {
+                    rfParts.push(
+                      zh
+                        ? '已过历史中位 ' + rs.p50Date + (rs.p75Date ? '（p75 ' + rs.p75Date + '）' : '')
+                        : 'Past median ' + rs.p50Date + (rs.p75Date ? ' (p75 ' + rs.p75Date + ')' : '')
+                    )
+                  } else if (rs.p25Reached) {
+                    rfParts.push(
+                      zh
+                        ? '进入预测窗（中位 ' + rs.p50Date + '）'
+                        : 'In forecast window (p50 ' + rs.p50Date + ')'
+                    )
+                  } else {
+                    rfParts.push(zh ? '中位预计 ' + rs.p50Date : 'p50 est. ' + rs.p50Date)
+                  }
+                }
+              }
+              rfParts.push(zh ? 'HTTP 监测 ' + rfCadenceMin + 'm' : 'Feed check ' + rfCadenceMin + 'm')
+              setTextIfChanged(elResetForecastText, rfParts.join(' · '))
+              elResetForecastText.title = 'Data: geminireset.net / antigravity-resets.com'
+              elResetForecastRow.hidden = false
+            } else {
+              elResetForecastRow.hidden = true
+            }
           }
 
           if (syncing.running && syncing.message) {
