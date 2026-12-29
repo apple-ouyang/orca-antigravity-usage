@@ -1,7 +1,6 @@
 #!/usr/bin/env node
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
-import { homedir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { readFile } from 'node:fs/promises'
+import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { selectOrcaAntigravityAccount } from './credentials.mjs'
 import {
@@ -14,6 +13,7 @@ import {
   accountExpiryBounds,
   applyGlobalGeminiResetToCache,
   computeGeminiUsageSummary,
+  computeStrategyUsageSummary,
   createGlobalResetEpoch,
   evaluateWindowThresholds,
   fetchResetFeedText,
@@ -39,30 +39,14 @@ import {
   sanitizeStoredCache
 } from './index.mjs'
 import { readOrcaPausedAntigravityIds } from './orca-host-state.mjs'
+import { DEFAULT_PLUGIN_KEY, resolveDefaultPluginDataDir, withStorageLock, writeJsonAtomic } from './storage-lock.mjs'
 import { loadSubscriptionLedger } from './subscriptions.mjs'
 import { isAccountBlockingError, isTosDisabled, requiresProbeToClearBlock } from './tos-disabled.mjs'
 
-export const PLUGIN_KEY = 'apple-ouyang.antigravity-usage'
+export const PLUGIN_KEY = DEFAULT_PLUGIN_KEY
 
 export function resolvePluginDataDir(options = {}) {
-  if (typeof options.dataDir === 'string' && options.dataDir.trim()) {
-    return options.dataDir.trim()
-  }
-  const envDir = options.env?.AGY_USAGE_DATA_DIR
-  if (typeof envDir === 'string' && envDir.trim()) {
-    return envDir.trim()
-  }
-  const home = options.home ?? homedir()
-  const platform = options.platform ?? process.platform
-  if (platform === 'darwin') {
-    return join(home, 'Library', 'Application Support', 'orca', 'plugins-data', PLUGIN_KEY)
-  }
-  if (platform === 'win32') {
-    const appData = options.env?.APPDATA || join(home, 'AppData', 'Roaming')
-    return join(appData, 'orca', 'plugins-data', PLUGIN_KEY)
-  }
-  const xdgConfig = options.env?.XDG_CONFIG_HOME || join(home, '.config')
-  return join(xdgConfig, 'orca', 'plugins-data', PLUGIN_KEY)
+  return resolveDefaultPluginDataDir({ ...options, pluginKey: PLUGIN_KEY })
 }
 
 async function readJsonFile(filePath) {
@@ -77,36 +61,31 @@ async function readJsonFile(filePath) {
   }
 }
 
-async function writeJsonAtomic(filePath, payload) {
-  await mkdir(dirname(filePath), { recursive: true })
-  const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}`
-  await writeFile(tmpPath, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600 })
-  await rename(tmpPath, filePath)
-}
-
 /**
- * Re-read the latest storage.json right before writing so concurrent worker writes
- * (mode changes, resetCoordinator, weeklyWakeupState, other accounts, or unrelated top-level keys)
- * are preserved instead of clobbered by a stale startup snapshot.
+ * Re-read the latest storage.json inside a cross-process cooperative lock before writing
+ * so concurrent worker/CLI writes (mode changes, resetCoordinator, weeklyWakeupState,
+ * other accounts, or unrelated top-level keys) are serialized and never clobber each other.
  */
 async function patchStorageCacheAtomic(bundle, mutateFn) {
-  const latestRawStorage = (await readJsonFile(bundle.storagePath)) ?? {}
-  const baseStorage =
-    latestRawStorage && typeof latestRawStorage === 'object' && !Array.isArray(latestRawStorage)
-      ? { ...latestRawStorage }
-      : {}
-  const latestCache = sanitizeStoredCache(baseStorage[STORAGE_CACHE_KEY])
-  const outcome = await mutateFn(latestCache)
-  if (outcome === false) {
-    bundle.rawStorage = baseStorage
+  return await withStorageLock(bundle.storagePath, async () => {
+    const latestRawStorage = (await readJsonFile(bundle.storagePath)) ?? {}
+    const baseStorage =
+      latestRawStorage && typeof latestRawStorage === 'object' && !Array.isArray(latestRawStorage)
+        ? { ...latestRawStorage }
+        : {}
+    const latestCache = sanitizeStoredCache(baseStorage[STORAGE_CACHE_KEY])
+    const outcome = await mutateFn(latestCache)
+    if (outcome === false) {
+      bundle.rawStorage = baseStorage
+      bundle.cache = latestCache
+      return { wrote: false, cache: latestCache }
+    }
+    const nextStorage = { ...baseStorage, [STORAGE_CACHE_KEY]: latestCache }
+    await writeJsonAtomic(bundle.storagePath, nextStorage)
+    bundle.rawStorage = nextStorage
     bundle.cache = latestCache
-    return { wrote: false, cache: latestCache }
-  }
-  const nextStorage = { ...baseStorage, [STORAGE_CACHE_KEY]: latestCache }
-  await writeJsonAtomic(bundle.storagePath, nextStorage)
-  bundle.rawStorage = nextStorage
-  bundle.cache = latestCache
-  return { wrote: true, cache: latestCache }
+    return { wrote: true, cache: latestCache }
+  })
 }
 
 function sanitizeAccountForOutput(account, nowMs) {
@@ -117,6 +96,7 @@ function sanitizeAccountForOutput(account, nowMs) {
     email: account.email ?? null,
     label: account.label ?? account.email ?? account.id,
     origin: account.origin ?? 'orca',
+    placeholder: account.placeholder === true || account.id === 'current',
     active: account.active === true,
     status: account.status ?? 'unread',
     paused: account.paused === true,
@@ -536,6 +516,7 @@ async function switchUntilLoginWorks({
       rosterAfter = null
     }
     const identityConfirmed = quotaReadingMatchesAccount(rosterAfter, current.id)
+    const landedOnOtherAccount = confirmedOtherAccount(rosterAfter, current.id)
     if (probe.ok) {
       const activeStrategy = normalizeAutoSwitchStrategy(bundle.strategy)
       const liveEval = evaluateWindowThresholds(probe.windows, activeStrategy, {
@@ -544,25 +525,88 @@ async function switchUntilLoginWorks({
         nowMs,
         isCached: false
       })
+      const strategySummary = computeStrategyUsageSummary(probe.windows, activeStrategy, nowMs, false)
+      const hasRequiredStrategyWindow =
+        activeStrategy === 'opus'
+          ? strategySummary.hasWindow === true
+          : computeGeminiUsageSummary(probe.windows, nowMs, false).hasGemini === true
       const quotaExhausted = requireGeminiQuota && liveEval.triggered
+      const missingRequiredWindow = requireGeminiQuota && !hasRequiredStrategyWindow
       let toAccount = sanitizeAccountForOutput({ ...current, active: true }, nowMs)
+      let effectiveWindows = probe.windows
+      let effectiveLastError = null
       if (identityConfirmed) {
         await patchStorageCacheAtomic(bundle, (latestCache) =>
           updateCacheWithLiveReading(latestCache, rosterAfter, { windows: probe.windows }, nowMs, bundle.ledger)
         )
         const updatedEntry = bundle.cache.accounts?.[current.id] ?? null
+        effectiveWindows = updatedEntry?.windows ?? probe.windows
+        effectiveLastError = updatedEntry?.lastError ?? null
         toAccount = sanitizeAccountForOutput(
           {
             ...current,
             active: true,
-            windows: updatedEntry?.windows ?? probe.windows,
+            status: effectiveLastError ? 'error' : 'ok',
+            windows: effectiveWindows,
             updatedAt: updatedEntry?.updatedAt ?? new Date(nowMs).toISOString(),
-            lastError: updatedEntry?.lastError ?? null
+            lastError: effectiveLastError
           },
           nowMs
         )
       }
-      if (!quotaExhausted) {
+      const effectiveEval = evaluateWindowThresholds(effectiveWindows, activeStrategy, {
+        fiveHourThresholdPct,
+        weeklyThresholdPct,
+        nowMs,
+        isCached: false
+      })
+      const effectiveSummary = computeStrategyUsageSummary(effectiveWindows, activeStrategy, nowMs, false)
+      const effectiveHasRequiredWindow =
+        activeStrategy === 'opus'
+          ? effectiveSummary.hasWindow === true
+          : computeGeminiUsageSummary(effectiveWindows, nowMs, false).hasGemini === true
+      const effectiveExhausted = requireGeminiQuota && (quotaExhausted || effectiveEval.triggered)
+      const effectiveMissingWindow = requireGeminiQuota && (missingRequiredWindow || !effectiveHasRequiredWindow)
+      const effectiveBlocked = isAccountBlockingError(effectiveLastError) || isTosDisabled(effectiveLastError)
+      if (landedOnOtherAccount || (requireGeminiQuota && !identityConfirmed)) {
+        const mismatchReason = landedOnOtherAccount ? 'identity_mismatch' : 'identity_unverified'
+        if (!requireGeminiQuota) {
+          return {
+            usable: false,
+            switched: current.id !== startedId,
+            skipped,
+            quotaAttributed: false,
+            toAccount,
+            error: mismatchReason,
+            message: landedOnOtherAccount
+              ? 'Active Antigravity login belongs to a different account after switch'
+              : 'Could not verify active Antigravity account identity after switch'
+          }
+        }
+        skipped.push({
+          id: current.id,
+          email: current.email ?? current.label ?? null,
+          reason: mismatchReason
+        })
+      } else if (effectiveBlocked) {
+        const blockReason = effectiveLastError?.kind || 'account_blocked'
+        if (!requireGeminiQuota) {
+          return {
+            usable: false,
+            switched: current.id !== startedId,
+            skipped,
+            quotaAttributed: identityConfirmed,
+            toAccount,
+            error: blockReason,
+            message: effectiveLastError?.message || 'Switched account is blocked'
+          }
+        }
+        skipped.push({
+          id: current.id,
+          email: current.email ?? current.label ?? null,
+          reason: blockReason
+        })
+      } else if (!effectiveExhausted && !effectiveMissingWindow) {
         return {
           usable: true,
           switched: current.id !== startedId,
@@ -570,13 +614,20 @@ async function switchUntilLoginWorks({
           quotaAttributed: identityConfirmed,
           toAccount
         }
+      } else {
+        skipped.push({
+          id: current.id,
+          email: current.email ?? current.label ?? null,
+          reason: effectiveMissingWindow
+            ? activeStrategy === 'opus'
+              ? 'missing_opus_window'
+              : 'missing_gemini_window'
+            : activeStrategy === 'opus'
+              ? 'opus_exhausted'
+              : 'gemini_exhausted',
+          geminiUsedPct: effectiveEval.triggered ? effectiveEval.triggerUsedPct : liveEval.triggerUsedPct
+        })
       }
-      skipped.push({
-        id: current.id,
-        email: current.email ?? current.label ?? null,
-        reason: activeStrategy === 'opus' ? 'opus_exhausted' : 'gemini_exhausted',
-        geminiUsedPct: liveEval.triggerUsedPct
-      })
       excluded.add(current.id)
       const rows = buildAccountsView(bundle, null, {
         nowMs,
@@ -598,13 +649,23 @@ async function switchUntilLoginWorks({
         currentAccountId: current.id
       })
       if (!best.candidate) {
+        const lastReason = skipped[skipped.length - 1]?.reason ?? 'no_quota_account'
         return {
           usable: false,
           switched: current.id !== startedId,
           skipped,
+          quotaAttributed: identityConfirmed,
           toAccount,
-          error: 'no_quota_account',
-          message: 'No further pooled account has remaining Gemini quota'
+          error:
+            lastReason === 'identity_mismatch' || lastReason === 'identity_unverified'
+              ? lastReason
+              : 'no_quota_account',
+          message:
+            lastReason === 'identity_mismatch'
+              ? 'Switched Antigravity login landed on a different account and no further pooled candidate is available'
+              : lastReason === 'identity_unverified'
+                ? 'Could not verify switched Antigravity account identity and no further pooled candidate is available'
+                : 'No further pooled account has remaining Gemini quota'
         }
       }
       current = best.candidate
@@ -907,9 +968,15 @@ export async function runAgyQuotaCli(argv, deps = {}) {
         })
       : null
     const activeExhausted = activeEval?.triggered === true
+    const rosterLoaded = bundle.roster?.rosterLoaded !== false
+    const rosterComplete =
+      rosterLoaded && !view.rows.some((r) => r.placeholder === true || r.id === 'current')
     const payload = {
       ok: true,
       command: 'status',
+      rosterLoaded,
+      rosterComplete,
+      rosterError: bundle.roster?.rosterError ?? null,
       mode: bundle.modeState.mode,
       pollIntervalMinutes: bundle.modeState.pollIntervalMinutes,
       autoSwitchEnabled: bundle.modeState.autoSwitchEnabled,

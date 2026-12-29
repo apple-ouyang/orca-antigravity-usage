@@ -1124,7 +1124,7 @@ test('public release manifest and subscription defaults contain no private paths
   const manifest = JSON.parse(readFileSync(join(PLUGIN_DIR, 'orca-plugin.json'), 'utf8'))
   assert.equal(manifest.manifestVersion, 2)
   assert.equal(manifest.id, 'antigravity-usage')
-  assert.equal(manifest.version, '1.8.2')
+  assert.equal(manifest.version, '1.8.3')
   const autoSwitchSetting = manifest.contributes.settings.find((item) => item.key === 'autoSwitchEnabled')
   assert.equal(autoSwitchSetting?.default, false)
   const autoWakeupSetting = manifest.contributes.settings.find((item) => item.key === 'autoWakeupEnabled')
@@ -3088,15 +3088,23 @@ test('cli.mjs status, reset-check, switch-next, and switch respect switch pool a
     const baseDeps = {
       dataDir,
       now: () => Date.parse('2026-12-01T10:00:00.000Z'),
-      listRoster: async () => ({
-        activeAccountId: activeId,
-        selectedAccountId: activeId,
-        accounts: [
-          { id: 'acc-main', label: 'main@example.com', email: 'main@example.com', active: activeId === 'acc-main', origin: 'orca' },
-          { id: 'acc-family', label: 'family@example.com', email: 'family@example.com', active: activeId === 'acc-family', origin: 'orca' },
-          { id: 'acc-backup', label: 'backup@example.com', email: 'backup@example.com', active: activeId === 'acc-backup', origin: 'orca' }
-        ]
-      }),
+      listRoster: async () => {
+        const emailMap = {
+          'acc-main': 'main@example.com',
+          'acc-family': 'family@example.com',
+          'acc-backup': 'backup@example.com'
+        }
+        return {
+          activeAccountId: activeId,
+          selectedAccountId: activeId,
+          currentAccount: { email: emailMap[activeId], subject: null, identityKnown: true, unread: false },
+          accounts: [
+            { id: 'acc-main', label: 'main@example.com', email: 'main@example.com', active: activeId === 'acc-main', origin: 'orca' },
+            { id: 'acc-family', label: 'family@example.com', email: 'family@example.com', active: activeId === 'acc-family', origin: 'orca' },
+            { id: 'acc-backup', label: 'backup@example.com', email: 'backup@example.com', active: activeId === 'acc-backup', origin: 'orca' }
+          ]
+        }
+      },
       selectAccount: async (id) => {
         selectedIds.push(id)
         activeId = id
@@ -3236,15 +3244,23 @@ test('cli switch-next skips an unusable login and verifies the next account', as
     const result = await runAgyQuotaCli(['switch-next', '--no-reset-check', '--json'], {
       dataDir,
       now: () => Date.parse('2026-12-04T10:40:00.000Z'),
-      listRoster: async () => ({
-        activeAccountId: activeId,
-        selectedAccountId: activeId,
-        accounts: [
-          { id: 'acc-main', email: 'main@example.com', label: 'main@example.com', active: activeId === 'acc-main', origin: 'orca' },
-          { id: 'acc-dead', email: 'dead@example.com', label: 'dead@example.com', active: activeId === 'acc-dead', origin: 'orca' },
-          { id: 'acc-good', email: 'good@example.com', label: 'good@example.com', active: activeId === 'acc-good', origin: 'orca' }
-        ]
-      }),
+      listRoster: async () => {
+        const emailMap = {
+          'acc-main': 'main@example.com',
+          'acc-dead': 'dead@example.com',
+          'acc-good': 'good@example.com'
+        }
+        return {
+          activeAccountId: activeId,
+          selectedAccountId: activeId,
+          currentAccount: { email: emailMap[activeId], subject: null, identityKnown: true, unread: false },
+          accounts: [
+            { id: 'acc-main', email: 'main@example.com', label: 'main@example.com', active: activeId === 'acc-main', origin: 'orca' },
+            { id: 'acc-dead', email: 'dead@example.com', label: 'dead@example.com', active: activeId === 'acc-dead', origin: 'orca' },
+            { id: 'acc-good', email: 'good@example.com', label: 'good@example.com', active: activeId === 'acc-good', origin: 'orca' }
+          ]
+        }
+      },
       selectAccount: async (id) => {
         selectedIds.push(id)
         activeId = id
@@ -10257,19 +10273,28 @@ test('[Fix 6] cli switch-next preserves activeEpoch, reset-check skips >24h old 
       })
     )
     const freshRss = `<rss><channel><item><title>Gemini quota reset (all plans)</title><category>reset</category><guid>resetgemini-2200000000000009010</guid><pubDate>Tue, 29 Dec 2026 11:59:00 GMT</pubDate></item></channel></rss>`
+    let activeFix6Id = 'acc-main'
     const res = await runAgyQuotaCli(['switch-next', '--json'], {
       dataDir: dataDir1,
       now: () => nowMs,
       listRoster: async () => ({
-        activeAccountId: 'acc-main',
-        selectedAccountId: 'acc-main',
+        activeAccountId: activeFix6Id,
+        selectedAccountId: activeFix6Id,
+        currentAccount: {
+          email: activeFix6Id === 'acc-main' ? 'main@example.com' : 'bak@example.com',
+          subject: null,
+          identityKnown: true,
+          unread: false
+        },
         accounts: [
-          { id: 'acc-main', email: 'main@example.com', origin: 'orca', active: true },
-          { id: 'acc-bak', email: 'bak@example.com', origin: 'orca', active: false }
+          { id: 'acc-main', email: 'main@example.com', origin: 'orca', active: activeFix6Id === 'acc-main' },
+          { id: 'acc-bak', email: 'bak@example.com', origin: 'orca', active: activeFix6Id === 'acc-bak' }
         ]
       }),
       fetchFeed: async () => freshRss,
-      selectAccount: async () => {},
+      selectAccount: async (id) => {
+        activeFix6Id = id
+      },
       readQuota: async () => ({ windows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 5, futureReset)] }),
       restartPlugin: async () => false
     })
@@ -10998,6 +11023,483 @@ test('v1.8.2 H3/H4/H5/M2: syncRosterOnly handles simultaneous switch+92%, transi
     ctrl.getPublicState().accounts.find((a) => a.id === 'acc-b').lastError,
     null,
     'same-timestamp disk error clear with newer blockClearedAtByAccountId must clear memory lastError'
+  )
+  ctrl.dispose()
+})
+
+test('v1.8.3 roster failure never fakes in-pool current and recovery never cross-attributes account A windows to account B', async () => {
+  const { runAgyQuotaCli } = await import('./cli.mjs')
+  const { listAntigravityAccounts } = await import('./index.mjs')
+  const { mkdtempSync, rmSync, writeFileSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const dataDir = mkdtempSync(join(tmpdir(), 'agy-v183-roster-'))
+  try {
+    writeFileSync(join(dataDir, 'settings.json'), JSON.stringify({ autoSwitchMode: 'burst' }))
+    writeFileSync(join(dataDir, 'storage.json'), JSON.stringify({ [STORAGE_CACHE_KEY]: { version: 1, accounts: {} } }))
+
+    const failedRoster = await listAntigravityAccounts({
+      runOrca: async () => {
+        throw new Error('orca account list timed out')
+      }
+    })
+    assert.equal(failedRoster.rosterLoaded, false)
+    assert.match(failedRoster.rosterError, /timed out/)
+
+    const cliStatus = await runAgyQuotaCli(['status', '--live', '--json'], {
+      dataDir,
+      now: () => Date.parse('2026-12-29T08:00:00.000Z'),
+      runOrca: async () => {
+        throw new Error('orca account list timed out')
+      },
+      readQuota: async () => ({
+        windows: [
+          { id: 'gemini-5h', group: 'Gemini', groupShort: 'Gm', window: '5h', usedPct: 10, resetsAt: '2026-12-29T12:00:00.000Z' },
+          { id: 'gemini-weekly', group: 'Gemini', groupShort: 'Gm', window: 'weekly', usedPct: 20, resetsAt: '2027-01-04T00:00:00.000Z' }
+        ]
+      })
+    })
+    assert.equal(cliStatus.exitCode, 0)
+    assert.equal(cliStatus.payload.rosterLoaded, false)
+    assert.equal(cliStatus.payload.rosterComplete, false)
+    assert.equal(cliStatus.payload.accounts.length, 1)
+    assert.equal(cliStatus.payload.accounts[0].id, 'current')
+    assert.equal(cliStatus.payload.accounts[0].placeholder, true)
+    assert.equal(cliStatus.payload.accounts[0].inSwitchPool, false, 'placeholder current row on failed roster must never claim inSwitchPool=true')
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true })
+  }
+
+  // Controller recovery: if first refresh ran while roster failed (state.windows holds A's 13%),
+  // recovering roster with B active must show B's cached 92% instead of A's 13%.
+  let nowMs = Date.parse('2026-12-29T08:00:00.000Z')
+  let rosterMode = 'fail'
+  const makeWin = (wk, h5) => [
+    { id: 'gemini-weekly', group: 'Gemini', groupShort: 'Gm', window: 'weekly', usedPct: wk, resetsAt: '2027-01-04T00:00:00.000Z' },
+    { id: 'gemini-5h', group: 'Gemini', groupShort: 'Gm', window: '5h', usedPct: h5, resetsAt: '2026-12-29T12:00:00.000Z' }
+  ]
+  const orca = createFakeOrca(
+    { autoSwitchEnabled: false, autoSwitchMode: 'normal', globalResetFeedEnabled: false },
+    {
+      storage: new Map([
+        [
+          STORAGE_CACHE_KEY,
+          {
+            version: 1,
+            accounts: {
+              'acc-a': { id: 'acc-a', email: 'a@example.com', updatedAt: '2026-12-29T07:55:00.000Z', windows: makeWin(10, 13) },
+              'acc-b': { id: 'acc-b', email: 'b@example.com', updatedAt: '2026-12-29T07:59:00.000Z', windows: makeWin(20, 92) }
+            }
+          }
+        ]
+      ])
+    }
+  )
+  const ctrl = createAgyQuotaController(orca, {
+    now: () => nowMs,
+    fetchRoster: async () => {
+      if (rosterMode === 'fail') {
+        return { accounts: [], activeAccountId: null, selectedAccountId: null, currentAccount: null, rosterLoaded: false, rosterError: 'timeout' }
+      }
+      return {
+        rosterLoaded: true,
+        rosterError: null,
+        activeAccountId: 'acc-b',
+        selectedAccountId: 'acc-b',
+        currentAccount: { email: 'b@example.com', identityKnown: true, unread: false },
+        accounts: [
+          { id: 'acc-a', label: 'a@example.com', email: 'a@example.com', active: false, origin: 'orca' },
+          { id: 'acc-b', label: 'b@example.com', email: 'b@example.com', active: true, origin: 'orca' }
+        ]
+      }
+    },
+    fetchQuota: async () => ({ windows: makeWin(10, 13) }),
+    fetchPausedAccountIds: async () => []
+  })
+  await ctrl.loadConfig()
+  await ctrl.refresh({ reason: 'manual' })
+  assert.equal(ctrl.getPublicState().windows.find((w) => w.window === '5h').usedPct, 13)
+
+  rosterMode = 'ok'
+  nowMs = Date.parse('2026-12-29T08:01:00.000Z')
+  await ctrl.syncRosterOnly()
+  const recovered = ctrl.getPublicState()
+  const rowB = recovered.accounts.find((a) => a.id === 'acc-b')
+  assert.equal(rowB.active, true)
+  assert.equal(rowB.windows.find((w) => w.window === '5h').usedPct, 92, 'recovered active account B must display B cached 92%, never A 13%')
+  ctrl.dispose()
+})
+
+test('v1.8.3 storage lock prevents same-process and cross-process clobber, persistCache failure keeps baseline, and panel toggle never overwrites CLI mode', async () => {
+  const { runAgyQuotaCli } = await import('./cli.mjs')
+  const { spawn } = await import('node:child_process')
+  const { mkdtempSync, readFileSync, rmSync, writeFileSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const dataDir = mkdtempSync(join(tmpdir(), 'agy-v183-lock-'))
+  try {
+    writeFileSync(join(dataDir, 'settings.json'), JSON.stringify({ autoSwitchMode: 'normal', globalResetFeedEnabled: false }))
+    const blankStorage = () => ({
+      [STORAGE_CACHE_KEY]: {
+        version: 1,
+        accounts: {
+          'acc-a': {
+            id: 'acc-a',
+            email: 'a@example.com',
+            updatedAt: '2026-12-29T07:00:00.000Z',
+            windows: [{ id: 'gemini-5h', group: 'Gemini', groupShort: 'Gm', window: '5h', usedPct: 5, resetsAt: '2026-12-29T12:00:00.000Z' }]
+          }
+        }
+      }
+    })
+    const makeRoster = async () => ({
+      rosterLoaded: true,
+      activeAccountId: 'acc-a',
+      selectedAccountId: 'acc-a',
+      currentAccount: { email: 'a@example.com', identityKnown: true, unread: false },
+      accounts: [{ id: 'acc-a', label: 'a@example.com', email: 'a@example.com', active: true, origin: 'orca' }]
+    })
+
+    // 1) Same-process concurrent mode set + live status (20 iterations -> 0 errors, 0 lost writes)
+    for (let i = 0; i < 20; i += 1) {
+      writeFileSync(join(dataDir, 'storage.json'), JSON.stringify(blankStorage()))
+      const [mRes, sRes] = await Promise.all([
+        runAgyQuotaCli(['mode', 'set', 'burst', '--json'], { dataDir, now: () => Date.parse('2026-12-29T08:00:00.000Z'), listRoster: makeRoster }),
+        runAgyQuotaCli(['status', '--live', '--json'], {
+          dataDir,
+          now: () => Date.parse('2026-12-29T08:01:00.000Z'),
+          listRoster: makeRoster,
+          readQuota: async () => ({
+            windows: [{ id: 'gemini-5h', group: 'Gemini', groupShort: 'Gm', window: '5h', usedPct: 19, resetsAt: '2026-12-29T12:00:00.000Z' }]
+          })
+        })
+      ])
+      assert.equal(mRes.exitCode, 0)
+      assert.equal(sRes.exitCode, 0)
+      const stored = JSON.parse(readFileSync(join(dataDir, 'storage.json'), 'utf8'))[STORAGE_CACHE_KEY]
+      assert.equal(stored.autoSwitchModeOverride, 'burst', `iter ${i}: mode must not be clobbered`)
+      assert.equal(stored.accounts['acc-a'].windows[0].usedPct, 19, `iter ${i}: live reading must not be clobbered`)
+    }
+
+    // 2) Cross-process collision across 2 independent Node processes (20 iterations -> 0 lost writes)
+    const lockModuleUrl = new URL('./storage-lock.mjs', import.meta.url).href
+    const storagePath = join(dataDir, 'storage.json')
+    const runChild = (field, value) =>
+      new Promise((resolve, reject) => {
+        const script = `
+          import { readFileSync } from 'node:fs';
+          import { withStorageLock, writeJsonAtomic } from ${JSON.stringify(lockModuleUrl)};
+          const p = ${JSON.stringify(storagePath)};
+          for (let i = 0; i < 20; i++) {
+            await withStorageLock(p, async () => {
+              const cur = JSON.parse(readFileSync(p, 'utf8'));
+              cur[${JSON.stringify(field)}] = i + 1;
+              await writeJsonAtomic(p, cur);
+            });
+          }
+        `
+        const child = spawn(process.execPath, ['--input-type=module', '-e', script], { stdio: 'pipe' })
+        let stderr = ''
+        child.stderr.on('data', (d) => { stderr += d.toString() })
+        child.on('exit', (code) => (code === 0 ? resolve() : reject(new Error(`child ${field} exit ${code}: ${stderr}`))))
+      })
+    writeFileSync(storagePath, JSON.stringify({ modeCount: 0, readingCount: 0 }))
+    await Promise.all([runChild('modeCount', 1), runChild('readingCount', 1)])
+    const finalCross = JSON.parse(readFileSync(storagePath, 'utf8'))
+    assert.equal(finalCross.modeCount, 20)
+    assert.equal(finalCross.readingCount, 20)
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true })
+  }
+
+  // 3) persistCache storage.set failure preserves baseline, and panel toggle preserves CLI mode override
+  let failNextSet = true
+  const orca = createFakeOrca(
+    { autoSwitchEnabled: false, autoSwitchMode: 'normal', globalResetFeedEnabled: false },
+    {
+      storage: new Map([
+        [STORAGE_CACHE_KEY, { version: 1, accounts: {}, autoSwitchModeOverride: null, autoSwitchPanelOverride: null }]
+      ])
+    }
+  )
+  const origCall = orca.host.call
+  orca.host.call = async (method, params) => {
+    if (method === 'storage.set' && failNextSet) {
+      failNextSet = false
+      throw new Error('simulated disk write failure')
+    }
+    return origCall(method, params)
+  }
+  const ctrl = createAgyQuotaController(orca, {
+    now: () => Date.parse('2026-12-29T08:00:00.000Z'),
+    fetchRoster: async () => ({ rosterLoaded: true, activeAccountId: null, selectedAccountId: null, currentAccount: null, accounts: [] }),
+    fetchQuota: async () => ({ windows: [] }),
+    fetchPausedAccountIds: async () => []
+  })
+  await ctrl.loadConfig()
+  await ctrl.setAutoSwitchMode({ mode: 'burst' })
+  // First write failed -> storage must still be null/normal, NOT advanced to burst baseline
+  assert.equal(orca.storage.get(STORAGE_CACHE_KEY).autoSwitchModeOverride, null)
+  // Now retry another persist (e.g. panel toggle): pending local mode mutation is preserved and written cleanly
+  await ctrl.setAutoSwitchEnabled({ enabled: true })
+  assert.equal(orca.storage.get(STORAGE_CACHE_KEY).autoSwitchModeOverride, 'burst')
+  assert.equal(orca.storage.get(STORAGE_CACHE_KEY).autoSwitchPanelOverride, true)
+
+  // Panel toggle alone (autoSwitch.setEnabled) must NOT clobber a concurrent CLI autoSwitchModeOverride change on disk!
+  const cliDisk = structuredClone(orca.storage.get(STORAGE_CACHE_KEY))
+  cliDisk.autoSwitchModeOverride = 'normal'
+  orca.storage.set(STORAGE_CACHE_KEY, cliDisk)
+  await ctrl.setAutoSwitchEnabled({ enabled: false })
+  assert.equal(
+    orca.storage.get(STORAGE_CACHE_KEY).autoSwitchModeOverride,
+    'normal',
+    'panel autoSwitch.setEnabled must preserve concurrent CLI autoSwitchModeOverride on disk'
+  )
+  assert.equal(orca.storage.get(STORAGE_CACHE_KEY).autoSwitchPanelOverride, false)
+  ctrl.dispose()
+})
+
+test('v1.8.3 switch-next rejects identity mismatch, unverified roster, missing Gemini window, concurrent 99% reading, and tos_disabled', async () => {
+  const { runAgyQuotaCli } = await import('./cli.mjs')
+  const { mkdtempSync, rmSync, writeFileSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const dataDir = mkdtempSync(join(tmpdir(), 'agy-v183-switch-'))
+  try {
+    writeFileSync(join(dataDir, 'settings.json'), JSON.stringify({ autoSwitchMode: 'burst', globalResetFeedEnabled: false }))
+    const seedStorage = (extraAccB = {}) => {
+      writeFileSync(
+        join(dataDir, 'storage.json'),
+        JSON.stringify({
+          [STORAGE_CACHE_KEY]: {
+            version: 1,
+            accounts: {
+              'acc-a': {
+                id: 'acc-a',
+                email: 'a@example.com',
+                updatedAt: '2026-12-29T08:00:00.000Z',
+                windows: [{ id: 'gemini-5h', group: 'Gemini', groupShort: 'Gm', window: '5h', usedPct: 99, resetsAt: '2026-12-29T12:00:00.000Z' }]
+              },
+              'acc-b': {
+                id: 'acc-b',
+                email: 'b@example.com',
+                updatedAt: '2026-12-29T08:00:00.000Z',
+                windows: [
+                  { id: 'gemini-5h', group: 'Gemini', groupShort: 'Gm', window: '5h', usedPct: 12, resetsAt: '2026-12-29T12:00:00.000Z' },
+                  { id: 'gemini-weekly', group: 'Gemini', groupShort: 'Gm', window: 'weekly', usedPct: 12, resetsAt: '2027-01-04T00:00:00.000Z' }
+                ],
+                ...extraAccB
+              }
+            }
+          }
+        })
+      )
+    }
+
+    // 1) Identity mismatch (landed back on acc-a after selectAccount('acc-b'))
+    seedStorage()
+    const rMismatch = await runAgyQuotaCli(['switch-next', '--no-reset-check', '--json'], {
+      dataDir,
+      now: () => Date.parse('2026-12-29T08:05:00.000Z'),
+      listRoster: async () => ({
+        rosterLoaded: true,
+        activeAccountId: 'acc-a',
+        selectedAccountId: 'acc-a',
+        currentAccount: { email: 'a@example.com', identityKnown: true, unread: false },
+        accounts: [
+          { id: 'acc-a', email: 'a@example.com', active: true, origin: 'orca' },
+          { id: 'acc-b', email: 'b@example.com', active: false, origin: 'orca' }
+        ]
+      }),
+      selectAccount: async () => {},
+      readQuota: async () => ({
+        windows: [{ id: 'gemini-5h', group: 'Gemini', groupShort: 'Gm', window: '5h', usedPct: 12, resetsAt: '2026-12-29T12:00:00.000Z' }]
+      })
+    })
+    assert.equal(rMismatch.exitCode, 2)
+    assert.equal(rMismatch.payload.usable, false)
+    assert.equal(rMismatch.payload.error, 'identity_mismatch')
+
+    // 2) Missing Gemini window (only 3p returned)
+    seedStorage()
+    let activeMissing = 'acc-a'
+    const rMissing = await runAgyQuotaCli(['switch-next', '--no-reset-check', '--json'], {
+      dataDir,
+      now: () => Date.parse('2026-12-29T08:05:00.000Z'),
+      listRoster: async () => ({
+        rosterLoaded: true,
+        activeAccountId: activeMissing,
+        selectedAccountId: activeMissing,
+        currentAccount: { email: activeMissing === 'acc-a' ? 'a@example.com' : 'b@example.com', identityKnown: true, unread: false },
+        accounts: [
+          { id: 'acc-a', email: 'a@example.com', active: activeMissing === 'acc-a', origin: 'orca' },
+          { id: 'acc-b', email: 'b@example.com', active: activeMissing === 'acc-b', origin: 'orca' }
+        ]
+      }),
+      selectAccount: async (id) => { activeMissing = id },
+      readQuota: async () => ({
+        windows: [{ id: '3p-5h', group: 'Claude/GPT', groupShort: '3p', window: '5h', usedPct: 5, resetsAt: '2026-12-29T12:00:00.000Z' }]
+      })
+    })
+    assert.equal(rMissing.exitCode, 2)
+    assert.equal(rMissing.payload.usable, false)
+    assert.equal(rMissing.payload.skipped[0].reason, 'missing_gemini_window')
+
+    // 3) Concurrent newer 99% reading already persisted on disk during probe -> must NOT return usable=true!
+    seedStorage({
+      updatedAt: '2026-12-29T08:10:00.000Z',
+      windows: [
+        { id: 'gemini-5h', group: 'Gemini', groupShort: 'Gm', window: '5h', usedPct: 99, resetsAt: '2026-12-29T12:00:00.000Z' },
+        { id: 'gemini-weekly', group: 'Gemini', groupShort: 'Gm', window: 'weekly', usedPct: 50, resetsAt: '2027-01-04T00:00:00.000Z' }
+      ]
+    })
+    // Make initial view think acc-b is 12%, then write 99% to disk before patchStorageCacheAtomic runs
+    seedStorage()
+    let activeMid = 'acc-a'
+    const rMid = await runAgyQuotaCli(['switch-next', '--no-reset-check', '--json'], {
+      dataDir,
+      now: () => Date.parse('2026-12-29T08:05:00.000Z'),
+      listRoster: async () => ({
+        rosterLoaded: true,
+        activeAccountId: activeMid,
+        selectedAccountId: activeMid,
+        currentAccount: { email: activeMid === 'acc-a' ? 'a@example.com' : 'b@example.com', identityKnown: true, unread: false },
+        accounts: [
+          { id: 'acc-a', email: 'a@example.com', active: activeMid === 'acc-a', origin: 'orca' },
+          { id: 'acc-b', email: 'b@example.com', active: activeMid === 'acc-b', origin: 'orca' }
+        ]
+      }),
+      selectAccount: async (id) => { activeMid = id },
+      readQuota: async () => {
+        // Simulate concurrent worker persisting a newer 99% reading while probe was running
+        seedStorage({
+          updatedAt: '2026-12-29T08:10:00.000Z',
+          windows: [
+            { id: 'gemini-5h', group: 'Gemini', groupShort: 'Gm', window: '5h', usedPct: 99, resetsAt: '2026-12-29T12:00:00.000Z' },
+            { id: 'gemini-weekly', group: 'Gemini', groupShort: 'Gm', window: 'weekly', usedPct: 50, resetsAt: '2027-01-04T00:00:00.000Z' }
+          ]
+        })
+        return {
+          windows: [
+            { id: 'gemini-5h', group: 'Gemini', groupShort: 'Gm', window: '5h', usedPct: 12, resetsAt: '2026-12-29T12:00:00.000Z' },
+            { id: 'gemini-weekly', group: 'Gemini', groupShort: 'Gm', window: 'weekly', usedPct: 12, resetsAt: '2027-01-04T00:00:00.000Z' }
+          ]
+        }
+      }
+    })
+    assert.equal(rMid.exitCode, 2)
+    assert.equal(rMid.payload.usable, false)
+    assert.equal(rMid.payload.skipped[0].reason, 'gemini_exhausted')
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true })
+  }
+})
+
+test('v1.8.3 reset epoch refuses older epoch rollback, recovers crash without pending accounts, and prevents cleared-error/pruned-account resurrection', async () => {
+  const nowMs = Date.parse('2026-12-29T10:00:00.000Z')
+  const orca = createFakeOrca(
+    { autoSwitchEnabled: false, globalResetFeedEnabled: false },
+    {
+      storage: new Map([
+        [
+          STORAGE_CACHE_KEY,
+          {
+            version: 1,
+            accounts: {
+              'acc-a': {
+                id: 'acc-a',
+                email: 'a@example.com',
+                updatedAt: '2026-12-29T09:00:00.000Z',
+                windows: [{ id: 'gemini-weekly', group: 'Gemini', groupShort: 'Gm', window: 'weekly', usedPct: 10, resetsAt: '2027-01-04T00:00:00.000Z' }]
+              },
+              'acc-deleted': {
+                id: 'acc-deleted',
+                email: 'del@example.com',
+                updatedAt: '2026-12-29T09:00:00.000Z',
+                windows: [{ id: 'gemini-weekly', group: 'Gemini', groupShort: 'Gm', window: 'weekly', usedPct: 5, resetsAt: '2027-01-04T00:00:00.000Z' }]
+              }
+            },
+            resetCoordinator: {
+              activeEpoch: {
+                epochId: 'gr-crash-no-pending',
+                source: 'official-rss',
+                detectedAt: '2026-12-29T09:30:00.000Z',
+                eventAt: '2026-12-29T09:30:00.000Z',
+                scope: 'all',
+                guid: 'g-crash',
+                title: 'Reset',
+                notificationClaimed: true,
+                notifiedAt: '2026-12-29T09:30:05.000Z',
+                firstPassDoneAt: null,
+                accounts: {
+                  'acc-a': { state: 'reconciled', attempts: 1, nextRetryAt: null, lastCheckedAt: '2026-12-29T09:31:00.000Z', observedUsedPct: 0, note: null }
+                }
+              },
+              recentEpochs: [],
+              confirmState: { negativeRetryByAccountId: {} },
+              feedStates: {}
+            }
+          }
+        ]
+      ])
+    }
+  )
+  const ctrl = createAgyQuotaController(orca, {
+    now: () => nowMs,
+    fetchRoster: async () => ({
+      rosterLoaded: true,
+      activeAccountId: 'acc-a',
+      selectedAccountId: 'acc-a',
+      currentAccount: { email: 'a@example.com', identityKnown: true, unread: false },
+      accounts: [{ id: 'acc-a', label: 'a@example.com', email: 'a@example.com', active: true, origin: 'orca' }]
+    }),
+    fetchQuota: async () => ({
+      windows: [{ id: 'gemini-weekly', group: 'Gemini', groupShort: 'Gm', window: 'weekly', usedPct: 10, resetsAt: '2027-01-04T00:00:00.000Z' }]
+    }),
+    fetchPausedAccountIds: async () => []
+  })
+  await ctrl.loadConfig()
+  await ctrl.refresh({ reason: 'manual' })
+  const afterCrashRecover = orca.storage.get(STORAGE_CACHE_KEY)
+  assert.ok(
+    afterCrashRecover.resetCoordinator.activeEpoch.firstPassDoneAt,
+    'epoch crashed with 0 pending accounts and null firstPassDoneAt must finalize firstPassDoneAt on recovery'
+  )
+  assert.equal(afterCrashRecover.accounts['acc-deleted'], undefined, 'pruned account must be removed')
+
+  // Simulate stale disk snapshot trying to resurrect older unfinished epoch AND pruned acc-deleted
+  const staleDisk = structuredClone(afterCrashRecover)
+  staleDisk.resetCoordinator.activeEpoch = {
+    epochId: 'gr-older-epoch',
+    source: 'official-rss',
+    detectedAt: '2026-12-29T08:00:00.000Z',
+    eventAt: '2026-12-29T08:00:00.000Z',
+    scope: 'all',
+    guid: 'g-older',
+    title: 'Older Reset',
+    notificationClaimed: false,
+    firstPassDoneAt: null,
+    accounts: { 'acc-a': { state: 'pending', attempts: 0 } }
+  }
+  staleDisk.accounts['acc-deleted'] = {
+    id: 'acc-deleted',
+    email: 'del@example.com',
+    updatedAt: '2026-12-29T10:01:00.000Z',
+    windows: [{ id: 'gemini-weekly', group: 'Gemini', groupShort: 'Gm', window: 'weekly', usedPct: 1, resetsAt: '2027-01-04T00:00:00.000Z' }]
+  }
+  orca.storage.set(STORAGE_CACHE_KEY, staleDisk)
+  await ctrl.syncRosterOnly()
+  await ctrl.setAutoSwitchEnabled({ enabled: false })
+  const finalCache = orca.storage.get(STORAGE_CACHE_KEY)
+  assert.equal(
+    finalCache.resetCoordinator.activeEpoch.epochId,
+    'gr-crash-no-pending',
+    'older unfinished disk epoch must never roll back a newer completed epoch'
+  )
+  assert.equal(
+    finalCache.accounts['acc-deleted'],
+    undefined,
+    'recently pruned account must not be resurrected by concurrent disk snapshot'
   )
   ctrl.dispose()
 })

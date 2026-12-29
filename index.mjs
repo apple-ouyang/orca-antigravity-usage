@@ -20,6 +20,7 @@ import {
   writeOmpPinPolicy
 } from './omp.mjs'
 import { collectStalePluginAccountIds, readOrcaPausedAntigravityIds } from './orca-host-state.mjs'
+import { resolveDefaultPluginDataDir, withStorageLock } from './storage-lock.mjs'
 import { isAmbiguousUltraPlan, loadSubscriptionLedger, sanitizeAccountMeta } from './subscriptions.mjs'
 import { invokeRemoteAntigravityAction, listPairedOrcaServers, resolveTargetServer } from './remote-bridge.mjs'
 import {
@@ -458,7 +459,9 @@ export function parseAntigravityAccountList(payload) {
     restoresSelectionAtLaunch,
     nativeDrifted,
     chatAgySignedOut,
-    currentAccount
+    currentAccount,
+    rosterLoaded: true,
+    rosterError: null
   }
 }
 
@@ -871,6 +874,7 @@ export function mergeAccountsWithCache(roster, activeWindows, options = {}) {
     const fallbackCached = cache.accounts?.current ?? null
     const windows = reading.length > 0 ? reading : fallbackCached?.windows ?? []
     const meta = resolveAccountMetaFields({ id: 'current', label: '当前登录', email: null }, cache, ledger)
+    const rosterFailed = roster?.rosterLoaded === false
     return [
       {
         id: 'current',
@@ -878,6 +882,7 @@ export function mergeAccountsWithCache(roster, activeWindows, options = {}) {
         email: null,
         subject: null,
         origin: 'orca',
+        placeholder: true,
         active: true,
         status: refreshingIds.has('current')
           ? 'refreshing'
@@ -893,7 +898,7 @@ export function mergeAccountsWithCache(roster, activeWindows, options = {}) {
         lastError: activeStatus === 'ok' ? null : activeError ?? fallbackCached?.lastError ?? null,
         hasCredential: credentialIds.has('current'),
         paused: pausedAccountIds.has('current'),
-        inSwitchPool: !switchPoolDisabledIds.has('current') && !pausedAccountIds.has('current'),
+        inSwitchPool: !rosterFailed && !switchPoolDisabledIds.has('current') && !pausedAccountIds.has('current'),
         recommendedSwitch: false,
         refreshing: refreshingIds.has('current'),
         expiryProbe: fallbackCached?.expiryProbe ?? null,
@@ -1083,8 +1088,15 @@ export async function listAntigravityAccounts(options = {}) {
   try {
     const payload = JSON.parse(await run())
     return parseAntigravityAccountList(payload)
-  } catch {
-    return { accounts: [], activeAccountId: null, selectedAccountId: null, currentAccount: null }
+  } catch (error) {
+    return {
+      accounts: [],
+      activeAccountId: null,
+      selectedAccountId: null,
+      currentAccount: null,
+      rosterLoaded: false,
+      rosterError: error instanceof Error ? error.message.slice(0, 200) : 'orca_account_list_failed'
+    }
   }
 }
 
@@ -1860,9 +1872,9 @@ export function createAgyQuotaController(orca, options = {}) {
   let remoteRecommendedSwitchGeminiUsedPct = null
   let remoteSyncTimer = null
   let remoteBusyTimer = null
-  let lastRoster = { accounts: [], activeAccountId: null, selectedAccountId: null, currentAccount: null }
+  let lastRoster = { accounts: [], activeAccountId: null, selectedAccountId: null, currentAccount: null, rosterLoaded: false, rosterError: null }
   let lastPausedIds = []
-  let state = { status: 'idle', windows: null, accounts: null, accountCount: 0, cachedCount: 0, updatedAt: null, lastError: null, omp: null }
+  let state = { status: 'idle', activeAccountId: null, windows: null, accounts: null, accountCount: 0, cachedCount: 0, updatedAt: null, lastError: null, omp: null }
   let ompState = {
     status: 'idle',
     provider: OMP_PROVIDER,
@@ -1902,13 +1914,27 @@ export function createAgyQuotaController(orca, options = {}) {
   let lastStatusBarSignature = null
   let inFlightRefresh = null
   let inFlightBatch = null
+  const storageLockPath =
+    typeof options.storagePath === 'string' && options.storagePath.trim().length > 0
+      ? options.storagePath.trim()
+      : null
   let promptLatched = false
   let disposed = false
   let syncedDiskModeSig = null
   let lastSyncedDiskCache = null
-  let localModeMutationPending = false
+  let localModeMutationGen = 0
+  let syncedModeMutationGen = 0
+  const dirtyModeFields = new Set()
   let persistChain = Promise.resolve()
   const pendingExternalActiveIds = new Set()
+  const recentlyPrunedAccountIds = new Map()
+
+  function markLocalModeFieldsDirty(fields) {
+    for (const field of fields) {
+      dirtyModeFields.add(field)
+    }
+    localModeMutationGen += 1
+  }
 
   function cloneCacheSnapshot(sourceCache) {
     try {
@@ -1957,19 +1983,30 @@ export function createAgyQuotaController(orca, options = {}) {
     const disk = sanitizeStoredCache(rawDisk)
     const baseline = onlyExternalDiff ? lastSyncedDiskCache : null
     const diskModeSig = modeOverrideSignature(disk)
-    if (allowModeSync && !localModeMutationPending) {
+    if (allowModeSync) {
       const prevMode = effectiveAutoSwitchMode()
       const prevEnabled = effectiveAutoSwitchEnabled()
-      const modeDiffersFromMem =
-        disk.autoSwitchModeOverride !== cache.autoSwitchModeOverride ||
-        disk.autoSwitchPanelOverride !== cache.autoSwitchPanelOverride ||
-        disk.preBurstAutoSwitchPanelOverride !== cache.preBurstAutoSwitchPanelOverride
-      const modeChangedExternally = syncedDiskModeSig === null || diskModeSig !== syncedDiskModeSig
-      if (modeDiffersFromMem && modeChangedExternally) {
-        cache.autoSwitchModeOverride = disk.autoSwitchModeOverride
-        cache.autoSwitchPanelOverride = disk.autoSwitchPanelOverride
-        cache.preBurstAutoSwitchPanelOverride = disk.preBurstAutoSwitchPanelOverride
-        syncedDiskModeSig = diskModeSig
+      const modeFields = ['autoSwitchModeOverride', 'autoSwitchPanelOverride', 'preBurstAutoSwitchPanelOverride']
+      const baselineMode = baseline ?? null
+      let modeMutatedFromDisk = false
+      for (const field of modeFields) {
+        if (dirtyModeFields.has(field)) {
+          continue
+        }
+        const diskVal = disk[field]
+        const memVal = cache[field]
+        const changedExternally = baselineMode
+          ? diskVal !== baselineMode[field]
+          : syncedDiskModeSig === null || diskModeSig !== syncedDiskModeSig
+        if (diskVal !== memVal && changedExternally) {
+          cache[field] = diskVal
+          modeMutatedFromDisk = true
+        }
+      }
+      if (modeMutatedFromDisk) {
+        if (dirtyModeFields.size === 0) {
+          syncedDiskModeSig = diskModeSig
+        }
         const nextMode = effectiveAutoSwitchMode()
         const nextEnabled = effectiveAutoSwitchEnabled()
         if (nextMode !== prevMode) {
@@ -1991,6 +2028,9 @@ export function createAgyQuotaController(orca, options = {}) {
 
     // Merge newer blockClearedAtByAccountId first so error-clear comparisons see disk clears.
     for (const [accountId, diskClearedIso] of Object.entries(disk.blockClearedAtByAccountId ?? {})) {
+      if (recentlyPrunedAccountIds.has(accountId)) {
+        continue
+      }
       if (baseline && baseline.blockClearedAtByAccountId?.[accountId] === diskClearedIso) {
         continue
       }
@@ -2008,6 +2048,9 @@ export function createAgyQuotaController(orca, options = {}) {
 
     // Merge newer per-account readings and error additions/clears written externally.
     for (const [accountId, diskEntry] of Object.entries(disk.accounts ?? {})) {
+      if (recentlyPrunedAccountIds.has(accountId)) {
+        continue
+      }
       if (baseline) {
         const baseEntry = baseline.accounts?.[accountId] ?? null
         if (baseEntry && JSON.stringify(baseEntry) === JSON.stringify(diskEntry)) {
@@ -2042,6 +2085,14 @@ export function createAgyQuotaController(orca, options = {}) {
             ? diskEntry.expiryProbe
             : memEntry?.expiryProbe ?? diskEntry.expiryProbe ?? null
         let mergedLastError = diskEntry.lastError ? { ...diskEntry.lastError } : null
+        // Do not resurrect an older disk error that was already cleared after diskErrMs.
+        if (
+          mergedLastError !== null &&
+          Number.isFinite(clearedMs) &&
+          (!Number.isFinite(diskErrMs) || diskErrMs <= clearedMs)
+        ) {
+          mergedLastError = null
+        }
         // Never allow a plain external /usage read to silently clear a probe-required block (e.g. tos_disabled).
         if (
           mergedLastError === null &&
@@ -2154,10 +2205,19 @@ export function createAgyQuotaController(orca, options = {}) {
       const memEpoch = coord.activeEpoch
       const memUnfinished = isEpochUnfinished(memEpoch)
       const diskEventMs = Date.parse(diskEpoch.eventAt ?? diskEpoch.detectedAt ?? '')
-      const memEventMs = memEpoch ? Date.parse(memEpoch.eventAt ?? memEpoch.detectedAt ?? '') : Number.NaN
+      const knownEpochTimes = []
+      if (memEpoch) {
+        const t = Date.parse(memEpoch.eventAt ?? memEpoch.detectedAt ?? '')
+        if (Number.isFinite(t)) knownEpochTimes.push(t)
+      }
+      for (const recent of coord.recentEpochs ?? []) {
+        const t = Date.parse(recent?.eventAt ?? recent?.detectedAt ?? '')
+        if (Number.isFinite(t)) knownEpochTimes.push(t)
+      }
+      const latestKnownEventMs = knownEpochTimes.length > 0 ? Math.max(...knownEpochTimes) : Number.NaN
       const diskIsStrictlyNewerEpoch =
-        !memUnfinished ||
-        (Number.isFinite(diskEventMs) && Number.isFinite(memEventMs) && diskEventMs > memEventMs)
+        !Number.isFinite(latestKnownEventMs) ||
+        (Number.isFinite(diskEventMs) && diskEventMs > latestKnownEventMs)
       if (!alreadyCompleted && memEpoch?.epochId !== diskEpoch.epochId && diskIsStrictlyNewerEpoch) {
         if (memEpoch && !memUnfinished) {
           recordRecentEpoch(memEpoch)
@@ -2215,30 +2275,43 @@ export function createAgyQuotaController(orca, options = {}) {
 
   function persistCache(opts = {}) {
     const task = persistChain.then(async () => {
-      const isModeWrite = localModeMutationPending
-      if (opts.skipDiskMerge !== true && cacheLoaded) {
-        const stored = await hostCallSafe('storage.get', { key: STORAGE_CACHE_KEY })
-        if (stored && stored.value) {
-          const merged = mergeDiskCacheIntoMemory(stored.value, {
-            allowModeSync: !isModeWrite,
-            adoptAccounts: true,
-            onlyExternalDiff: true
-          })
-          for (const accountId of merged.updatedExternalAccountIds) {
-            pendingExternalActiveIds.add(accountId)
+      try {
+        return await withStorageLock(storageLockPath, async () => {
+          const capturedModeGen = localModeMutationGen
+          if (opts.skipDiskMerge !== true && cacheLoaded) {
+            const stored = await hostCallSafe('storage.get', { key: STORAGE_CACHE_KEY })
+            if (stored && stored.value) {
+              const merged = mergeDiskCacheIntoMemory(stored.value, {
+                allowModeSync: true,
+                adoptAccounts: true,
+                onlyExternalDiff: true
+              })
+              for (const accountId of merged.updatedExternalAccountIds) {
+                pendingExternalActiveIds.add(accountId)
+              }
+            }
           }
-        }
+          const toWrite = { ...cache, autoSwitchOverride: null }
+          const setResp = await orca.host.call('storage.set', {
+            key: STORAGE_CACHE_KEY,
+            value: toWrite
+          })
+          if (setResp && typeof setResp === 'object' && setResp.ok === false) {
+            throw new Error(setResp.error || 'storage.set returned ok=false')
+          }
+          if (localModeMutationGen === capturedModeGen) {
+            syncedModeMutationGen = capturedModeGen
+            dirtyModeFields.clear()
+          }
+          syncedDiskModeSig = modeOverrideSignature(toWrite)
+          lastSyncedDiskCache = cloneCacheSnapshot(toWrite)
+          return true
+        })
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error)
+        orca.log(`[agy-usage-status] persistCache failed (baseline preserved): ${msg}`)
+        return false
       }
-      const toWrite = { ...cache, autoSwitchOverride: null }
-      await hostCallSafe('storage.set', {
-        key: STORAGE_CACHE_KEY,
-        value: toWrite
-      })
-      if (isModeWrite) {
-        localModeMutationPending = false
-      }
-      syncedDiskModeSig = modeOverrideSignature(toWrite)
-      lastSyncedDiskCache = cloneCacheSnapshot(toWrite)
     })
     persistChain = task.catch(() => {})
     return task
@@ -2506,16 +2579,19 @@ export function createAgyQuotaController(orca, options = {}) {
       ledger = null
     }
     const thresholds = effectiveSwitchThresholds()
-    const accounts = mergeAccountsWithCache(lastRoster, state.windows, {
+    const rosterActiveId = (lastRoster.accounts ?? []).find((account) => account.active)?.id ?? null
+    const stateBelongsToRosterActive =
+      !rosterActiveId || !state.activeAccountId || state.activeAccountId === rosterActiveId
+    const accounts = mergeAccountsWithCache(lastRoster, stateBelongsToRosterActive ? state.windows : null, {
       cache,
       ledger,
       credentialIds: cache.credentialAccountIds,
       switchPoolDisabledIds: cache.switchPoolDisabledIds,
       pausedAccountIds: lastPausedIds,
       refreshingIds,
-      activeUpdatedAt: state.updatedAt,
-      activeStatus: state.status,
-      activeError: state.lastError,
+      activeUpdatedAt: stateBelongsToRosterActive ? state.updatedAt : null,
+      activeStatus: stateBelongsToRosterActive ? state.status : 'stale',
+      activeError: stateBelongsToRosterActive ? state.lastError : null,
       maxUsedPct: thresholds.maxUsedPct,
       fiveHourMaxUsedPct: thresholds.fiveHourPct,
       weeklyMaxUsedPct: thresholds.weeklyPct,
@@ -3113,6 +3189,7 @@ export function createAgyQuotaController(orca, options = {}) {
       return false
     }
     cache.accounts[account.id] = { ...prev, lastError: null }
+    markAccountBlockCleared(account.id, new Date(now()).toISOString())
     return true
   }
 
@@ -3509,6 +3586,9 @@ export function createAgyQuotaController(orca, options = {}) {
       lastError: resolved,
       expiryProbe
     }
+    if (prev?.lastError && resolved === null && updatedAtIso) {
+      markAccountBlockCleared(account.id, updatedAtIso)
+    }
   }
 
   function updateCachedAccountError(account, kind, message, checkedAtIso = null, opts = {}) {
@@ -3583,6 +3663,12 @@ export function createAgyQuotaController(orca, options = {}) {
   }
 
   async function pruneDeletedOrcaAccounts() {
+    if (lastRoster?.rosterLoaded === false) {
+      return false
+    }
+    for (const acc of lastRoster.accounts ?? []) {
+      recentlyPrunedAccountIds.delete(acc.id)
+    }
     const staleIds = collectStalePluginAccountIds({
       liveAccountIds: (lastRoster.accounts ?? []).map((account) => account.id),
       extraAccountIds: (cache.extraAccounts ?? []).map((item) => item.id),
@@ -3599,7 +3685,9 @@ export function createAgyQuotaController(orca, options = {}) {
       return false
     }
     const stale = new Set(staleIds)
+    const prunedAtMs = now()
     for (const id of stale) {
+      recentlyPrunedAccountIds.set(id, prunedAtMs)
       delete cache.accounts[id]
       delete cache.accountMeta[id]
       if (cache.blockClearedAtByAccountId) {
@@ -3630,7 +3718,11 @@ export function createAgyQuotaController(orca, options = {}) {
   }
 
   async function loadHostRoster() {
-    lastRoster = await fetchRoster()
+    const fetched = await fetchRoster()
+    if (!fetched || fetched.rosterLoaded === false) {
+      throw makeSafeError('roster_load_failed', fetched?.rosterError || 'Failed to load Orca account list')
+    }
+    lastRoster = fetched
     await refreshPausedAccountIds()
     const migrated = migrateExtraAccountsIntoRoster()
     const pruned = await pruneDeletedOrcaAccounts()
@@ -3691,7 +3783,10 @@ export function createAgyQuotaController(orca, options = {}) {
       pendingExternalActiveIds.add(id)
     }
     const nextActiveId = (lastRoster.accounts ?? []).find((account) => account.active)?.id ?? null
-    const activeSwitched = Boolean(previousActiveId && nextActiveId && previousActiveId !== nextActiveId)
+    const prevOwnedId = state.activeAccountId ?? previousActiveId
+    const activeSwitched =
+      Boolean(nextActiveId && prevOwnedId && prevOwnedId !== nextActiveId) ||
+      Boolean(nextActiveId && !prevOwnedId && Array.isArray(state.windows) && state.windows.length > 0)
     const hasFreshExternalActive = Boolean(nextActiveId && pendingExternalActiveIds.has(nextActiveId))
     let manualChanged = false
     let externalActiveNeedsEval = false
@@ -3701,6 +3796,7 @@ export function createAgyQuotaController(orca, options = {}) {
         Array.isArray(cached?.windows) && cached.windows.length > 0
           ? cached.windows.map((window) => ({ ...window }))
           : null
+      state.activeAccountId = nextActiveId
       state.windows = windows
       state.updatedAt = windows ? cached?.updatedAt ?? null : null
       state.lastError = cached?.lastError ?? null
@@ -3713,7 +3809,7 @@ export function createAgyQuotaController(orca, options = {}) {
       } else {
         state.status = windows ? 'stale' : 'idle'
       }
-      if (!switchingAccountId) {
+      if (!switchingAccountId && previousActiveId && previousActiveId !== nextActiveId) {
         const switchNowMs = now()
         const nextRow = rebuildAccounts().find((account) => account.id === nextActiveId) ?? null
         const h = nextRow
@@ -3742,12 +3838,14 @@ export function createAgyQuotaController(orca, options = {}) {
           ? cached.windows.map((window) => ({ ...window }))
           : null
       if (windows) {
+        state.activeAccountId = nextActiveId
         state.windows = windows
         state.updatedAt = cached?.updatedAt ?? state.updatedAt
         state.lastError = cached?.lastError ?? null
         state.status = state.lastError ? 'stale' : 'ok'
         externalActiveNeedsEval = true
       } else if (cached?.lastError) {
+        state.activeAccountId = nextActiveId
         state.lastError = cached.lastError
         state.status = state.windows ? 'stale' : 'error'
         externalActiveNeedsEval = true
@@ -3803,6 +3901,7 @@ export function createAgyQuotaController(orca, options = {}) {
     const active = lastRoster.accounts.find((account) => account.active) ?? lastRoster.accounts[0] ?? null
     const activeCached = active ? cache.accounts[active.id] : cache.accounts.current
     if (activeCached?.windows?.length > 0 && !state.windows) {
+      state.activeAccountId = active?.id ?? 'current'
       state.windows = activeCached.windows.map((window) => ({ ...window }))
       state.updatedAt = activeCached.updatedAt
       state.status = 'stale'
@@ -4077,6 +4176,7 @@ export function createAgyQuotaController(orca, options = {}) {
       promptLatched = false
       startPolling({ resetSchedule: true })
       state.status = 'ok'
+      state.activeAccountId = active?.id ?? 'current'
       state.windows = windows
       state.updatedAt = attemptIso
       state.lastError = serviceBlockError
@@ -4348,6 +4448,7 @@ export function createAgyQuotaController(orca, options = {}) {
         updateCachedAccountQuota(target, windows, doneIso, sticky, { recordExpiryProbe: true })
         if (target.active) {
           state.status = 'ok'
+          state.activeAccountId = target.id
           state.windows = windows.map((window) => ({ ...window }))
           state.updatedAt = doneIso
           state.lastError = sticky
@@ -4477,6 +4578,10 @@ export function createAgyQuotaController(orca, options = {}) {
     }
     if (mode === 'pre-switch' && nowMs - updatedAtMs >= maxAgeMs) {
       return 'stale_age'
+    }
+    // Keep credentialed backups fresher than the 7-day weekly stop-line staleness ceiling.
+    if (nowMs - updatedAtMs >= 6 * 24 * 60 * 60 * 1000) {
+      return 'weekly_stale_guard'
     }
     return null
   }
@@ -4944,6 +5049,7 @@ export function createAgyQuotaController(orca, options = {}) {
         }
       }
       const cached = cache.accounts[accountId] ?? null
+      state.activeAccountId = accountId
       state.windows = cached?.windows ? cached.windows.map((window) => ({ ...window })) : null
       state.updatedAt = cached?.updatedAt ?? null
       state.status = state.windows ? 'stale' : 'idle'
@@ -5118,6 +5224,7 @@ export function createAgyQuotaController(orca, options = {}) {
       }
       const restoredId = restoreId ?? failedTarget.id
       const restoredCached = cache.accounts[restoredId] ?? null
+      state.activeAccountId = restoredId
       state.windows = restoredCached?.windows ? restoredCached.windows.map((window) => ({ ...window })) : null
       state.updatedAt = restoredCached?.updatedAt ?? null
       state.status = state.windows ? 'stale' : 'error'
@@ -5290,7 +5397,7 @@ export function createAgyQuotaController(orca, options = {}) {
     }
     cache.autoSwitchOverride = Boolean(enabled)
     cache.autoSwitchPanelOverride = Boolean(enabled)
-    localModeMutationPending = true
+    markLocalModeFieldsDirty(['autoSwitchPanelOverride'])
     if (cache.autoSwitchPanelOverride) {
       clearManualHoldFields()
     }
@@ -5321,7 +5428,11 @@ export function createAgyQuotaController(orca, options = {}) {
       cache.preBurstAutoSwitchPanelOverride = null
     }
     cache.autoSwitchModeOverride = next
-    localModeMutationPending = true
+    markLocalModeFieldsDirty([
+      'autoSwitchModeOverride',
+      'autoSwitchPanelOverride',
+      'preBurstAutoSwitchPanelOverride'
+    ])
     clearManualHoldFields()
     await persistCache()
     startPolling({ resetSchedule: true })
@@ -5787,6 +5898,7 @@ export function createAgyQuotaController(orca, options = {}) {
               )
               updateCachedAccountQuota(target, liveWindows, doneIso, sticky, { recordExpiryProbe: liveIdentityVerified })
               state.status = 'ok'
+              state.activeAccountId = target.id
               state.windows = liveWindows.map((w) => ({ ...w }))
               state.updatedAt = doneIso
               state.lastError = sticky
@@ -5924,11 +6036,8 @@ export function createAgyQuotaController(orca, options = {}) {
     if (inFlightBatch || switchingAccountId || inFlightReconcileDrain) {
       return false
     }
-    const hasPendingAccount = Boolean(
-      epoch.accounts && Object.values(epoch.accounts).some((entry) => entry && entry.state === 'pending')
-    )
     const needsNotify = !epoch.notificationClaimed
-    const needsFirstPass = !epoch.firstPassDoneAt && (hasPendingAccount || needsNotify)
+    const needsFirstPass = !epoch.firstPassDoneAt
     if (!needsNotify && !needsFirstPass) {
       return false
     }
@@ -6986,6 +7095,7 @@ export function createAgyQuotaController(orca, options = {}) {
           updateCachedAccountQuota(target, freshWindows, new Date(now()).toISOString(), sticky)
           if (target.active) {
             state.status = 'ok'
+            state.activeAccountId = target.id
             state.windows = freshWindows.map((w) => ({ ...w }))
             state.updatedAt = new Date(now()).toISOString()
             state.lastError = sticky
@@ -7062,6 +7172,7 @@ export function createAgyQuotaController(orca, options = {}) {
             updateCachedAccountQuota(target, afterWindows, afterIso, sticky)
             if (target.active) {
               state.status = 'ok'
+              state.activeAccountId = target.id
               state.windows = afterWindows.map((w) => ({ ...w }))
               state.updatedAt = afterIso
               state.lastError = sticky
@@ -7120,7 +7231,11 @@ export function createAgyQuotaController(orca, options = {}) {
     cache.autoSwitchPanelOverride = null
     cache.preBurstAutoSwitchPanelOverride = null
     cache.autoSwitchModeOverride = null
-    localModeMutationPending = true
+    markLocalModeFieldsDirty([
+      'autoSwitchModeOverride',
+      'autoSwitchPanelOverride',
+      'preBurstAutoSwitchPanelOverride'
+    ])
     cache.autoSwitchStrategyOverride = null
     cache.autoSwitchManualHoldMinutesOverride = null
     cache.autoWakeupPanelOverride = null
@@ -7208,9 +7323,17 @@ let activeController = null
 let activeDisposables = []
 
 export default async function activate(orca, options = {}) {
+  const defaultStoragePath = join(
+    resolveDefaultPluginDataDir({
+      dataDir: typeof orca?.dataDir === 'string' && orca.dataDir.trim() ? orca.dataDir.trim() : undefined,
+      env: options.env ?? process.env
+    }),
+    'storage.json'
+  )
   activeController = createAgyQuotaController(orca, {
     fetchRoster: () => listAntigravityAccounts(),
     fetchPausedAccountIds: readOrcaPausedAntigravityIds,
+    storagePath: defaultStoragePath,
     ...options
   })
   activeDisposables = [
