@@ -280,9 +280,15 @@ function buildAccountsView(bundle, activeWindows, options = {}) {
 }
 
 async function fetchLiveActiveQuota(deps = {}, roster = null) {
-  if (roster && inspectRosterDrift(roster).drifted) {
+  const hasSavedAccounts = Boolean(roster && Array.isArray(roster.accounts) && roster.accounts.length > 0)
+  const driftInitial = roster ? inspectRosterDrift(roster) : null
+  const missingActiveBefore =
+    hasSavedAccounts &&
+    roster.rosterLoaded !== false &&
+    (!roster.activeAccountId || (roster.hasNativeActiveField === true && !driftInitial?.nativeActiveAccountId))
+  if ((roster && driftInitial?.drifted) || missingActiveBefore) {
     const err = new Error(
-      'Native agy Keychain account drifted from Orca selected account (possibly overwritten by an older agy session); skipped live read to avoid cross-account quota mismatch.'
+      'Native agy Keychain account drifted or has no confirmed active account in Orca; skipped live read to avoid cross-account quota mismatch.'
     )
     err.code = 'account_drift'
     throw err
@@ -318,11 +324,15 @@ async function fetchLiveActiveQuota(deps = {}, roster = null) {
     }
     const driftBefore = inspectRosterDrift(roster)
     const driftAfter = inspectRosterDrift(rosterAfter)
+    const activeBeforeId = roster.activeAccountId ?? null
+    const activeAfterId = rosterAfter.activeAccountId ?? null
     if (
       driftAfter.drifted ||
+      !activeAfterId ||
+      (activeBeforeId !== null && activeAfterId !== activeBeforeId) ||
       (driftBefore.nativeActiveAccountId !== null &&
-        driftAfter.nativeActiveAccountId !== null &&
-        driftAfter.nativeActiveAccountId !== driftBefore.nativeActiveAccountId)
+        driftAfter.nativeActiveAccountId !== driftBefore.nativeActiveAccountId) ||
+      (rosterAfter.hasNativeActiveField === true && !driftAfter.nativeActiveAccountId)
     ) {
       const err = new Error(
         'Native agy Keychain account changed during live quota read; discarded reading to avoid cross-account quota mismatch.'
@@ -991,15 +1001,24 @@ export async function runAgyQuotaCli(argv, deps = {}) {
 
   if (command === 'status') {
     let liveResult = null
+    let effectiveLiveWindows = null
+    let effectiveLiveUpdatedAt = null
     if (flags.live === true) {
       liveResult = await fetchLiveActiveQuota(customDeps, bundle.roster)
       await patchStorageCacheAtomic(bundle, (latestCache) =>
         updateCacheWithLiveReading(latestCache, bundle.roster, liveResult, nowMs, bundle.ledger)
       )
+      const persistedActive = bundle.roster.activeAccountId ? bundle.cache.accounts?.[bundle.roster.activeAccountId] : null
+      effectiveLiveWindows =
+        Array.isArray(persistedActive?.windows) && persistedActive.windows.length > 0
+          ? persistedActive.windows
+          : liveResult.windows
+      effectiveLiveUpdatedAt = persistedActive?.updatedAt ?? new Date(nowMs).toISOString()
       // Never kill/idle the running Orca plugin worker here; syncRosterOnly() merges storage.json live.
     }
-    const view = buildAccountsView(bundle, liveResult?.windows ?? null, {
+    const view = buildAccountsView(bundle, effectiveLiveWindows, {
       nowMs,
+      activeUpdatedAt: effectiveLiveUpdatedAt ?? undefined,
       maxUsedPct,
       allowUnread: flags['allow-unread'] === true
     })
@@ -1068,8 +1087,17 @@ export async function runAgyQuotaCli(argv, deps = {}) {
     await patchStorageCacheAtomic(bundle, (latestCache) =>
       updateCacheWithLiveReading(latestCache, bundle.roster, liveResult, nowMs, bundle.ledger)
     )
+    const persistedActive = bundle.roster.activeAccountId ? bundle.cache.accounts?.[bundle.roster.activeAccountId] : null
+    const effectiveRefreshWindows =
+      Array.isArray(persistedActive?.windows) && persistedActive.windows.length > 0
+        ? persistedActive.windows
+        : liveResult.windows
     // Never stop/idle the running Orca plugin worker; syncRosterOnly() merges storage.json live.
-    const view = buildAccountsView(bundle, liveResult.windows, { nowMs, maxUsedPct })
+    const view = buildAccountsView(bundle, effectiveRefreshWindows, {
+      nowMs,
+      activeUpdatedAt: persistedActive?.updatedAt ?? new Date(nowMs).toISOString(),
+      maxUsedPct
+    })
     const payload = {
       ok: true,
       command: 'refresh',

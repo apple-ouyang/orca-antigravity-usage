@@ -713,6 +713,7 @@ const VALID_EPOCH_ACCOUNT_STATES = new Set([
   'unverified_no_cred',
   'skipped_paused',
   'skipped_free',
+  'skipped_deleted',
   'failed'
 ])
 

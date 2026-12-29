@@ -67,14 +67,10 @@ async function tryReapStaleLock(lockDir, nowMs, staleMs) {
   const hasOwnerPid = owner && typeof owner.pid === 'number' && Number.isInteger(owner.pid) && owner.pid > 0
   if (hasOwnerPid) {
     if (isPidAlive(owner.pid)) {
-      // Never steal a lock while the recorded holder PID is still alive, unless an extreme
-      // hard ceiling (120s) is exceeded (e.g. wedged process).
-      const acquiredAt = typeof owner.acquiredAt === 'number' && Number.isFinite(owner.acquiredAt) ? owner.acquiredAt : null
-      const ageMs = acquiredAt !== null ? Math.max(0, nowMs - acquiredAt) : dirAgeMs
-      if (ageMs < Math.max(staleMs * 8, 120_000)) {
-        return false
-      }
-    } else if (dirAgeMs < 500) {
+      // Never steal a lock while the recorded holder PID is still alive; let callers time out safely.
+      return false
+    }
+    if (dirAgeMs < 500) {
       return false
     }
   } else {
