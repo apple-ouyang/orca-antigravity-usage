@@ -800,7 +800,7 @@ export function sanitizeStoredCache(raw) {
   }
 }
 
-function resolveAccountMetaFields(account, cache, ledger) {
+export function resolveAccountMetaFields(account, cache, ledger) {
   const emailKey = normalizeEmail(account.email ?? account.label)?.toLowerCase() ?? null
   const fromCsv = emailKey && ledger instanceof Map ? ledger.get(emailKey) ?? null : null
   const manual = cache?.accountMeta?.[account.id] ?? null
@@ -1904,6 +1904,275 @@ export function createAgyQuotaController(orca, options = {}) {
   let inFlightBatch = null
   let promptLatched = false
   let disposed = false
+  let syncedDiskModeSig = null
+  let lastSyncedDiskCache = null
+  let localModeMutationPending = false
+  let persistChain = Promise.resolve()
+  const pendingExternalActiveIds = new Set()
+
+  function cloneCacheSnapshot(sourceCache) {
+    try {
+      return structuredClone(sourceCache)
+    } catch {
+      return JSON.parse(JSON.stringify(sourceCache))
+    }
+  }
+
+  function modeOverrideSignature(sourceCache) {
+    return JSON.stringify([
+      sourceCache?.autoSwitchModeOverride ?? null,
+      typeof sourceCache?.autoSwitchPanelOverride === 'boolean' ? sourceCache.autoSwitchPanelOverride : null,
+      typeof sourceCache?.preBurstAutoSwitchPanelOverride === 'boolean'
+        ? sourceCache.preBurstAutoSwitchPanelOverride
+        : null
+    ])
+  }
+
+  function isEpochUnfinished(epoch) {
+    if (!epoch || typeof epoch !== 'object') {
+      return false
+    }
+    if (!epoch.firstPassDoneAt) {
+      return true
+    }
+    return Object.values(epoch.accounts ?? {}).some(
+      (entry) => entry && (entry.state === 'pending' || entry.state === 'propagation_recheck')
+    )
+  }
+
+  function mergeDiskCacheIntoMemory(
+    rawDisk,
+    { allowModeSync = true, adoptAccounts = true, onlyExternalDiff = false } = {}
+  ) {
+    const result = {
+      externalModeChanged: false,
+      externalModeEnteredBurst: false,
+      externalCacheChanged: false,
+      externalResetStaged: false,
+      updatedExternalAccountIds: new Set()
+    }
+    if (!rawDisk || typeof rawDisk !== 'object' || Array.isArray(rawDisk)) {
+      return result
+    }
+    const disk = sanitizeStoredCache(rawDisk)
+    const baseline = onlyExternalDiff ? lastSyncedDiskCache : null
+    const diskModeSig = modeOverrideSignature(disk)
+    if (allowModeSync && !localModeMutationPending) {
+      const prevMode = effectiveAutoSwitchMode()
+      const prevEnabled = effectiveAutoSwitchEnabled()
+      const modeDiffersFromMem =
+        disk.autoSwitchModeOverride !== cache.autoSwitchModeOverride ||
+        disk.autoSwitchPanelOverride !== cache.autoSwitchPanelOverride ||
+        disk.preBurstAutoSwitchPanelOverride !== cache.preBurstAutoSwitchPanelOverride
+      const modeChangedExternally = syncedDiskModeSig === null || diskModeSig !== syncedDiskModeSig
+      if (modeDiffersFromMem && modeChangedExternally) {
+        cache.autoSwitchModeOverride = disk.autoSwitchModeOverride
+        cache.autoSwitchPanelOverride = disk.autoSwitchPanelOverride
+        cache.preBurstAutoSwitchPanelOverride = disk.preBurstAutoSwitchPanelOverride
+        syncedDiskModeSig = diskModeSig
+        const nextMode = effectiveAutoSwitchMode()
+        const nextEnabled = effectiveAutoSwitchEnabled()
+        if (nextMode !== prevMode) {
+          clearManualHoldFields()
+          startPolling({ resetSchedule: true })
+          result.externalModeEnteredBurst = nextMode === 'burst'
+          orca.log(
+            `[agy-usage-status] synced external mode change: ${prevMode} -> ${nextMode} (poll=${effectivePollIntervalMinutes()}m)`
+          )
+        }
+        if (nextMode !== prevMode || nextEnabled !== prevEnabled) {
+          result.externalModeChanged = true
+        }
+      }
+    }
+    if (!adoptAccounts) {
+      return result
+    }
+
+    // Merge newer blockClearedAtByAccountId first so error-clear comparisons see disk clears.
+    for (const [accountId, diskClearedIso] of Object.entries(disk.blockClearedAtByAccountId ?? {})) {
+      if (baseline && baseline.blockClearedAtByAccountId?.[accountId] === diskClearedIso) {
+        continue
+      }
+      const diskMs = Date.parse(diskClearedIso)
+      const memIso = cache.blockClearedAtByAccountId?.[accountId]
+      const memMs = memIso ? Date.parse(memIso) : Number.NaN
+      if (Number.isFinite(diskMs) && (!Number.isFinite(memMs) || diskMs > memMs)) {
+        cache.blockClearedAtByAccountId = {
+          ...(cache.blockClearedAtByAccountId ?? {}),
+          [accountId]: diskClearedIso
+        }
+        result.externalCacheChanged = true
+      }
+    }
+
+    // Merge newer per-account readings and error additions/clears written externally.
+    for (const [accountId, diskEntry] of Object.entries(disk.accounts ?? {})) {
+      if (baseline) {
+        const baseEntry = baseline.accounts?.[accountId] ?? null
+        if (baseEntry && JSON.stringify(baseEntry) === JSON.stringify(diskEntry)) {
+          // Disk did not change this account since our last write/read; preserve local mutations (deletes/clears).
+          continue
+        }
+      }
+      const memEntry = cache.accounts[accountId] ?? null
+      const diskUpdatedMs = diskEntry.updatedAt ? Date.parse(diskEntry.updatedAt) : Number.NaN
+      const memUpdatedMs = memEntry?.updatedAt ? Date.parse(memEntry.updatedAt) : Number.NaN
+      const diskHasWindows = Array.isArray(diskEntry.windows) && diskEntry.windows.length > 0
+      const memHasWindows = Array.isArray(memEntry?.windows) && memEntry.windows.length > 0
+      const diskStrictlyNewer =
+        Number.isFinite(diskUpdatedMs) && (!Number.isFinite(memUpdatedMs) || diskUpdatedMs > memUpdatedMs)
+      const diskFillsMissingWindows = diskHasWindows && !memHasWindows
+      const diskUpdatedNotOlder =
+        !Number.isFinite(memUpdatedMs) || (Number.isFinite(diskUpdatedMs) && diskUpdatedMs >= memUpdatedMs)
+      const clearedIso = cache.blockClearedAtByAccountId?.[accountId] ?? null
+      const clearedMs = clearedIso ? Date.parse(clearedIso) : Number.NaN
+      const memErrMs = memEntry?.lastError
+        ? Date.parse(memEntry.lastError.checkedAt ?? memEntry.updatedAt ?? '')
+        : Number.NaN
+      const diskErrMs = diskEntry.lastError
+        ? Date.parse(diskEntry.lastError.checkedAt ?? diskEntry.updatedAt ?? '')
+        : Number.NaN
+
+      if (diskStrictlyNewer || diskFillsMissingWindows) {
+        const diskProbeMs = diskEntry.expiryProbe?.probedAt ? Date.parse(diskEntry.expiryProbe.probedAt) : Number.NaN
+        const memProbeMs = memEntry?.expiryProbe?.probedAt ? Date.parse(memEntry.expiryProbe.probedAt) : Number.NaN
+        const mergedExpiryProbe =
+          diskEntry.expiryProbe && (!Number.isFinite(memProbeMs) || (Number.isFinite(diskProbeMs) && diskProbeMs >= memProbeMs))
+            ? diskEntry.expiryProbe
+            : memEntry?.expiryProbe ?? diskEntry.expiryProbe ?? null
+        let mergedLastError = diskEntry.lastError ? { ...diskEntry.lastError } : null
+        // Never allow a plain external /usage read to silently clear a probe-required block (e.g. tos_disabled).
+        if (
+          mergedLastError === null &&
+          requiresProbeToClearBlock(memEntry?.lastError) &&
+          !(Number.isFinite(clearedMs) && (!Number.isFinite(memErrMs) || clearedMs > memErrMs))
+        ) {
+          mergedLastError = { ...memEntry.lastError }
+        }
+        cache.accounts[accountId] = {
+          ...diskEntry,
+          email: diskEntry.email ?? memEntry?.email ?? null,
+          subject: diskEntry.subject ?? memEntry?.subject ?? null,
+          windows: diskHasWindows ? diskEntry.windows.map((w) => ({ ...w })) : memEntry?.windows ?? null,
+          lastError: mergedLastError,
+          expiryProbe: mergedExpiryProbe
+        }
+        result.updatedExternalAccountIds.add(accountId)
+        result.externalCacheChanged = true
+      } else if (diskEntry.lastError !== null && diskUpdatedNotOlder) {
+        const diskErrNotSuperseded =
+          !Number.isFinite(clearedMs) || (Number.isFinite(diskErrMs) && diskErrMs > clearedMs)
+        const diskErrNewerOrDiff =
+          !memEntry?.lastError ||
+          (Number.isFinite(diskErrMs) && (!Number.isFinite(memErrMs) || diskErrMs > memErrMs)) ||
+          ((!Number.isFinite(diskErrMs) || !Number.isFinite(memErrMs) || diskErrMs >= memErrMs) &&
+            (memEntry.lastError.kind !== diskEntry.lastError.kind ||
+              memEntry.lastError.message !== diskEntry.lastError.message))
+        if (diskErrNotSuperseded && diskErrNewerOrDiff) {
+          cache.accounts[accountId] = {
+            ...(memEntry ?? diskEntry),
+            lastError: { ...diskEntry.lastError }
+          }
+          result.updatedExternalAccountIds.add(accountId)
+          result.externalCacheChanged = true
+        }
+      } else if (memEntry?.lastError !== null && diskEntry.lastError === null && diskUpdatedNotOlder) {
+        const diskClearedIso = disk.blockClearedAtByAccountId?.[accountId] ?? null
+        const diskClearedMs = diskClearedIso ? Date.parse(diskClearedIso) : Number.NaN
+        const clearedCoversMemErr =
+          Number.isFinite(diskClearedMs) && (!Number.isFinite(memErrMs) || diskClearedMs >= memErrMs)
+        if (clearedCoversMemErr && (!requiresProbeToClearBlock(memEntry.lastError) || diskClearedMs > (Number.isFinite(memErrMs) ? memErrMs : 0))) {
+          cache.accounts[accountId] = {
+            ...memEntry,
+            lastError: null
+          }
+          result.updatedExternalAccountIds.add(accountId)
+          result.externalCacheChanged = true
+        }
+      }
+    }
+
+    // Merge newer global reset while protecting post-reset in-memory readings (mem.updatedAt >= reset.pubDate).
+    if (
+      disk.lastGlobalReset &&
+      (!baseline || JSON.stringify(baseline.lastGlobalReset ?? null) !== JSON.stringify(disk.lastGlobalReset))
+    ) {
+      const diskPubMs = Date.parse(disk.lastGlobalReset.pubDate)
+      const memPubMs = cache.lastGlobalReset?.pubDate ? Date.parse(cache.lastGlobalReset.pubDate) : Number.NaN
+      const diskAppliedMs = disk.lastGlobalReset.appliedAt ? Date.parse(disk.lastGlobalReset.appliedAt) : Number.NaN
+      const memAppliedMs = cache.lastGlobalReset?.appliedAt ? Date.parse(cache.lastGlobalReset.appliedAt) : Number.NaN
+      const isNewerGlobalReset =
+        !cache.lastGlobalReset ||
+        (Number.isFinite(diskPubMs) && (!Number.isFinite(memPubMs) || diskPubMs > memPubMs)) ||
+        (disk.lastGlobalReset.guid !== cache.lastGlobalReset.guid &&
+          Number.isFinite(diskAppliedMs) &&
+          (!Number.isFinite(memAppliedMs) || diskAppliedMs > memAppliedMs))
+      if (isNewerGlobalReset) {
+        cache.lastGlobalReset = { ...disk.lastGlobalReset }
+        result.externalCacheChanged = true
+        for (const [accountId, diskEntry] of Object.entries(disk.accounts ?? {})) {
+          const diskResetMarked =
+            Array.isArray(diskEntry.windows) &&
+            diskEntry.windows.some((w) => w.globalResetAt === disk.lastGlobalReset.pubDate)
+          if (!diskResetMarked) continue
+          const memEntry = cache.accounts[accountId] ?? null
+          const memUpdatedMs = memEntry?.updatedAt ? Date.parse(memEntry.updatedAt) : Number.NaN
+          if (Number.isFinite(memUpdatedMs) && Number.isFinite(diskPubMs) && memUpdatedMs >= diskPubMs) {
+            continue
+          }
+          const memResetMarked =
+            Array.isArray(memEntry?.windows) &&
+            memEntry.windows.some((w) => w.globalResetAt === disk.lastGlobalReset.pubDate)
+          if (!memResetMarked) {
+            const nextWindows =
+              Array.isArray(memEntry?.windows) && memEntry.windows.length > 0
+                ? clearGeminiWindowsForGlobalReset(memEntry.windows, disk.lastGlobalReset.pubDate)
+                : diskEntry.windows.map((w) => ({ ...w }))
+            cache.accounts[accountId] = {
+              ...(memEntry ?? diskEntry),
+              windows: nextWindows
+            }
+            result.updatedExternalAccountIds.add(accountId)
+          }
+        }
+      }
+    }
+
+    // Adopt externally staged unfinished activeEpoch without letting an older/unclaimed disk epoch clobber a newer/claimed one.
+    const diskEpoch = disk.resetCoordinator?.activeEpoch ?? null
+    if (
+      diskEpoch &&
+      isEpochUnfinished(diskEpoch) &&
+      (!baseline ||
+        JSON.stringify(baseline.resetCoordinator?.activeEpoch ?? null) !== JSON.stringify(diskEpoch))
+    ) {
+      const coord = ensureResetCoordinator()
+      const alreadyCompleted = coord.recentEpochs.some(
+        (e) => e.epochId === diskEpoch.epochId && !isEpochUnfinished(e)
+      )
+      const memEpoch = coord.activeEpoch
+      const memUnfinished = isEpochUnfinished(memEpoch)
+      const diskEventMs = Date.parse(diskEpoch.eventAt ?? diskEpoch.detectedAt ?? '')
+      const memEventMs = memEpoch ? Date.parse(memEpoch.eventAt ?? memEpoch.detectedAt ?? '') : Number.NaN
+      const diskIsStrictlyNewerEpoch =
+        !memUnfinished ||
+        (Number.isFinite(diskEventMs) && Number.isFinite(memEventMs) && diskEventMs > memEventMs)
+      if (!alreadyCompleted && memEpoch?.epochId !== diskEpoch.epochId && diskIsStrictlyNewerEpoch) {
+        if (memEpoch && !memUnfinished) {
+          recordRecentEpoch(memEpoch)
+        }
+        coord.activeEpoch = diskEpoch
+        result.externalResetStaged = true
+        result.externalCacheChanged = true
+        orca.log(`[agy-usage-status] adopted externally staged global reset epoch (${diskEpoch.epochId})`)
+      }
+    }
+    if (!onlyExternalDiff) {
+      lastSyncedDiskCache = cloneCacheSnapshot(disk)
+    }
+    return result
+  }
 
   async function hostCallSafe(method, params) {
     try {
@@ -1922,6 +2191,8 @@ export function createAgyQuotaController(orca, options = {}) {
     if (response && response.value) {
       const rawAccounts = response.value.accounts
       cache = sanitizeStoredCache(response.value)
+      syncedDiskModeSig = modeOverrideSignature(cache)
+      lastSyncedDiskCache = cloneCacheSnapshot(cache)
       if (rawAccounts && typeof rawAccounts === 'object' && !Array.isArray(rawAccounts)) {
         for (const [id, entry] of Object.entries(rawAccounts)) {
           const rawKind = typeof entry?.lastError?.kind === 'string' ? entry.lastError.kind : ''
@@ -1930,20 +2201,47 @@ export function createAgyQuotaController(orca, options = {}) {
             continue
           }
           if (cache.accounts[id]?.lastError == null) {
-            await persistCache()
+            await persistCache({ skipDiskMerge: true })
             break
           }
         }
       }
+    } else {
+      syncedDiskModeSig = modeOverrideSignature(cache)
+      lastSyncedDiskCache = cloneCacheSnapshot(cache)
     }
     return cache
   }
 
-  async function persistCache() {
-    await hostCallSafe('storage.set', {
-      key: STORAGE_CACHE_KEY,
-      value: { ...cache, autoSwitchOverride: null }
+  function persistCache(opts = {}) {
+    const task = persistChain.then(async () => {
+      const isModeWrite = localModeMutationPending
+      if (opts.skipDiskMerge !== true && cacheLoaded) {
+        const stored = await hostCallSafe('storage.get', { key: STORAGE_CACHE_KEY })
+        if (stored && stored.value) {
+          const merged = mergeDiskCacheIntoMemory(stored.value, {
+            allowModeSync: !isModeWrite,
+            adoptAccounts: true,
+            onlyExternalDiff: true
+          })
+          for (const accountId of merged.updatedExternalAccountIds) {
+            pendingExternalActiveIds.add(accountId)
+          }
+        }
+      }
+      const toWrite = { ...cache, autoSwitchOverride: null }
+      await hostCallSafe('storage.set', {
+        key: STORAGE_CACHE_KEY,
+        value: toWrite
+      })
+      if (isModeWrite) {
+        localModeMutationPending = false
+      }
+      syncedDiskModeSig = modeOverrideSignature(toWrite)
+      lastSyncedDiskCache = cloneCacheSnapshot(toWrite)
     })
+    persistChain = task.catch(() => {})
+    return task
   }
 
   async function loadRemotePref() {
@@ -3351,178 +3649,81 @@ export function createAgyQuotaController(orca, options = {}) {
       return getPublicState()
     }
     await loadCache()
-    let externalModeChanged = false
-    let externalModeEnteredBurst = false
-    let externalCacheChanged = false
-    let externalResetStaged = false
-    const updatedExternalAccountIds = new Set()
+    const previousActiveId = (lastRoster.accounts ?? []).find((account) => account.active)?.id ?? null
+    const previousSignature = rosterSignature()
+    let rosterLoaded = false
+    try {
+      await loadHostRoster()
+      rosterLoaded = true
+    } catch {
+      rosterLoaded = false
+    }
+    if (disposed) {
+      return getPublicState()
+    }
+    let merged = {
+      externalModeChanged: false,
+      externalModeEnteredBurst: false,
+      externalCacheChanged: false,
+      externalResetStaged: false,
+      updatedExternalAccountIds: new Set()
+    }
     try {
       const stored = await orca.host.call('storage.get', { key: STORAGE_CACHE_KEY })
-      const raw = stored?.value
-      if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
-        const disk = sanitizeStoredCache(raw)
-        const diskModeOverride = disk.autoSwitchModeOverride
-        const diskPanelOverride = disk.autoSwitchPanelOverride
-        const diskPreBurst = disk.preBurstAutoSwitchPanelOverride
-        const prevMode = effectiveAutoSwitchMode()
-        const prevEnabled = effectiveAutoSwitchEnabled()
-        if (
-          diskModeOverride !== cache.autoSwitchModeOverride ||
-          diskPanelOverride !== cache.autoSwitchPanelOverride ||
-          diskPreBurst !== cache.preBurstAutoSwitchPanelOverride
-        ) {
-          cache.autoSwitchModeOverride = diskModeOverride
-          cache.autoSwitchPanelOverride = diskPanelOverride
-          cache.preBurstAutoSwitchPanelOverride = diskPreBurst
-          const nextMode = effectiveAutoSwitchMode()
-          const nextEnabled = effectiveAutoSwitchEnabled()
-          if (nextMode !== prevMode) {
-            clearManualHoldFields()
-            startPolling({ resetSchedule: true })
-            externalModeEnteredBurst = nextMode === 'burst'
-            orca.log(
-              `[agy-usage-status] synced external mode change: ${prevMode} -> ${nextMode} (poll=${effectivePollIntervalMinutes()}m)`
-            )
-          }
-          if (nextMode !== prevMode || nextEnabled !== prevEnabled) {
-            externalModeChanged = true
-          }
-        }
-
-        // Merge newer per-account readings/errors written externally (e.g. `agy-quota status --live` / `refresh` / `switch-next`).
-        for (const [accountId, diskEntry] of Object.entries(disk.accounts ?? {})) {
-          const memEntry = cache.accounts[accountId] ?? null
-          const diskUpdatedMs = diskEntry.updatedAt ? Date.parse(diskEntry.updatedAt) : Number.NaN
-          const memUpdatedMs = memEntry?.updatedAt ? Date.parse(memEntry.updatedAt) : Number.NaN
-          const diskHasWindows = Array.isArray(diskEntry.windows) && diskEntry.windows.length > 0
-          const memHasWindows = Array.isArray(memEntry?.windows) && memEntry.windows.length > 0
-          const diskStrictlyNewer =
-            Number.isFinite(diskUpdatedMs) && (!Number.isFinite(memUpdatedMs) || diskUpdatedMs > memUpdatedMs)
-          const diskFillsMissingWindows = diskHasWindows && !memHasWindows
-          const diskUpdatedNotOlder =
-            !Number.isFinite(memUpdatedMs) || (Number.isFinite(diskUpdatedMs) && diskUpdatedMs >= memUpdatedMs)
-          const diskHasNewError =
-            diskEntry.lastError !== null &&
-            diskUpdatedNotOlder &&
-            (memEntry?.lastError?.kind !== diskEntry.lastError.kind ||
-              memEntry?.lastError?.message !== diskEntry.lastError.message)
-          if (diskStrictlyNewer || diskFillsMissingWindows) {
-            const diskProbeMs = diskEntry.expiryProbe?.probedAt ? Date.parse(diskEntry.expiryProbe.probedAt) : Number.NaN
-            const memProbeMs = memEntry?.expiryProbe?.probedAt ? Date.parse(memEntry.expiryProbe.probedAt) : Number.NaN
-            const mergedExpiryProbe =
-              diskEntry.expiryProbe && (!Number.isFinite(memProbeMs) || (Number.isFinite(diskProbeMs) && diskProbeMs >= memProbeMs))
-                ? diskEntry.expiryProbe
-                : memEntry?.expiryProbe ?? diskEntry.expiryProbe ?? null
-            cache.accounts[accountId] = {
-              ...diskEntry,
-              email: diskEntry.email ?? memEntry?.email ?? null,
-              subject: diskEntry.subject ?? memEntry?.subject ?? null,
-              windows: diskHasWindows ? diskEntry.windows.map((w) => ({ ...w })) : memEntry?.windows ?? null,
-              expiryProbe: mergedExpiryProbe
-            }
-            updatedExternalAccountIds.add(accountId)
-            externalCacheChanged = true
-          } else if (diskHasNewError) {
-            cache.accounts[accountId] = {
-              ...(memEntry ?? diskEntry),
-              lastError: { ...diskEntry.lastError }
-            }
-            updatedExternalAccountIds.add(accountId)
-            externalCacheChanged = true
-          }
-        }
-
-        for (const [accountId, diskClearedIso] of Object.entries(disk.blockClearedAtByAccountId ?? {})) {
-          const diskMs = Date.parse(diskClearedIso)
-          const memIso = cache.blockClearedAtByAccountId?.[accountId]
-          const memMs = memIso ? Date.parse(memIso) : Number.NaN
-          if (Number.isFinite(diskMs) && (!Number.isFinite(memMs) || diskMs > memMs)) {
-            cache.blockClearedAtByAccountId = {
-              ...(cache.blockClearedAtByAccountId ?? {}),
-              [accountId]: diskClearedIso
-            }
-            externalCacheChanged = true
-          }
-        }
-
-        // Merge newer global reset & externally staged activeEpoch (e.g. `agy-quota reset-check`).
-        if (disk.lastGlobalReset) {
-          const diskPubMs = Date.parse(disk.lastGlobalReset.pubDate)
-          const memPubMs = cache.lastGlobalReset?.pubDate ? Date.parse(cache.lastGlobalReset.pubDate) : Number.NaN
-          const diskAppliedMs = disk.lastGlobalReset.appliedAt ? Date.parse(disk.lastGlobalReset.appliedAt) : Number.NaN
-          const memAppliedMs = cache.lastGlobalReset?.appliedAt ? Date.parse(cache.lastGlobalReset.appliedAt) : Number.NaN
-          const isNewerGlobalReset =
-            !cache.lastGlobalReset ||
-            (Number.isFinite(diskPubMs) && (!Number.isFinite(memPubMs) || diskPubMs > memPubMs)) ||
-            (disk.lastGlobalReset.guid !== cache.lastGlobalReset.guid &&
-              Number.isFinite(diskAppliedMs) &&
-              (!Number.isFinite(memAppliedMs) || diskAppliedMs > memAppliedMs))
-          if (isNewerGlobalReset) {
-            cache.lastGlobalReset = { ...disk.lastGlobalReset }
-            externalCacheChanged = true
-            // Also adopt any accounts whose windows were cleared by this global reset even if updatedAt didn't move.
-            for (const [accountId, diskEntry] of Object.entries(disk.accounts ?? {})) {
-              const diskResetMarked = Array.isArray(diskEntry.windows) && diskEntry.windows.some((w) => w.globalResetAt === disk.lastGlobalReset.pubDate)
-              if (!diskResetMarked) continue
-              const memEntry = cache.accounts[accountId] ?? null
-              const memResetMarked = Array.isArray(memEntry?.windows) && memEntry.windows.some((w) => w.globalResetAt === disk.lastGlobalReset.pubDate)
-              if (!memResetMarked) {
-                cache.accounts[accountId] = {
-                  ...(memEntry ?? diskEntry),
-                  windows: diskEntry.windows.map((w) => ({ ...w }))
-                }
-                updatedExternalAccountIds.add(accountId)
-              }
-            }
-          }
-        }
-        const diskEpoch = disk.resetCoordinator?.activeEpoch ?? null
-        if (diskEpoch) {
-          const coord = ensureResetCoordinator()
-          const alreadyCompleted = coord.recentEpochs.some(
-            (e) => e.epochId === diskEpoch.epochId && Boolean(e.firstPassDoneAt)
-          )
-          if (!alreadyCompleted && coord.activeEpoch?.epochId !== diskEpoch.epochId) {
-            coord.activeEpoch = diskEpoch
-            externalResetStaged = true
-            externalCacheChanged = true
-            orca.log(`[agy-usage-status] adopted externally staged global reset epoch (${diskEpoch.epochId})`)
-          }
-        }
-      }
+      // Only merge account readings after loadHostRoster() succeeds so a transient roster error
+      // cannot consume newer disk timestamps before state.windows and auto-switch run.
+      merged = mergeDiskCacheIntoMemory(stored?.value, {
+        allowModeSync: true,
+        adoptAccounts: rosterLoaded
+      })
     } catch {
       // Ignore storage read errors during background roster sync.
     }
-    const previousActiveId = (lastRoster.accounts ?? []).find((account) => account.active)?.id ?? null
-    const previousSignature = rosterSignature()
-    try {
-      await loadHostRoster()
-    } catch {
-      if (externalModeChanged || externalCacheChanged) {
+    if (!rosterLoaded) {
+      if (merged.externalModeChanged) {
         rebuildAccounts()
         await syncStatusBar()
         postStateToPanels()
       }
       return getPublicState()
     }
-    if (disposed) {
-      return getPublicState()
+    for (const id of merged.updatedExternalAccountIds) {
+      pendingExternalActiveIds.add(id)
     }
     const nextActiveId = (lastRoster.accounts ?? []).find((account) => account.active)?.id ?? null
+    const activeSwitched = Boolean(previousActiveId && nextActiveId && previousActiveId !== nextActiveId)
+    const hasFreshExternalActive = Boolean(nextActiveId && pendingExternalActiveIds.has(nextActiveId))
     let manualChanged = false
-    let externalActiveQuotaUpdated = false
-    if (previousActiveId && nextActiveId && previousActiveId !== nextActiveId) {
+    let externalActiveNeedsEval = false
+    if (activeSwitched) {
       const cached = cache.accounts[nextActiveId] ?? null
-      const windows = Array.isArray(cached?.windows) && cached.windows.length > 0 ? cached.windows.map((window) => ({ ...window })) : null
+      const windows =
+        Array.isArray(cached?.windows) && cached.windows.length > 0
+          ? cached.windows.map((window) => ({ ...window }))
+          : null
       state.windows = windows
       state.updatedAt = windows ? cached?.updatedAt ?? null : null
-      state.status = windows ? 'stale' : 'idle'
-      state.lastError = null
+      state.lastError = cached?.lastError ?? null
+      if (hasFreshExternalActive && windows) {
+        state.status = state.lastError ? 'stale' : 'ok'
+        externalActiveNeedsEval = true
+      } else if (hasFreshExternalActive && state.lastError) {
+        state.status = 'error'
+        externalActiveNeedsEval = true
+      } else {
+        state.status = windows ? 'stale' : 'idle'
+      }
       if (!switchingAccountId) {
         const switchNowMs = now()
         const nextRow = rebuildAccounts().find((account) => account.id === nextActiveId) ?? null
         const h = nextRow
-          ? strategySwitchHeadroom(windows, effectiveAutoSwitchStrategy(), switchNowMs, cached?.updatedAt ?? switchNowMs, nextRow)
+          ? strategySwitchHeadroom(
+              windows,
+              effectiveAutoSwitchStrategy(),
+              switchNowMs,
+              cached?.updatedAt ?? switchNowMs,
+              nextRow
+            )
           : null
         if (effectiveAutoSwitchManualHoldMinutes() > 0) {
           cache.manualSelectedAccountId = nextActiveId
@@ -3534,18 +3735,24 @@ export function createAgyQuotaController(orca, options = {}) {
         }
         manualChanged = true
       }
-    } else if (nextActiveId && updatedExternalAccountIds.has(nextActiveId)) {
+    } else if (hasFreshExternalActive) {
       const cached = cache.accounts[nextActiveId] ?? null
-      const windows = Array.isArray(cached?.windows) && cached.windows.length > 0 ? cached.windows.map((window) => ({ ...window })) : null
+      const windows =
+        Array.isArray(cached?.windows) && cached.windows.length > 0
+          ? cached.windows.map((window) => ({ ...window }))
+          : null
       if (windows) {
         state.windows = windows
         state.updatedAt = cached?.updatedAt ?? state.updatedAt
         state.lastError = cached?.lastError ?? null
         state.status = state.lastError ? 'stale' : 'ok'
-        externalActiveQuotaUpdated = true
+        externalActiveNeedsEval = true
       } else if (cached?.lastError) {
         state.lastError = cached.lastError
         state.status = state.windows ? 'stale' : 'error'
+        externalActiveNeedsEval = true
+      } else {
+        state.lastError = null
       }
     }
     let cleared = false
@@ -3557,17 +3764,30 @@ export function createAgyQuotaController(orca, options = {}) {
     if (cleared || manualChanged) {
       await persistCache()
     }
-    if (rosterSignature() === previousSignature && !cleared && !externalModeChanged && !externalCacheChanged) {
+    if (
+      rosterSignature() === previousSignature &&
+      !cleared &&
+      !merged.externalModeChanged &&
+      !merged.externalCacheChanged &&
+      !hasFreshExternalActive
+    ) {
       return getPublicState()
     }
     rebuildAccounts()
     await syncStatusBar()
     postStateToPanels()
-    if (externalResetStaged && !disposed) {
+    if (merged.externalResetStaged && !disposed) {
       await resumeActiveEpochIfNeeded().catch(() => {})
     }
-    if ((externalModeEnteredBurst || externalActiveQuotaUpdated) && effectiveAutoSwitchEnabled() && state.status === 'ok') {
-      await maybeAutoSwitch(externalModeEnteredBurst ? 'mode-change' : 'external-sync').catch(() => {})
+    if (nextActiveId) {
+      pendingExternalActiveIds.delete(nextActiveId)
+    }
+    if (
+      (merged.externalModeEnteredBurst || externalActiveNeedsEval) &&
+      effectiveAutoSwitchEnabled() &&
+      (state.status === 'ok' || Boolean(state.lastError))
+    ) {
+      await maybeAutoSwitch(merged.externalModeEnteredBurst ? 'mode-change' : 'external-sync').catch(() => {})
     }
     return getPublicState()
   }
@@ -5070,6 +5290,7 @@ export function createAgyQuotaController(orca, options = {}) {
     }
     cache.autoSwitchOverride = Boolean(enabled)
     cache.autoSwitchPanelOverride = Boolean(enabled)
+    localModeMutationPending = true
     if (cache.autoSwitchPanelOverride) {
       clearManualHoldFields()
     }
@@ -5100,6 +5321,7 @@ export function createAgyQuotaController(orca, options = {}) {
       cache.preBurstAutoSwitchPanelOverride = null
     }
     cache.autoSwitchModeOverride = next
+    localModeMutationPending = true
     clearManualHoldFields()
     await persistCache()
     startPolling({ resetSchedule: true })
@@ -6898,6 +7120,7 @@ export function createAgyQuotaController(orca, options = {}) {
     cache.autoSwitchPanelOverride = null
     cache.preBurstAutoSwitchPanelOverride = null
     cache.autoSwitchModeOverride = null
+    localModeMutationPending = true
     cache.autoSwitchStrategyOverride = null
     cache.autoSwitchManualHoldMinutesOverride = null
     cache.autoWakeupPanelOverride = null

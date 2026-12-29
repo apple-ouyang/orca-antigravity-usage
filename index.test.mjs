@@ -1124,7 +1124,7 @@ test('public release manifest and subscription defaults contain no private paths
   const manifest = JSON.parse(readFileSync(join(PLUGIN_DIR, 'orca-plugin.json'), 'utf8'))
   assert.equal(manifest.manifestVersion, 2)
   assert.equal(manifest.id, 'antigravity-usage')
-  assert.equal(manifest.version, '1.8.1')
+  assert.equal(manifest.version, '1.8.2')
   const autoSwitchSetting = manifest.contributes.settings.find((item) => item.key === 'autoSwitchEnabled')
   assert.equal(autoSwitchSetting?.default, false)
   const autoWakeupSetting = manifest.contributes.settings.find((item) => item.key === 'autoWakeupEnabled')
@@ -10459,7 +10459,7 @@ test('v1.8.1 static & runtime gate: cli.mjs never calls orca plugin restart acro
     assert.equal(stLive.exitCode, 0)
     const afterLive = JSON.parse(readFileSync(join(dataDir, 'storage.json'), 'utf8'))[STORAGE_CACHE_KEY]
     assert.equal(afterLive.accounts['acc-1'].expiryProbe.probedAt, '2026-12-29T07:25:00.000Z')
-    assert.equal(afterLive.accounts['acc-1'].expiryProbe.nominalEndMs, 1799683199999)
+    assert.equal(afterLive.accounts['acc-1'].expiryProbe.nominalEndMs, null)
 
     const ref = await runAgyQuotaCli(['refresh', '--json'], deps)
     assert.equal(ref.exitCode, 0)
@@ -10594,6 +10594,410 @@ test('v1.8.1 syncRosterOnly live-merges newer CLI quota readings and staged rese
     orca.notifications.filter((n) => n.title === 'Gemini 全局额度已重置').length,
     1,
     'syncRosterOnly must adopt externally staged activeEpoch and notify once'
+  )
+  ctrl.dispose()
+})
+
+test('v1.8.2 H1: CLI and worker never clobber concurrent storage.json updates in either direction', async () => {
+  const { mkdtempSync, rmSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { runAgyQuotaCli } = await import('./cli.mjs')
+  const dataDir = mkdtempSync(join(tmpdir(), 'agy-quota-v182-h1-'))
+  try {
+    const nowMs = Date.parse('2026-12-29T08:00:00.000Z')
+    const futureReset = '2027-01-05T08:00:00.000Z'
+    writeFileSync(join(dataDir, 'settings.json'), JSON.stringify({ subscriptionCsvPath: '/tmp/none.csv' }))
+    writeFileSync(
+      join(dataDir, 'storage.json'),
+      JSON.stringify({
+        unrelatedPluginKey: { keepMe: true },
+        [STORAGE_CACHE_KEY]: {
+          version: 1,
+          autoSwitchModeOverride: 'burst',
+          autoSwitchPanelOverride: true,
+          accounts: {
+            'acc-1': {
+              id: 'acc-1',
+              email: 'a1@example.com',
+              updatedAt: '2026-12-29T07:50:00.000Z',
+              windows: [makeGateWindow('gemini-5h', 'Gemini', '5h', 10, '2026-12-29T12:00:00.000Z')]
+            },
+            'acc-2': {
+              id: 'acc-2',
+              email: 'a2@example.com',
+              updatedAt: '2026-12-29T07:50:00.000Z',
+              windows: [makeGateWindow('gemini-5h', 'Gemini', '5h', 12, '2026-12-29T12:00:00.000Z')]
+            }
+          }
+        }
+      })
+    )
+
+    // Direction A: While CLI is waiting on readQuota, another writer flips mode->normal, updates acc-2->88%, adds custom key.
+    const res = await runAgyQuotaCli(['status', '--live', '--json'], {
+      dataDir,
+      now: () => nowMs,
+      listRoster: async () => ({
+        activeAccountId: 'acc-1',
+        selectedAccountId: 'acc-1',
+        accounts: [
+          { id: 'acc-1', email: 'a1@example.com', subject: 's1', origin: 'orca', active: true },
+          { id: 'acc-2', email: 'a2@example.com', subject: 's2', origin: 'orca', active: false }
+        ]
+      }),
+      readQuota: async () => {
+        const diskNow = JSON.parse(readFileSync(join(dataDir, 'storage.json'), 'utf8'))
+        diskNow.extraConcurrentKey = 'preserve-me'
+        diskNow[STORAGE_CACHE_KEY].autoSwitchModeOverride = 'normal'
+        diskNow[STORAGE_CACHE_KEY].autoSwitchPanelOverride = false
+        diskNow[STORAGE_CACHE_KEY].accounts['acc-2'].windows = [
+          makeGateWindow('gemini-5h', 'Gemini', '5h', 88, '2026-12-29T12:00:00.000Z')
+        ]
+        diskNow[STORAGE_CACHE_KEY].accounts['acc-2'].updatedAt = '2026-12-29T07:59:30.000Z'
+        writeFileSync(join(dataDir, 'storage.json'), JSON.stringify(diskNow))
+        return {
+          windows: [
+            makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 20, futureReset),
+            makeGateWindow('gemini-5h', 'Gemini', '5h', 35, '2026-12-29T12:00:00.000Z')
+          ]
+        }
+      }
+    })
+    assert.equal(res.exitCode, 0)
+    const afterCli = JSON.parse(readFileSync(join(dataDir, 'storage.json'), 'utf8'))
+    assert.equal(afterCli.extraConcurrentKey, 'preserve-me')
+    assert.equal(afterCli.unrelatedPluginKey.keepMe, true)
+    assert.equal(afterCli[STORAGE_CACHE_KEY].autoSwitchModeOverride, 'normal', 'CLI must not clobber concurrent mode change')
+    assert.equal(afterCli[STORAGE_CACHE_KEY].accounts['acc-2'].windows[0].usedPct, 88, 'CLI must not clobber concurrent backup quota')
+    assert.equal(afterCli[STORAGE_CACHE_KEY].accounts['acc-1'].windows.find((w) => w.window === '5h').usedPct, 35)
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true })
+  }
+
+  // Direction B: Worker is in burst in memory; disk changes to normal BEFORE worker runs refresh() -> persistCache() must NOT clobber disk back to burst.
+  const orca = createFakeOrca({ autoSwitchEnabled: false, autoSwitchMode: 'normal', globalResetFeedEnabled: false })
+  const nowMs = Date.parse('2026-12-29T08:00:00.000Z')
+  orca.storage.set(STORAGE_CACHE_KEY, {
+    version: 1,
+    autoSwitchModeOverride: 'burst',
+    autoSwitchPanelOverride: true,
+    accounts: {},
+    extraAccounts: [],
+    credentialAccountIds: [],
+    accountMeta: {},
+    switchPoolDisabledIds: []
+  })
+  const ctrl = createAgyQuotaController(orca, {
+    now: () => nowMs,
+    setInterval: () => ({ unref() {} }),
+    clearInterval: () => {},
+    listPairedServers: () => [],
+    fetchRoster: async () => ({
+      activeAccountId: 'acc-1',
+      selectedAccountId: 'acc-1',
+      accounts: [{ id: 'acc-1', email: 'a1@example.com', subject: 's1', active: true }]
+    }),
+    fetchPausedAccountIds: async () => [],
+    fetchQuota: async () => ({
+      kind: 'ok',
+      windows: [makeGateWindow('gemini-5h', 'Gemini', '5h', 40, '2026-12-29T12:00:00.000Z')]
+    }),
+    loadLedger: () => new Map()
+  })
+  await ctrl.loadConfig()
+  await ctrl.hydrateFromCache()
+  assert.equal(ctrl.getPublicState().autoSwitchMode, 'burst')
+  // External CLI writes normal to disk before worker's refresh() persists.
+  const externalDisk = structuredClone(orca.storage.get(STORAGE_CACHE_KEY))
+  externalDisk.autoSwitchModeOverride = 'normal'
+  externalDisk.autoSwitchPanelOverride = false
+  orca.storage.set(STORAGE_CACHE_KEY, externalDisk)
+  await ctrl.refresh({ reason: 'poll' })
+  assert.equal(orca.storage.get(STORAGE_CACHE_KEY).autoSwitchModeOverride, 'normal', 'worker persistCache must preserve external disk mode change')
+  assert.equal(ctrl.getPublicState().autoSwitchMode, 'normal')
+  ctrl.dispose()
+})
+
+test('v1.8.2 H2/H6/M1: CLI switch-next enforces burst 5h=90% separately, persists live reading without --refresh, preserves tos_disabled, and allows reset after completed epoch', async () => {
+  const { mkdtempSync, rmSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { runAgyQuotaCli } = await import('./cli.mjs')
+  const dataDir = mkdtempSync(join(tmpdir(), 'agy-quota-v182-h2h6m1-'))
+  try {
+    const nowMs = Date.parse('2026-12-29T08:00:00.000Z')
+    const futureReset = '2027-01-05T08:00:00.000Z'
+    writeFileSync(
+      join(dataDir, 'settings.json'),
+      JSON.stringify({
+        autoSwitchMode: 'burst',
+        burstFiveHourThresholdPercent: 90,
+        burstWeeklyThresholdPercent: 95,
+        globalResetFeedUrl: 'https://resetgemini.com/rss.xml',
+        subscriptionCsvPath: '/tmp/none.csv'
+      })
+    )
+    writeFileSync(
+      join(dataDir, 'storage.json'),
+      JSON.stringify({
+        [STORAGE_CACHE_KEY]: {
+          version: 1,
+          autoSwitchModeOverride: 'burst',
+          autoSwitchPanelOverride: true,
+          accounts: {
+            'acc-1': {
+              id: 'acc-1',
+              email: 'a1@example.com',
+              updatedAt: '2026-12-29T07:55:00.000Z',
+              windows: [
+                makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 20, futureReset),
+                makeGateWindow('gemini-5h', 'Gemini', '5h', 95, '2026-12-29T10:00:00.000Z')
+              ],
+              lastError: { kind: 'tos_disabled', message: '账号因违反服务条款已停用', checkedAt: '2026-12-29T07:50:00.000Z' }
+            },
+            'acc-2': {
+              id: 'acc-2',
+              email: 'a2@example.com',
+              updatedAt: '2026-12-29T07:55:00.000Z',
+              windows: [
+                makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 12, '2027-01-02T08:00:00.000Z'),
+                makeGateWindow('gemini-5h', 'Gemini', '5h', 12, '2026-12-29T10:00:00.000Z')
+              ]
+            },
+            'acc-3': {
+              id: 'acc-3',
+              email: 'a3@example.com',
+              updatedAt: '2026-12-29T07:55:00.000Z',
+              windows: [
+                makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 10, '2027-01-03T08:00:00.000Z'),
+                makeGateWindow('gemini-5h', 'Gemini', '5h', 5, '2026-12-29T10:00:00.000Z')
+              ]
+            }
+          },
+          resetCoordinator: {
+            activeEpoch: {
+              epochId: 'gr-completed-old',
+              source: 'external',
+              guid: 'reset-old-1',
+              title: 'Old completed reset',
+              eventAt: '2026-12-28T20:00:00.000Z',
+              detectedAt: '2026-12-28T20:01:00.000Z',
+              scope: 'all',
+              notificationClaimed: true,
+              notifiedAt: '2026-12-28T20:01:00.000Z',
+              firstPassDoneAt: '2026-12-28T20:02:00.000Z',
+              accounts: {
+                'acc-1': { state: 'reconciled', attempts: 1, lastCheckedAt: '2026-12-28T20:02:00.000Z', nextRetryAt: null, observedUsedPct: 0, note: null }
+              }
+            },
+            recentEpochs: [],
+            confirmState: { negativeRetryByAccountId: {} },
+            feedStates: {}
+          }
+        }
+      })
+    )
+
+    let activeId = 'acc-1'
+    const liveByAccount = {
+      'acc-1': [
+        makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 20, futureReset),
+        makeGateWindow('gemini-5h', 'Gemini', '5h', 95, '2026-12-29T10:00:00.000Z')
+      ],
+      'acc-2': [
+        makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 12, '2027-01-02T08:00:00.000Z'),
+        makeGateWindow('gemini-5h', 'Gemini', '5h', 92, '2026-12-29T10:00:00.000Z')
+      ],
+      'acc-3': [
+        makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 10, '2027-01-03T08:00:00.000Z'),
+        makeGateWindow('gemini-5h', 'Gemini', '5h', 18, '2026-12-29T10:00:00.000Z')
+      ]
+    }
+    const deps = {
+      dataDir,
+      now: () => nowMs,
+      listRoster: async () => ({
+        activeAccountId: activeId,
+        selectedAccountId: activeId,
+        accounts: [
+          { id: 'acc-1', email: 'a1@example.com', subject: 's1', origin: 'orca', active: activeId === 'acc-1' },
+          { id: 'acc-2', email: 'a2@example.com', subject: 's2', origin: 'orca', active: activeId === 'acc-2' },
+          { id: 'acc-3', email: 'a3@example.com', subject: 's3', origin: 'orca', active: activeId === 'acc-3' }
+        ],
+        currentAccount: { email: `${activeId.replace('acc-', 'a')}@example.com`, subject: `s${activeId.slice(-1)}`, identityKnown: true }
+      }),
+      selectAccount: async (id) => {
+        activeId = id
+      },
+      readQuota: async () => ({ windows: liveByAccount[activeId] })
+    }
+
+    // H6: status --live on tos_disabled acc-1 must NOT clear tos_disabled or set expiryProbe=alive or write blockClearedAtByAccountId.
+    const st1 = await runAgyQuotaCli(['status', '--live', '--json'], deps)
+    assert.equal(st1.exitCode, 0)
+    const afterH6 = JSON.parse(readFileSync(join(dataDir, 'storage.json'), 'utf8'))[STORAGE_CACHE_KEY]
+    assert.equal(afterH6.accounts['acc-1'].lastError?.kind, 'tos_disabled')
+    assert.equal(afterH6.accounts['acc-1'].expiryProbe?.status, 'blocked')
+    assert.equal(afterH6.blockClearedAtByAccountId?.['acc-1'], undefined)
+
+    // H2: switch-next (without --refresh) must reject acc-2 (5h=92% >= burst 90%), hop to acc-3, and return/persist live 18% (not stale 5%).
+    const sw = await runAgyQuotaCli(['switch-next', '--no-reset-check', '--json'], deps)
+    assert.equal(sw.exitCode, 0)
+    assert.equal(sw.payload.toAccount.id, 'acc-3', 'switch-next must reject acc-2 at 5h=92% under burst 90% threshold')
+    assert.equal(sw.payload.skipped.length, 1)
+    assert.equal(sw.payload.skipped[0].id, 'acc-2')
+    assert.equal(sw.payload.toAccount.gemini.fiveHourUsedPct, 18, 'switch-next must return live probed 18% even without --refresh')
+    const afterSw = JSON.parse(readFileSync(join(dataDir, 'storage.json'), 'utf8'))[STORAGE_CACHE_KEY]
+    assert.equal(afterSw.accounts['acc-3'].windows.find((w) => w.window === '5h').usedPct, 18)
+
+    // M1: reset-check must NOT be permanently blocked by a completed activeEpoch.
+    const newRss = `<rss><channel><item><title>New Gemini Reset</title><category>reset</category><guid>reset-new-m1</guid><pubDate>Tue, 29 Dec 2026 07:59:00 GMT</pubDate></item></channel></rss>`
+    const rc = await runAgyQuotaCli(['reset-check', '--json'], { ...deps, fetchFeed: async () => newRss })
+    assert.equal(rc.exitCode, 0)
+    assert.equal(rc.payload.applied, true, 'completed old activeEpoch must not block staging a new global reset')
+    assert.equal(rc.payload.deferredToActiveEpoch, false)
+    const afterM1 = JSON.parse(readFileSync(join(dataDir, 'storage.json'), 'utf8'))[STORAGE_CACHE_KEY]
+    assert.equal(afterM1.resetCoordinator.activeEpoch.guid, 'reset-new-m1')
+    assert.ok(afterM1.resetCoordinator.recentEpochs.some((e) => e.epochId === 'gr-completed-old'))
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true })
+  }
+})
+
+test('v1.8.2 H3/H4/H5/M2: syncRosterOnly handles simultaneous switch+92%, transient roster failure, post-reset protection, and same-timestamp error clear', async () => {
+  let nowMs = Date.parse('2026-12-29T08:00:00.000Z')
+  let activeId = 'acc-a'
+  let failRosterOnce = false
+  const futureReset = '2027-01-05T08:00:00.000Z'
+  const makeWin = (weeklyPct, fiveHourPct, extra = {}) => [
+    { ...makeGateWindow('gemini-weekly', 'Gemini', 'weekly', weeklyPct, futureReset), ...extra },
+    { ...makeGateWindow('gemini-5h', 'Gemini', '5h', fiveHourPct, '2026-12-29T12:00:00.000Z'), ...extra },
+    makeGateWindow('3p-weekly', 'Claude/GPT', 'weekly', 30, futureReset)
+  ]
+  const quotas = {
+    'acc-a': makeWin(10, 12),
+    'acc-b': makeWin(10, 92),
+    'acc-c': makeWin(10, 5)
+  }
+  const orca = createFakeOrca({
+    autoSwitchEnabled: true,
+    autoSwitchMode: 'burst',
+    autoSwitchStrategy: 'gemini',
+    burstFiveHourThresholdPercent: 90,
+    globalResetFeedEnabled: false
+  })
+  const ctrl = createAgyQuotaController(orca, {
+    now: () => nowMs,
+    setInterval: () => ({ unref() {} }),
+    clearInterval: () => {},
+    batchStaggerMs: 0,
+    listPairedServers: () => [],
+    fetchRoster: async () => {
+      if (failRosterOnce) {
+        failRosterOnce = false
+        throw new Error('transient roster failure')
+      }
+      return {
+        activeAccountId: activeId,
+        selectedAccountId: activeId,
+        accounts: [
+          { id: 'acc-a', label: 'a@example.com', email: 'a@example.com', subject: 'sa', active: activeId === 'acc-a' },
+          { id: 'acc-b', label: 'b@example.com', email: 'b@example.com', subject: 'sb', active: activeId === 'acc-b' },
+          { id: 'acc-c', label: 'c@example.com', email: 'c@example.com', subject: 'sc', active: activeId === 'acc-c' }
+        ]
+      }
+    },
+    fetchPausedAccountIds: async () => [],
+    fetchQuota: async () => ({ kind: 'ok', windows: quotas[activeId] }),
+    selectOrcaAccount: async (id) => {
+      activeId = id
+    },
+    loadLedger: () => new Map()
+  })
+
+  orca.storage.set(STORAGE_CACHE_KEY, {
+    version: 1,
+    accounts: {
+      'acc-b': { id: 'acc-b', email: 'b@example.com', windows: makeWin(10, 10), updatedAt: '2026-12-29T07:55:00.000Z', lastError: null },
+      'acc-c': { id: 'acc-c', email: 'c@example.com', windows: makeWin(10, 5), updatedAt: '2026-12-29T07:55:00.000Z', lastError: null }
+    },
+    extraAccounts: [],
+    credentialAccountIds: ['acc-a', 'acc-b', 'acc-c'],
+    accountMeta: {},
+    switchPoolDisabledIds: []
+  })
+  await ctrl.loadConfig()
+  await ctrl.hydrateFromCache()
+  await ctrl.refresh({ reason: 'startup' })
+  assert.equal(activeId, 'acc-a')
+
+  // H4: Transient roster failure must NOT swallow a newly written 92% reading on acc-a; next healthy syncRosterOnly must switch away.
+  nowMs = Date.parse('2026-12-29T08:02:00.000Z')
+  const diskH4 = structuredClone(orca.storage.get(STORAGE_CACHE_KEY))
+  diskH4.accounts['acc-a'].windows = makeWin(15, 92)
+  diskH4.accounts['acc-a'].updatedAt = new Date(nowMs).toISOString()
+  orca.storage.set(STORAGE_CACHE_KEY, diskH4)
+  failRosterOnce = true
+  await ctrl.syncRosterOnly()
+  assert.equal(activeId, 'acc-a', 'failed roster sync stays on acc-a')
+  await ctrl.syncRosterOnly()
+  assert.notEqual(activeId, 'acc-a', 'recovered syncRosterOnly must still process 92% and auto-switch away from acc-a')
+
+  // Reset back to acc-a healthy, then test H3: simultaneous external switch acc-a -> acc-b + fresh 92% on acc-b must immediately hot-switch to acc-c!
+  nowMs = Date.parse('2026-12-29T08:05:00.000Z')
+  activeId = 'acc-a'
+  await ctrl.refresh({ reason: 'manual' })
+  assert.equal(activeId, 'acc-a')
+
+  nowMs = Date.parse('2026-12-29T08:08:00.000Z')
+  activeId = 'acc-b'
+  const diskH3 = structuredClone(orca.storage.get(STORAGE_CACHE_KEY))
+  diskH3.accounts['acc-b'].windows = makeWin(12, 92)
+  diskH3.accounts['acc-b'].updatedAt = new Date(nowMs).toISOString()
+  diskH3.accounts['acc-c'].windows = makeWin(10, 5)
+  diskH3.accounts['acc-c'].updatedAt = new Date(nowMs).toISOString()
+  orca.storage.set(STORAGE_CACHE_KEY, diskH3)
+  await ctrl.syncRosterOnly()
+  assert.equal(activeId, 'acc-c', 'simultaneous external switch to acc-b with fresh 5h=92% must immediately hot-switch to acc-c')
+
+  // H5: Stale disk global reset snapshot (pubDate 08:07) must NOT zero out acc-c memory reading already refreshed at 08:08!
+  const diskH5 = structuredClone(orca.storage.get(STORAGE_CACHE_KEY))
+  diskH5.lastGlobalReset = {
+    guid: 'reset-h5',
+    pubDate: '2026-12-29T08:07:00.000Z',
+    title: 'Reset',
+    link: null,
+    scope: 'all',
+    appliedAt: '2026-12-29T08:07:05.000Z',
+    affectedCount: 1
+  }
+  diskH5.accounts['acc-c'].updatedAt = '2026-12-29T08:06:00.000Z'
+  diskH5.accounts['acc-c'].windows = makeWin(0, 0, { globalResetAt: '2026-12-29T08:07:00.000Z' })
+  orca.storage.set(STORAGE_CACHE_KEY, diskH5)
+  await ctrl.syncRosterOnly()
+  assert.equal(
+    ctrl.getPublicState().accounts.find((a) => a.id === 'acc-c').windows.find((w) => w.window === 'weekly').usedPct,
+    10,
+    'post-reset memory reading (08:08 >= 08:07) must not be zeroed out by older reset snapshot'
+  )
+
+  // M2: Same-timestamp error clear on disk via blockClearedAtByAccountId must clear memory lastError (without changing updatedAt).
+  nowMs = Date.parse('2026-12-29T08:10:00.000Z')
+  const diskM2Err = structuredClone(orca.storage.get(STORAGE_CACHE_KEY))
+  diskM2Err.accounts['acc-b'].updatedAt = '2026-12-29T08:08:00.000Z'
+  diskM2Err.accounts['acc-b'].lastError = { kind: 'signed_out', message: 'not signed in', checkedAt: '2026-12-29T08:09:00.000Z' }
+  orca.storage.set(STORAGE_CACHE_KEY, diskM2Err)
+  await ctrl.syncRosterOnly()
+  assert.equal(ctrl.getPublicState().accounts.find((a) => a.id === 'acc-b').lastError?.kind, 'signed_out')
+
+  const diskM2Clr = structuredClone(orca.storage.get(STORAGE_CACHE_KEY))
+  diskM2Clr.accounts['acc-b'].lastError = null
+  diskM2Clr.blockClearedAtByAccountId = { ...(diskM2Clr.blockClearedAtByAccountId ?? {}), 'acc-b': '2026-12-29T08:10:00.000Z' }
+  orca.storage.set(STORAGE_CACHE_KEY, diskM2Clr)
+  await ctrl.syncRosterOnly()
+  assert.equal(
+    ctrl.getPublicState().accounts.find((a) => a.id === 'acc-b').lastError,
+    null,
+    'same-timestamp disk error clear with newer blockClearedAtByAccountId must clear memory lastError'
   )
   ctrl.dispose()
 })

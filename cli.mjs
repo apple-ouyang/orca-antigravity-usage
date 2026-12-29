@@ -11,9 +11,9 @@ import {
   DEFAULT_BURST_POLL_INTERVAL_MINUTES,
   DEFAULT_BURST_WEEKLY_THRESHOLD_PERCENT,
   DEFAULT_GLOBAL_RESET_FEED_URL,
+  accountExpiryBounds,
   applyGlobalGeminiResetToCache,
   computeGeminiUsageSummary,
-  computeStrategyUsageSummary,
   createGlobalResetEpoch,
   evaluateWindowThresholds,
   fetchResetFeedText,
@@ -35,11 +35,12 @@ import {
   mergeAccountsWithCache,
   isAuthUnusable,
   readAgyQuota,
+  resolveAccountMetaFields,
   sanitizeStoredCache
 } from './index.mjs'
 import { readOrcaPausedAntigravityIds } from './orca-host-state.mjs'
 import { loadSubscriptionLedger } from './subscriptions.mjs'
-import { isAccountBlockingError, isTosDisabled } from './tos-disabled.mjs'
+import { isAccountBlockingError, isTosDisabled, requiresProbeToClearBlock } from './tos-disabled.mjs'
 
 export const PLUGIN_KEY = 'apple-ouyang.antigravity-usage'
 
@@ -81,6 +82,31 @@ async function writeJsonAtomic(filePath, payload) {
   const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}`
   await writeFile(tmpPath, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600 })
   await rename(tmpPath, filePath)
+}
+
+/**
+ * Re-read the latest storage.json right before writing so concurrent worker writes
+ * (mode changes, resetCoordinator, weeklyWakeupState, other accounts, or unrelated top-level keys)
+ * are preserved instead of clobbered by a stale startup snapshot.
+ */
+async function patchStorageCacheAtomic(bundle, mutateFn) {
+  const latestRawStorage = (await readJsonFile(bundle.storagePath)) ?? {}
+  const baseStorage =
+    latestRawStorage && typeof latestRawStorage === 'object' && !Array.isArray(latestRawStorage)
+      ? { ...latestRawStorage }
+      : {}
+  const latestCache = sanitizeStoredCache(baseStorage[STORAGE_CACHE_KEY])
+  const outcome = await mutateFn(latestCache)
+  if (outcome === false) {
+    bundle.rawStorage = baseStorage
+    bundle.cache = latestCache
+    return { wrote: false, cache: latestCache }
+  }
+  const nextStorage = { ...baseStorage, [STORAGE_CACHE_KEY]: latestCache }
+  await writeJsonAtomic(bundle.storagePath, nextStorage)
+  bundle.rawStorage = nextStorage
+  bundle.cache = latestCache
+  return { wrote: true, cache: latestCache }
 }
 
 function sanitizeAccountForOutput(account, nowMs) {
@@ -319,35 +345,44 @@ async function fetchLiveActiveQuota(deps = {}, roster = null) {
   return { ...result, windows }
 }
 
-function updateCacheWithLiveReading(cache, roster, liveResult, nowMs) {
+function updateCacheWithLiveReading(cache, roster, liveResult, nowMs, ledger = null) {
   const activeId = roster.activeAccountId
   if (!activeId || inspectRosterDrift(roster).drifted) return false
   const prev = cache.accounts[activeId] ?? {}
+  const prevUpdatedMs = prev.updatedAt ? Date.parse(prev.updatedAt) : Number.NaN
+  if (Number.isFinite(prevUpdatedMs) && prevUpdatedMs > nowMs) {
+    return false
+  }
   const activeMeta = (roster.accounts ?? []).find((a) => a.id === activeId) ?? {}
   const nowIso = new Date(nowMs).toISOString()
   const email = activeMeta.email ?? prev.email ?? null
   const subject = activeMeta.subject ?? prev.subject ?? null
+  const label = activeMeta.label ?? prev.label ?? email ?? activeId
+  const metaFields = resolveAccountMetaFields({ id: activeId, label, email, subject }, cache, ledger)
+  const { nominalEndMs } = accountExpiryBounds({ ...activeMeta, ...metaFields })
   const identity = email ?? subject ?? prev.expiryProbe?.identity ?? null
+  const keepProbeRequiredBlock = requiresProbeToClearBlock(prev.lastError)
+  const nextLastError = keepProbeRequiredBlock ? { ...prev.lastError } : null
   const expiryProbe = identity
     ? {
         probedAt: nowIso,
-        nominalEndMs: prev.expiryProbe?.nominalEndMs ?? null,
-        status: 'alive',
+        nominalEndMs: nominalEndMs ?? null,
+        status: keepProbeRequiredBlock ? 'blocked' : 'alive',
         identity,
-        errorKind: null
+        errorKind: keepProbeRequiredBlock ? prev.lastError.kind || 'tos_disabled' : null
       }
     : prev.expiryProbe ?? null
   cache.accounts[activeId] = {
     id: activeId,
-    label: activeMeta.label ?? prev.label ?? activeMeta.email ?? activeId,
+    label,
     email,
     subject,
     windows: liveResult.windows,
     updatedAt: nowIso,
-    lastError: null,
+    lastError: nextLastError,
     expiryProbe
   }
-  if (prev.lastError) {
+  if (prev.lastError && !keepProbeRequiredBlock) {
     cache.blockClearedAtByAccountId = {
       ...(cache.blockClearedAtByAccountId ?? {}),
       [activeId]: nowIso
@@ -460,8 +495,9 @@ async function switchUntilLoginWorks({
   target,
   nowMs,
   maxUsedPct,
+  fiveHourMaxUsedPct,
+  weeklyMaxUsedPct,
   allowUnread,
-  refresh,
   requireGeminiQuota = false
 }) {
   const excluded = new Set()
@@ -470,7 +506,20 @@ async function switchUntilLoginWorks({
   let current = target
   let activeId = view.activeRow?.id ?? null
   const startedId = activeId
-  const thresholdPct = maxUsedPct ?? bundle.thresholdPct ?? DEFAULT_AUTO_SWITCH_THRESHOLD_PERCENT
+  const explicitMaxUsed = typeof maxUsedPct === 'number' && Number.isFinite(maxUsedPct)
+  const thresholdPct = explicitMaxUsed ? maxUsedPct : bundle.thresholdPct ?? DEFAULT_AUTO_SWITCH_THRESHOLD_PERCENT
+  const fiveHourThresholdPct =
+    typeof fiveHourMaxUsedPct === 'number' && Number.isFinite(fiveHourMaxUsedPct)
+      ? fiveHourMaxUsedPct
+      : explicitMaxUsed
+        ? thresholdPct
+        : bundle.modeState?.thresholds?.fiveHourPct ?? thresholdPct
+  const weeklyThresholdPct =
+    typeof weeklyMaxUsedPct === 'number' && Number.isFinite(weeklyMaxUsedPct)
+      ? weeklyMaxUsedPct
+      : explicitMaxUsed
+        ? thresholdPct
+        : bundle.modeState?.thresholds?.weeklyPct ?? thresholdPct
 
   for (let hop = 0; hop < 8 && current; hop += 1) {
     if (current.id !== activeId) {
@@ -489,15 +538,27 @@ async function switchUntilLoginWorks({
     const identityConfirmed = quotaReadingMatchesAccount(rosterAfter, current.id)
     if (probe.ok) {
       const activeStrategy = normalizeAutoSwitchStrategy(bundle.strategy)
-      const liveSummary = computeStrategyUsageSummary(probe.windows, activeStrategy, nowMs, false)
-      const quotaExhausted =
-        requireGeminiQuota && liveSummary.hasQuota && liveSummary.maxUsedPct >= thresholdPct
+      const liveEval = evaluateWindowThresholds(probe.windows, activeStrategy, {
+        fiveHourThresholdPct,
+        weeklyThresholdPct,
+        nowMs,
+        isCached: false
+      })
+      const quotaExhausted = requireGeminiQuota && liveEval.triggered
       let toAccount = sanitizeAccountForOutput({ ...current, active: true }, nowMs)
-      if ((refresh || quotaExhausted) && identityConfirmed) {
-        updateCacheWithLiveReading(bundle.cache, rosterAfter, { windows: probe.windows }, nowMs)
-        await writeJsonAtomic(bundle.storagePath, { ...bundle.rawStorage, [STORAGE_CACHE_KEY]: bundle.cache })
+      if (identityConfirmed) {
+        await patchStorageCacheAtomic(bundle, (latestCache) =>
+          updateCacheWithLiveReading(latestCache, rosterAfter, { windows: probe.windows }, nowMs, bundle.ledger)
+        )
+        const updatedEntry = bundle.cache.accounts?.[current.id] ?? null
         toAccount = sanitizeAccountForOutput(
-          { ...current, active: true, windows: probe.windows, updatedAt: new Date(nowMs).toISOString() },
+          {
+            ...current,
+            active: true,
+            windows: updatedEntry?.windows ?? probe.windows,
+            updatedAt: updatedEntry?.updatedAt ?? new Date(nowMs).toISOString(),
+            lastError: updatedEntry?.lastError ?? null
+          },
           nowMs
         )
       }
@@ -514,16 +575,23 @@ async function switchUntilLoginWorks({
         id: current.id,
         email: current.email ?? current.label ?? null,
         reason: activeStrategy === 'opus' ? 'opus_exhausted' : 'gemini_exhausted',
-        geminiUsedPct: liveSummary.maxUsedPct
+        geminiUsedPct: liveEval.triggerUsedPct
       })
       excluded.add(current.id)
-      const rows = buildAccountsView(bundle, null, { nowMs, maxUsedPct: thresholdPct, strategy: activeStrategy, allowUnread }).rows.map((row) => ({
+      const rows = buildAccountsView(bundle, null, {
+        nowMs,
+        maxUsedPct: explicitMaxUsed ? thresholdPct : undefined,
+        strategy: activeStrategy,
+        allowUnread
+      }).rows.map((row) => ({
         ...row,
         active: row.id === current.id
       }))
       const best = selectBestSwitchCandidate(rows, {
         nowMs,
         maxUsedPct: thresholdPct,
+        fiveHourMaxUsedPct: fiveHourThresholdPct,
+        weeklyMaxUsedPct: weeklyThresholdPct,
         strategy: activeStrategy,
         allowUnread,
         excludeAccountIds: [...excluded],
@@ -544,23 +612,32 @@ async function switchUntilLoginWorks({
     }
     const probeBlocking = isAuthUnusable(probe.error) || isTosDisabled(probe.error) || isAccountBlockingError(probe.error)
     if (probeBlocking && !confirmedOtherAccount(rosterAfter, current.id)) {
-      const prev = bundle.cache.accounts?.[current.id] ?? {}
       const errKind = isTosDisabled(probe.error)
         ? 'tos_disabled'
         : isAccountBlockingError(probe.error)
           ? probe.error?.kind || probe.error?.code || 'official_error'
           : 'signed_out'
-      bundle.cache.accounts[current.id] = {
-        ...prev,
-        id: current.id,
-        label: current.label ?? prev.label ?? current.email ?? current.id,
-        email: current.email ?? prev.email ?? null,
-        lastError: {
-          kind: errKind,
-          message: (probe.error instanceof Error ? probe.error.message : '登录失效').slice(0, 320)
+      const errMsg = (probe.error instanceof Error ? probe.error.message : '登录失效').slice(0, 320)
+      const checkedAt = new Date(nowMs).toISOString()
+      await patchStorageCacheAtomic(bundle, (latestCache) => {
+        const prev = latestCache.accounts?.[current.id] ?? {}
+        const prevUpdatedMs = prev.updatedAt ? Date.parse(prev.updatedAt) : Number.NaN
+        if (Number.isFinite(prevUpdatedMs) && prevUpdatedMs > nowMs) {
+          return false
         }
-      }
-      await writeJsonAtomic(bundle.storagePath, { ...bundle.rawStorage, [STORAGE_CACHE_KEY]: bundle.cache })
+        latestCache.accounts[current.id] = {
+          ...prev,
+          id: current.id,
+          label: current.label ?? prev.label ?? current.email ?? current.id,
+          email: current.email ?? prev.email ?? null,
+          lastError: {
+            kind: errKind,
+            message: errMsg,
+            checkedAt
+          }
+        }
+        return true
+      })
     }
     if (!probeBlocking) {
       return {
@@ -574,15 +651,19 @@ async function switchUntilLoginWorks({
     }
     skipped.push({ id: current.id, email: current.email ?? current.label ?? null })
     excluded.add(current.id)
-    const rows = buildAccountsView(bundle, null, { nowMs, maxUsedPct: thresholdPct, allowUnread }).rows.map((row) => ({
+    const rows = buildAccountsView(bundle, null, {
+      nowMs,
+      maxUsedPct: explicitMaxUsed ? thresholdPct : undefined,
+      allowUnread
+    }).rows.map((row) => ({
       ...row,
       active: row.id === current.id
     }))
     const best = selectBestSwitchCandidate(rows, {
       nowMs,
       maxUsedPct: thresholdPct,
-      fiveHourMaxUsedPct: maxUsedPct !== undefined ? thresholdPct : bundle.modeState?.thresholds?.fiveHourPct ?? thresholdPct,
-      weeklyMaxUsedPct: maxUsedPct !== undefined ? thresholdPct : bundle.modeState?.thresholds?.weeklyPct ?? thresholdPct,
+      fiveHourMaxUsedPct: fiveHourThresholdPct,
+      weeklyMaxUsedPct: weeklyThresholdPct,
       strategy: bundle.strategy,
       allowUnread,
       excludeAccountIds: [...excluded],
@@ -611,7 +692,19 @@ async function switchUntilLoginWorks({
   }
 }
 
-function maybeStageExternalResetInCli(bundle, latest, { nowMs, force = false } = {}) {
+function isEpochUnfinished(epoch) {
+  if (!epoch || typeof epoch !== 'object') {
+    return false
+  }
+  if (!epoch.firstPassDoneAt) {
+    return true
+  }
+  return Object.values(epoch.accounts ?? {}).some(
+    (entry) => entry && (entry.state === 'pending' || entry.state === 'propagation_recheck')
+  )
+}
+
+function maybeStageExternalResetInCli(bundle, latest, { nowMs, force = false, targetCache = null } = {}) {
   if (!latest) {
     return {
       applied: false,
@@ -632,10 +725,12 @@ function maybeStageExternalResetInCli(bundle, latest, { nowMs, force = false } =
       event: latest
     }
   }
-  const existingCoordinator = bundle.cache.resetCoordinator ?? null
-  const hasActiveEpoch = Boolean(existingCoordinator?.activeEpoch)
+  const cacheObj = targetCache ?? bundle.cache
+  const existingCoordinator = cacheObj.resetCoordinator ?? null
+  const existingActiveEpoch = existingCoordinator?.activeEpoch ?? null
+  const hasActiveEpoch = isEpochUnfinished(existingActiveEpoch)
   const epochCandidates = [
-    ...(existingCoordinator?.activeEpoch ? [existingCoordinator.activeEpoch] : []),
+    ...(existingActiveEpoch ? [existingActiveEpoch] : []),
     ...(Array.isArray(existingCoordinator?.recentEpochs) ? existingCoordinator.recentEpochs : [])
   ]
   const matchedEpoch = epochCandidates.length > 0 ? matchExternalResetToEpoch(epochCandidates, latest) : null
@@ -649,14 +744,19 @@ function maybeStageExternalResetInCli(bundle, latest, { nowMs, force = false } =
       event: latest
     }
   }
-  const preRows = buildAccountsView(bundle, null, { nowMs }).rows
-  const applied = applyGlobalGeminiResetToCache(bundle.cache, latest, preRows, { nowMs, force })
+  const viewBundle = cacheObj === bundle.cache ? bundle : { ...bundle, cache: cacheObj }
+  const preRows = buildAccountsView(viewBundle, null, { nowMs }).rows
+  const applied = applyGlobalGeminiResetToCache(cacheObj, latest, preRows, { nowMs, force })
   if (applied.applied) {
     const baseCoordinator = existingCoordinator ?? {
       activeEpoch: null,
       recentEpochs: [],
       confirmState: { negativeRetryByAccountId: {} },
       feedStates: {}
+    }
+    const nextRecent = Array.isArray(baseCoordinator.recentEpochs) ? [...baseCoordinator.recentEpochs] : []
+    if (existingActiveEpoch && !nextRecent.some((e) => e.epochId === existingActiveEpoch.epochId)) {
+      nextRecent.unshift({ ...existingActiveEpoch, accounts: {} })
     }
     const epoch = createGlobalResetEpoch({
       source: 'external',
@@ -665,8 +765,9 @@ function maybeStageExternalResetInCli(bundle, latest, { nowMs, force = false } =
       nowMs,
       pausedAccountIds: bundle.pausedAccountIds
     })
-    bundle.cache.resetCoordinator = {
+    cacheObj.resetCoordinator = {
       ...baseCoordinator,
+      recentEpochs: nextRecent.slice(0, 8),
       activeEpoch: epoch
     }
   }
@@ -740,20 +841,23 @@ export async function runAgyQuotaCli(argv, deps = {}) {
     }
     const previousMode = bundle.modeState.mode
     const nextMode = normalizeAutoSwitchMode(normalizedInput)
-    if (nextMode === 'burst' && previousMode !== 'burst') {
-      bundle.cache.preBurstAutoSwitchPanelOverride = bundle.cache.autoSwitchPanelOverride
-      bundle.cache.autoSwitchPanelOverride = true
-    } else if (nextMode === 'normal' && previousMode === 'burst') {
-      bundle.cache.autoSwitchPanelOverride = bundle.cache.preBurstAutoSwitchPanelOverride ?? null
-      bundle.cache.preBurstAutoSwitchPanelOverride = null
-    }
-    bundle.cache.autoSwitchModeOverride = nextMode
-    bundle.cache.manualSelectedAccountId = null
-    bundle.cache.manualSelectedAt = null
-    bundle.cache.manualSelectedBaselineDueAt = null
-    await writeJsonAtomic(bundle.storagePath, { ...bundle.rawStorage, [STORAGE_CACHE_KEY]: bundle.cache })
+    await patchStorageCacheAtomic(bundle, (latestCache) => {
+      const latestPrevMode = resolveModeState(bundle.rawSettings, latestCache).mode
+      if (nextMode === 'burst' && latestPrevMode !== 'burst') {
+        latestCache.preBurstAutoSwitchPanelOverride = latestCache.autoSwitchPanelOverride
+        latestCache.autoSwitchPanelOverride = true
+      } else if (nextMode === 'normal' && latestPrevMode === 'burst') {
+        latestCache.autoSwitchPanelOverride = latestCache.preBurstAutoSwitchPanelOverride ?? null
+        latestCache.preBurstAutoSwitchPanelOverride = null
+      }
+      latestCache.autoSwitchModeOverride = nextMode
+      latestCache.manualSelectedAccountId = null
+      latestCache.manualSelectedAt = null
+      latestCache.manualSelectedBaselineDueAt = null
+      return true
+    })
     // Do NOT call `orca plugin restart` here: Orca stops the worker and leaves it idle until the next event.
-    // The running worker reads storage.json every 30s inside syncRosterOnly() and applies mode changes live.
+    // The running worker reads storage.json every 30s inside syncRosterOnly() and merges changes live.
     const ms = resolveModeState(bundle.rawSettings, bundle.cache)
     const payload = {
       ok: true,
@@ -784,8 +888,9 @@ export async function runAgyQuotaCli(argv, deps = {}) {
     let liveResult = null
     if (flags.live === true) {
       liveResult = await fetchLiveActiveQuota(customDeps, bundle.roster)
-      updateCacheWithLiveReading(bundle.cache, bundle.roster, liveResult, nowMs)
-      await writeJsonAtomic(bundle.storagePath, { ...bundle.rawStorage, [STORAGE_CACHE_KEY]: bundle.cache })
+      await patchStorageCacheAtomic(bundle, (latestCache) =>
+        updateCacheWithLiveReading(latestCache, bundle.roster, liveResult, nowMs, bundle.ledger)
+      )
       // Never kill/idle the running Orca plugin worker here; syncRosterOnly() merges storage.json live.
     }
     const view = buildAccountsView(bundle, liveResult?.windows ?? null, {
@@ -849,9 +954,10 @@ export async function runAgyQuotaCli(argv, deps = {}) {
 
   if (command === 'refresh') {
     const liveResult = await fetchLiveActiveQuota(customDeps, bundle.roster)
-    updateCacheWithLiveReading(bundle.cache, bundle.roster, liveResult, nowMs)
-    await writeJsonAtomic(bundle.storagePath, { ...bundle.rawStorage, [STORAGE_CACHE_KEY]: bundle.cache })
-    // Never stop/idle the running Orca plugin worker; syncRosterOnly() merges storage.json live within <=30s.
+    await patchStorageCacheAtomic(bundle, (latestCache) =>
+      updateCacheWithLiveReading(latestCache, bundle.roster, liveResult, nowMs, bundle.ledger)
+    )
+    // Never stop/idle the running Orca plugin worker; syncRosterOnly() merges storage.json live.
     const view = buildAccountsView(bundle, liveResult.windows, { nowMs, maxUsedPct })
     const payload = {
       ok: true,
@@ -876,9 +982,18 @@ export async function runAgyQuotaCli(argv, deps = {}) {
   if (command === 'reset-check') {
     const feedXml = await (customDeps.fetchFeed ?? fetchResetFeedText)(bundle.feedUrl)
     const latest = latestResetEventFromRss(feedXml)
-    const applied = maybeStageExternalResetInCli(bundle, latest, { nowMs, force: flags.force === true })
-    if (applied.applied && flags['dry-run'] !== true) {
-      await writeJsonAtomic(bundle.storagePath, { ...bundle.rawStorage, [STORAGE_CACHE_KEY]: bundle.cache })
+    let applied
+    if (flags['dry-run'] === true) {
+      applied = maybeStageExternalResetInCli(bundle, latest, { nowMs, force: flags.force === true })
+    } else {
+      await patchStorageCacheAtomic(bundle, (latestCache) => {
+        applied = maybeStageExternalResetInCli(bundle, latest, {
+          nowMs,
+          force: flags.force === true,
+          targetCache: latestCache
+        })
+        return applied.applied === true
+      })
       // Never stop/idle the running Orca plugin worker; syncRosterOnly() adopts staged epochs live.
     }
     const view = buildAccountsView(bundle, null, { nowMs, maxUsedPct, allowUnread: flags['allow-unread'] === true })
@@ -919,11 +1034,18 @@ export async function runAgyQuotaCli(argv, deps = {}) {
       try {
         const feedXml = await (customDeps.fetchFeed ?? fetchResetFeedText)(bundle.feedUrl)
         const latest = latestResetEventFromRss(feedXml)
-        const res = maybeStageExternalResetInCli(bundle, latest, { nowMs, force: false })
-        if (res.applied) {
+        let res = null
+        await patchStorageCacheAtomic(bundle, (latestCache) => {
+          res = maybeStageExternalResetInCli(bundle, latest, {
+            nowMs,
+            force: false,
+            targetCache: latestCache
+          })
+          return res.applied === true
+        })
+        if (res?.applied) {
           resetApplied = true
           resetAffected = res.affectedAccountIds
-          await writeJsonAtomic(bundle.storagePath, { ...bundle.rawStorage, [STORAGE_CACHE_KEY]: bundle.cache })
         }
       } catch {
         // Global RSS check is best-effort during switch-next.
@@ -987,9 +1109,10 @@ export async function runAgyQuotaCli(argv, deps = {}) {
       view,
       target,
       nowMs,
-      maxUsedPct: maxUsedPct ?? view.thresholdPct,
+      maxUsedPct,
+      fiveHourMaxUsedPct: maxUsedPct !== undefined ? maxUsedPct : view.fiveHourMaxUsedPct,
+      weeklyMaxUsedPct: maxUsedPct !== undefined ? maxUsedPct : view.weeklyMaxUsedPct,
       allowUnread: flags['allow-unread'] === true,
-      refresh: flags.refresh === true,
       requireGeminiQuota: command === 'switch-next'
     })
 
