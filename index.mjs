@@ -1987,7 +1987,6 @@ export function createAgyQuotaController(orca, options = {}) {
       const prevMode = effectiveAutoSwitchMode()
       const prevEnabled = effectiveAutoSwitchEnabled()
       const modeFields = ['autoSwitchModeOverride', 'autoSwitchPanelOverride', 'preBurstAutoSwitchPanelOverride']
-      const baselineMode = baseline ?? null
       let modeMutatedFromDisk = false
       for (const field of modeFields) {
         if (dirtyModeFields.has(field)) {
@@ -1995,10 +1994,9 @@ export function createAgyQuotaController(orca, options = {}) {
         }
         const diskVal = disk[field]
         const memVal = cache[field]
-        const changedExternally = baselineMode
-          ? diskVal !== baselineMode[field]
-          : syncedDiskModeSig === null || diskModeSig !== syncedDiskModeSig
-        if (diskVal !== memVal && changedExternally) {
+        // Any mode field not locally dirtied treats disk as authoritative external truth
+        // (eliminating stale-baseline mode rollbacks after read/write failures or startup).
+        if (diskVal !== memVal) {
           cache[field] = diskVal
           modeMutatedFromDisk = true
         }
@@ -2163,6 +2161,9 @@ export function createAgyQuotaController(orca, options = {}) {
         cache.lastGlobalReset = { ...disk.lastGlobalReset }
         result.externalCacheChanged = true
         for (const [accountId, diskEntry] of Object.entries(disk.accounts ?? {})) {
+          if (recentlyPrunedAccountIds.has(accountId)) {
+            continue
+          }
           const diskResetMarked =
             Array.isArray(diskEntry.windows) &&
             diskEntry.windows.some((w) => w.globalResetAt === disk.lastGlobalReset.pubDate)
@@ -2261,7 +2262,7 @@ export function createAgyQuotaController(orca, options = {}) {
             continue
           }
           if (cache.accounts[id]?.lastError == null) {
-            await persistCache({ skipDiskMerge: true })
+            await persistCache()
             break
           }
         }
@@ -2279,7 +2280,11 @@ export function createAgyQuotaController(orca, options = {}) {
         return await withStorageLock(storageLockPath, async () => {
           const capturedModeGen = localModeMutationGen
           if (opts.skipDiskMerge !== true && cacheLoaded) {
-            const stored = await hostCallSafe('storage.get', { key: STORAGE_CACHE_KEY })
+            // Do not swallow storage.get failures: abort write rather than overwriting unknown newer disk state.
+            const stored = await orca.host.call('storage.get', { key: STORAGE_CACHE_KEY })
+            if (stored && typeof stored === 'object' && stored.ok === false) {
+              throw new Error(stored.error || 'storage.get returned ok=false')
+            }
             if (stored && stored.value) {
               const merged = mergeDiskCacheIntoMemory(stored.value, {
                 allowModeSync: true,
@@ -2554,8 +2559,17 @@ export function createAgyQuotaController(orca, options = {}) {
   }
 
   async function loadCredential(accountId) {
-    const response = await hostCallSafe('secrets.get', { key: secretKeyForAccount(accountId) })
-    const value = response && typeof response.value === 'string' && response.value.length > 0 ? response.value : null
+    let response = null
+    try {
+      response = await orca.host.call('secrets.get', { key: secretKeyForAccount(accountId) })
+    } catch {
+      // Transient secrets store error: do NOT strip credentialAccountIds (would falsely mark no-credential).
+      return null
+    }
+    if (!response || response.ok === false) {
+      return null
+    }
+    const value = typeof response.value === 'string' && response.value.length > 0 ? response.value : null
     if (!value && cache.credentialAccountIds.includes(accountId)) {
       cache.credentialAccountIds = cache.credentialAccountIds.filter((id) => id !== accountId)
       await persistCache()
@@ -2580,8 +2594,9 @@ export function createAgyQuotaController(orca, options = {}) {
     }
     const thresholds = effectiveSwitchThresholds()
     const rosterActiveId = (lastRoster.accounts ?? []).find((account) => account.active)?.id ?? null
-    const stateBelongsToRosterActive =
-      !rosterActiveId || !state.activeAccountId || state.activeAccountId === rosterActiveId
+    const stateBelongsToRosterActive = rosterActiveId
+      ? !state.activeAccountId || state.activeAccountId === rosterActiveId
+      : !state.activeAccountId || state.activeAccountId === 'current'
     const accounts = mergeAccountsWithCache(lastRoster, stateBelongsToRosterActive ? state.windows : null, {
       cache,
       ledger,
@@ -4031,7 +4046,24 @@ export function createAgyQuotaController(orca, options = {}) {
       }
       let windows = []
 
-      if (driftBefore.drifted) {
+      if (!rosterBeforeLive && hasSavedOrcaAccounts) {
+        const sandbox = await tryRefreshActiveInSandbox(active)
+        if (disposed) {
+          return getPublicState()
+        }
+        if (sandbox && sandbox.windows.length > 0) {
+          windows = sandbox.windows
+          activeIdentityVerified = Boolean(
+            active.id !== 'current' && (normalizeEmail(active.email) || normalizeSubject(active.subject))
+          )
+          orca.log(`[agy-usage-status] roster unavailable; refreshed last active account via sandbox (${active.id.slice(0, 8)})`)
+        } else {
+          throw makeSafeError(
+            'roster_load_failed',
+            'Orca 账号名单暂不可用，已跳过本机原生额度读取以防串号。'
+          )
+        }
+      } else if (driftBefore.drifted) {
         const sandbox = await tryRefreshActiveInSandbox(active)
         if (disposed) {
           return getPublicState()
@@ -4103,7 +4135,25 @@ export function createAgyQuotaController(orca, options = {}) {
           if (disposed) {
             return getPublicState()
           }
-          if (rosterAfter) {
+          if (!rosterAfter) {
+            nativeVerified = false
+            const sandbox = await tryRefreshActiveInSandbox(active)
+            if (disposed) {
+              return getPublicState()
+            }
+            if (sandbox && sandbox.windows.length > 0) {
+              windows = sandbox.windows
+              activeIdentityVerified = Boolean(
+                active.id !== 'current' && (normalizeEmail(active.email) || normalizeSubject(active.subject))
+              )
+              orca.log(`[agy-usage-status] post-fetch roster unavailable; refreshed active via sandbox (${active.id.slice(0, 8)})`)
+            } else {
+              throw makeSafeError(
+                'roster_load_failed',
+                '刷新后无法确认 Orca 当前账号，已放弃本次原生读数以防串号。'
+              )
+            }
+          } else if (rosterAfter) {
             const driftAfter = inspectRosterDrift(rosterAfter)
             const nativeChangedMidFetch =
               driftAfter.drifted ||
@@ -5817,6 +5867,23 @@ export function createAgyQuotaController(orca, options = {}) {
     const filterSet = Array.isArray(onlyAccountIds) ? new Set(onlyAccountIds) : null
     const allAccounts = rebuildAccounts()
     const accountById = new Map(allAccounts.map((a) => [a.id, a]))
+    if (lastRoster?.rosterLoaded !== false && (lastRoster.accounts ?? []).length > 0) {
+      let prunedOrphans = false
+      for (const [id, entry] of Object.entries(epoch.accounts)) {
+        if (!entry || accountById.has(id)) {
+          continue
+        }
+        if (entry.state === 'pending' || entry.state === 'propagation_recheck') {
+          entry.state = 'skipped_deleted'
+          entry.nextRetryAt = null
+          entry.note = 'account_deleted'
+          prunedOrphans = true
+        }
+      }
+      if (prunedOrphans) {
+        await persistCache()
+      }
+    }
     const toProcess = Object.entries(epoch.accounts)
       .filter(([id, entry]) => {
         if (!entry) return false

@@ -64,12 +64,25 @@ async function tryReapStaleLock(lockDir, nowMs, staleMs) {
   } catch {
     owner = null
   }
-  const acquiredAt = typeof owner?.acquiredAt === 'number' && Number.isFinite(owner.acquiredAt) ? owner.acquiredAt : null
-  const ageMs = acquiredAt !== null ? Math.max(0, nowMs - acquiredAt) : dirAgeMs
-  const deadOwner = owner && typeof owner.pid === 'number' && !isPidAlive(owner.pid) && dirAgeMs >= 500
-  const expired = ageMs >= staleMs
-  if (!deadOwner && !expired) {
-    return false
+  const hasOwnerPid = owner && typeof owner.pid === 'number' && Number.isInteger(owner.pid) && owner.pid > 0
+  if (hasOwnerPid) {
+    if (isPidAlive(owner.pid)) {
+      // Never steal a lock while the recorded holder PID is still alive, unless an extreme
+      // hard ceiling (120s) is exceeded (e.g. wedged process).
+      const acquiredAt = typeof owner.acquiredAt === 'number' && Number.isFinite(owner.acquiredAt) ? owner.acquiredAt : null
+      const ageMs = acquiredAt !== null ? Math.max(0, nowMs - acquiredAt) : dirAgeMs
+      if (ageMs < Math.max(staleMs * 8, 120_000)) {
+        return false
+      }
+    } else if (dirAgeMs < 500) {
+      return false
+    }
+  } else {
+    // No owner.json yet: give the creator at least 3s (or staleMs) to finish writing owner.json
+    // after mkdir() before considering it an orphaned directory.
+    if (dirAgeMs < Math.min(staleMs, 3_000)) {
+      return false
+    }
   }
   const trashDir = `${lockDir}.stale.${process.pid}.${randomUUID()}`
   try {

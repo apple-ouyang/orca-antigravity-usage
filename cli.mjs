@@ -171,16 +171,18 @@ function resolveModeState(rawSettings, cache) {
   }
 }
 
-async function loadStateBundle(deps = {}) {
+async function loadStateBundle(deps = {}, options = {}) {
   const dataDir = resolvePluginDataDir(deps)
   const settingsPath = join(dataDir, 'settings.json')
   const storagePath = join(dataDir, 'storage.json')
   const rawSettings = (await readJsonFile(settingsPath)) ?? {}
   const rawStorage = (await readJsonFile(storagePath)) ?? {}
   const cache = sanitizeStoredCache(rawStorage?.[STORAGE_CACHE_KEY])
-  const roster = deps.listRoster
-    ? await deps.listRoster()
-    : await listAntigravityAccounts({ runOrca: deps.runOrca })
+  const roster = options.skipRoster === true
+    ? { accounts: [], activeAccountId: null, selectedAccountId: null, currentAccount: null, rosterLoaded: true, rosterError: null }
+    : deps.listRoster
+      ? await deps.listRoster()
+      : await listAntigravityAccounts({ runOrca: deps.runOrca })
 
   const csvPath =
     typeof rawSettings.subscriptionCsvPath === 'string' && rawSettings.subscriptionCsvPath.trim()
@@ -303,10 +305,17 @@ async function fetchLiveActiveQuota(deps = {}, roster = null) {
     err.code = 'no_quota'
     throw err
   }
-  if (roster) {
+  if (roster && roster.rosterLoaded !== false && Array.isArray(roster.accounts) && roster.accounts.length > 0) {
     const rosterAfter = deps.listRoster
       ? await deps.listRoster()
       : await listAntigravityAccounts({ runOrca: deps.runOrca })
+    if (!rosterAfter || rosterAfter.rosterLoaded === false) {
+      const err = new Error(
+        'Failed to confirm active Antigravity account after live quota read; discarded reading to avoid cross-account mismatch.'
+      )
+      err.code = 'account_drift'
+      throw err
+    }
     const driftBefore = inspectRosterDrift(roster)
     const driftAfter = inspectRosterDrift(rosterAfter)
     if (
@@ -330,7 +339,11 @@ function updateCacheWithLiveReading(cache, roster, liveResult, nowMs, ledger = n
   if (!activeId || inspectRosterDrift(roster).drifted) return false
   const prev = cache.accounts[activeId] ?? {}
   const prevUpdatedMs = prev.updatedAt ? Date.parse(prev.updatedAt) : Number.NaN
-  if (Number.isFinite(prevUpdatedMs) && prevUpdatedMs > nowMs) {
+  if (
+    Number.isFinite(prevUpdatedMs) &&
+    (prevUpdatedMs > nowMs ||
+      (prevUpdatedMs === nowMs && Array.isArray(prev.windows) && prev.windows.length > 0))
+  ) {
     return false
   }
   const activeMeta = (roster.accounts ?? []).find((a) => a.id === activeId) ?? {}
@@ -478,7 +491,8 @@ async function switchUntilLoginWorks({
   fiveHourMaxUsedPct,
   weeklyMaxUsedPct,
   allowUnread,
-  requireGeminiQuota = false
+  requireGeminiQuota = false,
+  allowFallbackHop = requireGeminiQuota
 }) {
   const excluded = new Set()
   const skipped = []
@@ -528,7 +542,7 @@ async function switchUntilLoginWorks({
       const strategySummary = computeStrategyUsageSummary(probe.windows, activeStrategy, nowMs, false)
       const hasRequiredStrategyWindow =
         activeStrategy === 'opus'
-          ? strategySummary.hasWindow === true
+          ? strategySummary.hasQuota === true
           : computeGeminiUsageSummary(probe.windows, nowMs, false).hasGemini === true
       const quotaExhausted = requireGeminiQuota && liveEval.triggered
       const missingRequiredWindow = requireGeminiQuota && !hasRequiredStrategyWindow
@@ -563,14 +577,14 @@ async function switchUntilLoginWorks({
       const effectiveSummary = computeStrategyUsageSummary(effectiveWindows, activeStrategy, nowMs, false)
       const effectiveHasRequiredWindow =
         activeStrategy === 'opus'
-          ? effectiveSummary.hasWindow === true
+          ? effectiveSummary.hasQuota === true
           : computeGeminiUsageSummary(effectiveWindows, nowMs, false).hasGemini === true
       const effectiveExhausted = requireGeminiQuota && (quotaExhausted || effectiveEval.triggered)
       const effectiveMissingWindow = requireGeminiQuota && (missingRequiredWindow || !effectiveHasRequiredWindow)
       const effectiveBlocked = isAccountBlockingError(effectiveLastError) || isTosDisabled(effectiveLastError)
       if (landedOnOtherAccount || (requireGeminiQuota && !identityConfirmed)) {
         const mismatchReason = landedOnOtherAccount ? 'identity_mismatch' : 'identity_unverified'
-        if (!requireGeminiQuota) {
+        if (!allowFallbackHop) {
           return {
             usable: false,
             switched: current.id !== startedId,
@@ -590,7 +604,7 @@ async function switchUntilLoginWorks({
         })
       } else if (effectiveBlocked) {
         const blockReason = effectiveLastError?.kind || 'account_blocked'
-        if (!requireGeminiQuota) {
+        if (!allowFallbackHop) {
           return {
             usable: false,
             switched: current.id !== startedId,
@@ -615,16 +629,30 @@ async function switchUntilLoginWorks({
           toAccount
         }
       } else {
+        const failReason = effectiveMissingWindow
+          ? activeStrategy === 'opus'
+            ? 'missing_opus_window'
+            : 'missing_gemini_window'
+          : activeStrategy === 'opus'
+            ? 'opus_exhausted'
+            : 'gemini_exhausted'
+        if (!allowFallbackHop) {
+          return {
+            usable: false,
+            switched: current.id !== startedId,
+            skipped,
+            quotaAttributed: identityConfirmed,
+            toAccount,
+            error: failReason,
+            message: effectiveMissingWindow
+              ? 'Target account did not report required quota window'
+              : 'Target account quota is already exhausted'
+          }
+        }
         skipped.push({
           id: current.id,
           email: current.email ?? current.label ?? null,
-          reason: effectiveMissingWindow
-            ? activeStrategy === 'opus'
-              ? 'missing_opus_window'
-              : 'missing_gemini_window'
-            : activeStrategy === 'opus'
-              ? 'opus_exhausted'
-              : 'gemini_exhausted',
+          reason: failReason,
           geminiUsedPct: effectiveEval.triggered ? effectiveEval.triggerUsedPct : liveEval.triggerUsedPct
         })
       }
@@ -700,13 +728,19 @@ async function switchUntilLoginWorks({
         return true
       })
     }
-    if (!probeBlocking) {
+    if (!probeBlocking || !allowFallbackHop) {
       return {
         usable: false,
         switched: current.id !== startedId,
         skipped,
         toAccount: sanitizeAccountForOutput({ ...current, active: true }, nowMs),
-        error: probe.error?.kind || probe.error?.code || 'verify_failed',
+        error: probeBlocking
+          ? isTosDisabled(probe.error)
+            ? 'tos_disabled'
+            : isAccountBlockingError(probe.error)
+              ? probe.error?.kind || probe.error?.code || 'account_blocked'
+              : 'signed_out'
+          : probe.error?.kind || probe.error?.code || 'verify_failed',
         message: probe.error instanceof Error ? probe.error.message : 'Could not verify the Antigravity login'
       }
     }
@@ -795,10 +829,20 @@ function maybeStageExternalResetInCli(bundle, latest, { nowMs, force = false, ta
     ...(Array.isArray(existingCoordinator?.recentEpochs) ? existingCoordinator.recentEpochs : [])
   ]
   const matchedEpoch = epochCandidates.length > 0 ? matchExternalResetToEpoch(epochCandidates, latest) : null
-  if (hasActiveEpoch || matchedEpoch) {
+  const knownEventTimes = epochCandidates
+    .map((e) => Date.parse(e?.eventAt ?? e?.detectedAt ?? ''))
+    .filter((t) => Number.isFinite(t))
+  const latestKnownEventMs = knownEventTimes.length > 0 ? Math.max(...knownEventTimes) : Number.NaN
+  const candidateEventMs = Date.parse(latest.pubDate ?? '')
+  const olderThanKnownEpoch =
+    !force &&
+    Number.isFinite(latestKnownEventMs) &&
+    Number.isFinite(candidateEventMs) &&
+    candidateEventMs <= latestKnownEventMs
+  if (hasActiveEpoch || matchedEpoch || olderThanKnownEpoch) {
     return {
       applied: false,
-      stale: false,
+      stale: olderThanKnownEpoch,
       deferredToActiveEpoch: hasActiveEpoch,
       alreadyMatchedEpoch: Boolean(matchedEpoch),
       affectedAccountIds: [],
@@ -859,7 +903,7 @@ export async function runAgyQuotaCli(argv, deps = {}) {
     }
   }
 
-  const bundle = await loadStateBundle(customDeps)
+  const bundle = await loadStateBundle(customDeps, { skipRoster: command === 'mode' })
 
   if (command === 'mode') {
     const sub = args[0]?.trim().toLowerCase() ?? 'status'
@@ -1180,7 +1224,8 @@ export async function runAgyQuotaCli(argv, deps = {}) {
       fiveHourMaxUsedPct: maxUsedPct !== undefined ? maxUsedPct : view.fiveHourMaxUsedPct,
       weeklyMaxUsedPct: maxUsedPct !== undefined ? maxUsedPct : view.weeklyMaxUsedPct,
       allowUnread: flags['allow-unread'] === true,
-      requireGeminiQuota: command === 'switch-next'
+      requireGeminiQuota: command === 'switch-next' || flags['require-quota'] === true,
+      allowFallbackHop: command === 'switch-next'
     })
 
     // Never stop/idle the running Orca plugin worker; syncRosterOnly() detects the roster/storage change live.
