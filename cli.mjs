@@ -1,7 +1,6 @@
 #!/usr/bin/env node
-import { execFile } from 'node:child_process'
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
-import { homedir, tmpdir } from 'node:os'
+import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { selectOrcaAntigravityAccount } from './credentials.mjs'
@@ -82,31 +81,6 @@ async function writeJsonAtomic(filePath, payload) {
   const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}`
   await writeFile(tmpPath, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600 })
   await rename(tmpPath, filePath)
-}
-
-function resolveOrcaBin(env = process.env) {
-  return env?.ORCA_CLI_COMMAND || 'orca'
-}
-
-function defaultRestartPlugin(options = {}) {
-  const exec = options.exec ?? execFile
-  const env = options.env ?? process.env
-  return new Promise((resolve) => {
-    exec(
-      resolveOrcaBin(env),
-      ['plugin', 'restart', PLUGIN_KEY, '--json'],
-      {
-        timeout: 8_000,
-        maxBuffer: 128 * 1024,
-        cwd: tmpdir(),
-        env,
-        windowsHide: true
-      },
-      (error) => {
-        resolve(!error)
-      }
-    )
-  })
 }
 
 function sanitizeAccountForOutput(account, nowMs) {
@@ -351,15 +325,27 @@ function updateCacheWithLiveReading(cache, roster, liveResult, nowMs) {
   const prev = cache.accounts[activeId] ?? {}
   const activeMeta = (roster.accounts ?? []).find((a) => a.id === activeId) ?? {}
   const nowIso = new Date(nowMs).toISOString()
+  const email = activeMeta.email ?? prev.email ?? null
+  const subject = activeMeta.subject ?? prev.subject ?? null
+  const identity = email ?? subject ?? prev.expiryProbe?.identity ?? null
+  const expiryProbe = identity
+    ? {
+        probedAt: nowIso,
+        nominalEndMs: prev.expiryProbe?.nominalEndMs ?? null,
+        status: 'alive',
+        identity,
+        errorKind: null
+      }
+    : prev.expiryProbe ?? null
   cache.accounts[activeId] = {
     id: activeId,
     label: activeMeta.label ?? prev.label ?? activeMeta.email ?? activeId,
-    email: activeMeta.email ?? prev.email ?? null,
-    subject: activeMeta.subject ?? prev.subject ?? null,
+    email,
+    subject,
     windows: liveResult.windows,
     updatedAt: nowIso,
     lastError: null,
-    expiryProbe: prev.expiryProbe ?? null
+    expiryProbe
   }
   if (prev.lastError) {
     cache.blockClearedAtByAccountId = {
@@ -800,7 +786,7 @@ export async function runAgyQuotaCli(argv, deps = {}) {
       liveResult = await fetchLiveActiveQuota(customDeps, bundle.roster)
       updateCacheWithLiveReading(bundle.cache, bundle.roster, liveResult, nowMs)
       await writeJsonAtomic(bundle.storagePath, { ...bundle.rawStorage, [STORAGE_CACHE_KEY]: bundle.cache })
-      await (customDeps.restartPlugin ?? defaultRestartPlugin)(customDeps)
+      // Never kill/idle the running Orca plugin worker here; syncRosterOnly() merges storage.json live.
     }
     const view = buildAccountsView(bundle, liveResult?.windows ?? null, {
       nowMs,
@@ -865,12 +851,13 @@ export async function runAgyQuotaCli(argv, deps = {}) {
     const liveResult = await fetchLiveActiveQuota(customDeps, bundle.roster)
     updateCacheWithLiveReading(bundle.cache, bundle.roster, liveResult, nowMs)
     await writeJsonAtomic(bundle.storagePath, { ...bundle.rawStorage, [STORAGE_CACHE_KEY]: bundle.cache })
-    const restarted = await (customDeps.restartPlugin ?? defaultRestartPlugin)(customDeps)
+    // Never stop/idle the running Orca plugin worker; syncRosterOnly() merges storage.json live within <=30s.
     const view = buildAccountsView(bundle, liveResult.windows, { nowMs, maxUsedPct })
     const payload = {
       ok: true,
       command: 'refresh',
-      restartedPlugin: restarted,
+      syncedVia: 'live_storage_watch',
+      restartedPlugin: false,
       activeAccount: sanitizeAccountForOutput(view.activeRow, nowMs),
       recommendedSwitch: view.best.candidate
         ? {
@@ -890,10 +877,9 @@ export async function runAgyQuotaCli(argv, deps = {}) {
     const feedXml = await (customDeps.fetchFeed ?? fetchResetFeedText)(bundle.feedUrl)
     const latest = latestResetEventFromRss(feedXml)
     const applied = maybeStageExternalResetInCli(bundle, latest, { nowMs, force: flags.force === true })
-    let restarted = false
     if (applied.applied && flags['dry-run'] !== true) {
       await writeJsonAtomic(bundle.storagePath, { ...bundle.rawStorage, [STORAGE_CACHE_KEY]: bundle.cache })
-      restarted = await (customDeps.restartPlugin ?? defaultRestartPlugin)(customDeps)
+      // Never stop/idle the running Orca plugin worker; syncRosterOnly() adopts staged epochs live.
     }
     const view = buildAccountsView(bundle, null, { nowMs, maxUsedPct, allowUnread: flags['allow-unread'] === true })
     const payload = {
@@ -906,7 +892,8 @@ export async function runAgyQuotaCli(argv, deps = {}) {
       event: latest,
       deferredToActiveEpoch: applied.deferredToActiveEpoch,
       alreadyMatchedEpoch: applied.alreadyMatchedEpoch,
-      restartedPlugin: restarted,
+      syncedVia: 'live_storage_watch',
+      restartedPlugin: false,
       activeAccount: sanitizeAccountForOutput(view.activeRow, nowMs),
       recommendedSwitch: view.best.candidate
         ? {
@@ -1006,7 +993,7 @@ export async function runAgyQuotaCli(argv, deps = {}) {
       requireGeminiQuota: command === 'switch-next'
     })
 
-    const restarted = await (customDeps.restartPlugin ?? defaultRestartPlugin)(customDeps)
+    // Never stop/idle the running Orca plugin worker; syncRosterOnly() detects the roster/storage change live.
     const payload = {
       ok: landed.usable,
       command,
@@ -1016,7 +1003,8 @@ export async function runAgyQuotaCli(argv, deps = {}) {
       skipped: landed.skipped,
       resetApplied,
       resetAffectedAccountIds: resetAffected,
-      restartedPlugin: restarted,
+      syncedVia: 'live_storage_watch',
+      restartedPlugin: false,
       fromAccount: sanitizeAccountForOutput(view.activeRow, nowMs),
       toAccount: landed.toAccount,
       error: landed.usable ? undefined : landed.error,
