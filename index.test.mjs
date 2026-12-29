@@ -1124,7 +1124,7 @@ test('public release manifest and subscription defaults contain no private paths
   const manifest = JSON.parse(readFileSync(join(PLUGIN_DIR, 'orca-plugin.json'), 'utf8'))
   assert.equal(manifest.manifestVersion, 2)
   assert.equal(manifest.id, 'antigravity-usage')
-  assert.equal(manifest.version, '1.7.5')
+  assert.equal(manifest.version, '1.8.0')
   const autoSwitchSetting = manifest.contributes.settings.find((item) => item.key === 'autoSwitchEnabled')
   assert.equal(autoSwitchSetting?.default, false)
   const autoWakeupSetting = manifest.contributes.settings.find((item) => item.key === 'autoWakeupEnabled')
@@ -6424,15 +6424,19 @@ test('bonus global reset keeps original future reset time in switch ranking, ski
   assert.match(joined, /重置/)
 })
 
-test('EDF expiry has no grace period, preserves autoRenew exemption, 5h-only guard, and either-strategy min deadline', async () => {
-  const { EXPIRY_GRACE_DAYS, isAccountExpired, selectBestSwitchCandidate, strategySwitchHeadroom } = await import('./global-reset.mjs')
+test('EDF expiry uses 48h probe window, preserves autoRenew exemption, 5h-only guard, and either-strategy min deadline', async () => {
+  const { EXPIRY_GRACE_DAYS, isAccountExpired, isAccountInExpiryProbeWindow, selectBestSwitchCandidate, strategySwitchHeadroom } = await import('./global-reset.mjs')
   const nowMs = new Date(2026, 11, 25, 11, 0, 0).getTime()
+  const endOfDayMs = (y, m, d) => new Date(y, m - 1, d, 23, 59, 59, 999).getTime()
 
-  assert.equal(EXPIRY_GRACE_DAYS, 0)
-  // Auto-renew account past CSV billing date (e.g. 2026-12-24 on 12-25) stays eligible and ignores expiresAt.
-  assert.equal(isAccountExpired({ expiresAt: '2026-12-24', autoRenew: true }, nowMs), false)
-  // Non-auto-renew account expires at end of day on expiresAt (no grace period): 12-24 is expired on 12-25, 12-25 stays eligible until 23:59:59.999.
-  assert.equal(isAccountExpired({ expiresAt: '2026-12-24', autoRenew: false }, nowMs), true)
+  assert.equal(EXPIRY_GRACE_DAYS, 2)
+  // Auto-renew account past CSV billing date (e.g. 2026-12-22 on 12-25) stays eligible and ignores expiresAt.
+  assert.equal(isAccountExpired({ expiresAt: '2026-12-22', autoRenew: true }, nowMs), false)
+  // Non-auto-renew account enters a 48h probe window after end-of-day on expiresAt and hard-expires after 48h:
+  // On 12-25 11:00: 12-22 ended 59h ago (expired), 12-23 ended 35h ago (in 48h probe window), 12-25 is not yet expired.
+  assert.equal(isAccountExpired({ expiresAt: '2026-12-22', autoRenew: false }, nowMs), true)
+  assert.equal(isAccountExpired({ expiresAt: '2026-12-23', autoRenew: false }, nowMs), false)
+  assert.equal(isAccountInExpiryProbeWindow({ expiresAt: '2026-12-23', autoRenew: false }, nowMs), true)
   assert.equal(isAccountExpired({ expiresAt: '2026-12-25', autoRenew: false }, nowMs), false)
 
   const makeAcc = (id, windows, extra = {}) => ({
@@ -6445,7 +6449,10 @@ test('EDF expiry has no grace period, preserves autoRenew exemption, 5h-only gua
     ...extra
   })
 
-  // Galaxy (autoRenew, resets 12-27) is NOT dropped and beats 12-28 accounts; 5h-only account does not preempt weekly; non-auto-renew 12-24 is expired.
+  // Galaxy (autoRenew, resets 12-27) is NOT dropped and beats 12-28 accounts;
+  // 5h-only account does not preempt weekly;
+  // non-auto-renew 12-23 unverified inside 48h probe window is excluded;
+  // non-auto-renew 12-22 past 48h is hard-expired.
   const ranked = selectBestSwitchCandidate(
     [
       makeAcc('five-hour-only', [
@@ -6454,7 +6461,7 @@ test('EDF expiry has no grace period, preserves autoRenew exemption, 5h-only gua
       makeAcc(
         'galaxy',
         [{ id: 'gemini-weekly', group: 'Gemini', window: 'weekly', usedPct: 0, resetsAt: new Date(2026, 11, 27, 10, 53, 0).toISOString() }],
-        { expiresAt: '2026-12-24', autoRenew: true }
+        { expiresAt: '2026-12-22', autoRenew: true }
       ),
       makeAcc(
         'futu-active',
@@ -6462,9 +6469,18 @@ test('EDF expiry has no grace period, preserves autoRenew exemption, 5h-only gua
         { expiresAt: '2026-12-28', autoRenew: false }
       ),
       makeAcc(
-        'expired-yesterday',
+        'probe-unverified',
+        [{ id: 'gemini-weekly', group: 'Gemini', window: 'weekly', usedPct: 0, resetsAt: new Date(2026, 11, 26, 10, 0, 0).toISOString() }],
+        {
+          expiresAt: '2026-12-23',
+          autoRenew: false,
+          updatedAt: new Date(endOfDayMs(2026, 12, 23) - 3600_000).toISOString()
+        }
+      ),
+      makeAcc(
+        'expired-past-48h',
         [{ id: 'gemini-weekly', group: 'Gemini', window: 'weekly', usedPct: 0, resetsAt: new Date(2026, 11, 25, 13, 0, 0).toISOString() }],
-        { expiresAt: '2026-12-24', autoRenew: false }
+        { expiresAt: '2026-12-22', autoRenew: false }
       )
     ],
     { nowMs }
@@ -6472,13 +6488,43 @@ test('EDF expiry has no grace period, preserves autoRenew exemption, 5h-only gua
   assert.equal(ranked.candidate.id, 'galaxy')
   assert.equal(ranked.eligibleCount, 3)
 
-  // Non-auto-renew account expiring tomorrow end-of-day (12-26 23:59) beats a 12-27 reset because hardDeath < 12-27.
+  // Verified-alive account inside 48h probe window ranks ahead of non-expired accounts.
+  const probeVerified = selectBestSwitchCandidate(
+    [
+      makeAcc(
+        'galaxy',
+        [{ id: 'gemini-weekly', group: 'Gemini', window: 'weekly', usedPct: 0, resetsAt: new Date(2026, 11, 27, 10, 53, 0).toISOString() }],
+        { expiresAt: '2026-12-22', autoRenew: true }
+      ),
+      makeAcc(
+        'probe-alive',
+        [{ id: 'gemini-weekly', group: 'Gemini', window: 'weekly', usedPct: 5, resetsAt: new Date(2026, 11, 30, 10, 0, 0).toISOString() }],
+        {
+          expiresAt: '2026-12-23',
+          autoRenew: false,
+          updatedAt: new Date(nowMs - 5 * 60_000).toISOString(),
+          expiryProbe: {
+            probedAt: new Date(nowMs - 5 * 60_000).toISOString(),
+            nominalEndMs: endOfDayMs(2026, 12, 23),
+            status: 'alive',
+            errorKind: null
+          }
+        }
+      )
+    ],
+    { nowMs }
+  )
+  assert.equal(probeVerified.candidate.id, 'probe-alive')
+  assert.equal(probeVerified.isExpiryDriven, true)
+  assert.equal(probeVerified.inExpiryProbeWindow, true)
+
+  // Non-auto-renew account expiring tomorrow end-of-day (12-26 23:59) beats a 12-27 reset because nominalEnd < 12-27.
   const expiryUrgent = selectBestSwitchCandidate(
     [
       makeAcc(
         'galaxy',
         [{ id: 'gemini-weekly', group: 'Gemini', window: 'weekly', usedPct: 0, resetsAt: new Date(2026, 11, 27, 10, 53, 0).toISOString() }],
-        { expiresAt: '2026-12-24', autoRenew: true }
+        { expiresAt: '2026-12-22', autoRenew: true }
       ),
       makeAcc(
         'dying-soon',
@@ -8260,4 +8306,2076 @@ test('global reset forecast monitors geminireset.net & antigravity-resets.com, d
   await controller.refresh({ reason: 'poll' })
   assert.equal(backupRefreshes.length, 1)
   controller.dispose()
+})
+
+// ============================================================================
+// v1.8.0 Red-Light Gate Suite ([Gate 01] - [Gate 12])
+// Contract: 48h expiry probe/preemption + sudden reset self-check + persistent
+// resetCoordinator + decoupled 60s primary feed with ETag/304 & backoff.
+// ============================================================================
+
+function makeGateWindow(id, group, window, usedPct, resetsAt, extra = {}) {
+  return {
+    id,
+    group,
+    groupShort: group === 'Gemini' ? 'Gm' : '3p',
+    window,
+    windowLabel: window === '5h' ? '5 小时' : '每周',
+    summary: window === '5h',
+    label: `${group} ${window === '5h' ? '5 小时' : '每周'}`,
+    usedPct,
+    resetsAt,
+    ...extra
+  }
+}
+
+function makeGateDeferred() {
+  let resolve
+  let reject
+  const promise = new Promise((res, rej) => {
+    resolve = res
+    reject = rej
+  })
+  return { promise, resolve, reject }
+}
+
+test('[Gate 01] detectSuddenGeminiWeeklyReset enforces weekly thresholds, same resetsAt (±2m), >=30m early, and baseline age guards', async () => {
+  const mod = await import('./global-reset.mjs')
+  assert.equal(typeof mod.detectSuddenGeminiWeeklyReset, 'function', 'global-reset.mjs must export detectSuddenGeminiWeeklyReset')
+  assert.equal(mod.SUDDEN_RESET_MIN_PREV_USED_PCT, 15)
+  assert.equal(mod.SUDDEN_RESET_MAX_CURR_USED_PCT, 5)
+  assert.equal(mod.SUDDEN_RESET_MIN_DROP_PCT, 10)
+  assert.equal(mod.SUDDEN_RESET_MIN_EARLY_MS, 30 * 60_000)
+  assert.equal(mod.SUDDEN_RESET_RESET_AT_DRIFT_MS, 2 * 60_000)
+  assert.equal(mod.SUDDEN_RESET_ACTIVE_BASELINE_MAX_AGE_MS, 30 * 60_000)
+
+  const nowMs = Date.parse('2026-12-29T12:00:00.000Z')
+  const sameReset = '2027-01-03T12:00:00.000Z'
+  const prevAt = new Date(nowMs - 15 * 60_000).toISOString()
+
+  // Positive hit: 45% -> 2% (drop 43pp), resetsAt drift 90s (<=2m), early by 5d (>=30m), baseline 15m (<=30m).
+  const hit = mod.detectSuddenGeminiWeeklyReset({
+    prevWindows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 45, sameReset)],
+    prevUpdatedAt: prevAt,
+    currWindows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 2, '2027-01-03T12:01:30.000Z')],
+    nowMs
+  })
+  assert.equal(hit.detected, true)
+  assert.equal(hit.prevUsedPct, 45)
+  assert.equal(hit.currUsedPct, 2)
+  assert.equal(hit.dropPct, 43)
+  assert.equal(hit.prevResetsAt, sameReset)
+  assert.equal(hit.currResetsAt, '2027-01-03T12:01:30.000Z')
+  assert.equal(hit.earlyByMs, Date.parse(sameReset) - nowMs)
+
+  // Exact boundary hit: 15% -> 5% (drop 10pp), drift 2m, early 30m, baseline 30m.
+  const boundaryReset = new Date(nowMs + 30 * 60_000).toISOString()
+  const boundaryHit = mod.detectSuddenGeminiWeeklyReset({
+    prevWindows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 15, boundaryReset)],
+    prevUpdatedAt: new Date(nowMs - 30 * 60_000).toISOString(),
+    currWindows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 5, new Date(Date.parse(boundaryReset) + 2 * 60_000).toISOString())],
+    nowMs
+  })
+  assert.equal(boundaryHit.detected, true)
+
+  // Drop < 10pp / prev < 15% / curr > 5%.
+  assert.equal(
+    mod.detectSuddenGeminiWeeklyReset({
+      prevWindows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 14, sameReset)],
+      prevUpdatedAt: prevAt,
+      currWindows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 0, sameReset)],
+      nowMs
+    }).detected,
+    false
+  )
+  assert.equal(
+    mod.detectSuddenGeminiWeeklyReset({
+      prevWindows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 40, sameReset)],
+      prevUpdatedAt: prevAt,
+      currWindows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 6, sameReset)],
+      nowMs
+    }).detected,
+    false
+  )
+
+  // Natural expiry (<30m before resetsAt).
+  assert.equal(
+    mod.detectSuddenGeminiWeeklyReset({
+      prevWindows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 50, new Date(nowMs + 29 * 60_000).toISOString())],
+      prevUpdatedAt: prevAt,
+      currWindows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 0, new Date(nowMs + 29 * 60_000).toISOString())],
+      nowMs
+    }).detected,
+    false
+  )
+
+  // Shifted cycle (resetsAt drifted > 2m).
+  assert.equal(
+    mod.detectSuddenGeminiWeeklyReset({
+      prevWindows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 50, sameReset)],
+      prevUpdatedAt: prevAt,
+      currWindows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 0, '2027-01-10T12:00:00.000Z')],
+      nowMs
+    }).detected,
+    false
+  )
+
+  // Missing resetsAt on current reading.
+  assert.equal(
+    mod.detectSuddenGeminiWeeklyReset({
+      prevWindows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 50, sameReset)],
+      prevUpdatedAt: prevAt,
+      currWindows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 0, null)],
+      nowMs
+    }).detected,
+    false
+  )
+
+  // 5h-only drop MUST NOT trigger.
+  assert.equal(
+    mod.detectSuddenGeminiWeeklyReset({
+      prevWindows: [
+        makeGateWindow('gemini-5h', 'Gemini', '5h', 90, new Date(nowMs + 3 * 3600_000).toISOString()),
+        makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 40, sameReset)
+      ],
+      prevUpdatedAt: prevAt,
+      currWindows: [
+        makeGateWindow('gemini-5h', 'Gemini', '5h', 0, new Date(nowMs + 3 * 3600_000).toISOString()),
+        makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 40, sameReset)
+      ],
+      nowMs
+    }).detected,
+    false
+  )
+
+  // Baseline older than 30m or missing prev reading.
+  assert.equal(
+    mod.detectSuddenGeminiWeeklyReset({
+      prevWindows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 50, sameReset)],
+      prevUpdatedAt: new Date(nowMs - 31 * 60_000).toISOString(),
+      currWindows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 0, sameReset)],
+      nowMs
+    }).detected,
+    false
+  )
+  assert.equal(
+    mod.detectSuddenGeminiWeeklyReset({
+      prevWindows: [],
+      prevUpdatedAt: null,
+      currWindows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 0, sameReset)],
+      nowMs
+    }).detected,
+    false
+  )
+})
+
+test('[Gate 02] sudden reset confirmation blocks account_drift, unknown identity, duplicate Google identity, and mismatched sandbox credential', async () => {
+  const mod = await import('./global-reset.mjs')
+  assert.equal(typeof mod.selectSuddenResetConfirmCandidates, 'function', 'global-reset.mjs must export selectSuddenResetConfirmCandidates')
+
+  const nowMs = Date.parse('2026-12-29T12:00:00.000Z')
+  const futureReset = '2027-01-03T12:00:00.000Z'
+  const active = { id: 'acc-a', email: 'alice@example.com', subject: 'sub-alice', origin: 'orca', active: true }
+  const dupByEmail = {
+    id: 'acc-dup-email',
+    email: 'ALICE@example.com',
+    subject: 'sub-other',
+    origin: 'orca',
+    active: false,
+    hasCredential: true,
+    updatedAt: new Date(nowMs - 20 * 60_000).toISOString(),
+    windows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 70, futureReset)]
+  }
+  const dupBySubject = {
+    id: 'acc-dup-sub',
+    email: 'alias@example.com',
+    subject: 'sub-alice',
+    origin: 'orca',
+    active: false,
+    hasCredential: true,
+    updatedAt: new Date(nowMs - 20 * 60_000).toISOString(),
+    windows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 65, futureReset)]
+  }
+  assert.deepEqual(
+    mod.selectSuddenResetConfirmCandidates([active, dupByEmail, dupBySubject], { activeAccount: active, nowMs }),
+    []
+  )
+
+  // Controller E2E: roster drift mid-refresh, unknown identity, duplicate identity, and mismatched sandbox credential
+  // must NEVER confirm a global reset or emit a global reset notification.
+  const runScenario = async ({ rosterBefore, rosterAfter, credPayload, extraAccounts = [] }) => {
+    const orca = createFakeOrca({ autoSwitchEnabled: true, globalResetFeedEnabled: false })
+    orca.secrets.set(secretKeyForAccount('acc-b'), credPayload)
+    orca.storage.set(STORAGE_CACHE_KEY, {
+      version: 1,
+      accounts: {
+        'acc-a': {
+          id: 'acc-a',
+          label: 'alice@example.com',
+          email: rosterBefore.accounts[0].email,
+          updatedAt: new Date(nowMs - 10 * 60_000).toISOString(),
+          windows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 50, futureReset)]
+        },
+        'acc-b': {
+          id: 'acc-b',
+          label: 'bob@example.com',
+          email: 'bob@example.com',
+          updatedAt: new Date(nowMs - 20 * 60_000).toISOString(),
+          windows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 60, futureReset)]
+        }
+      },
+      credentialAccountIds: ['acc-b'],
+      autoSwitchPanelOverride: true
+    })
+    let rosterCalls = 0
+    let sandboxCalls = 0
+    const controller = createAgyQuotaController(orca, {
+      now: () => nowMs,
+      setInterval: () => ({ unref() {} }),
+      clearInterval: () => {},
+      listPairedServers: () => [],
+      fetchRoster: async () => (rosterCalls++ === 0 ? rosterBefore : rosterAfter),
+      fetchPausedAccountIds: async () => [],
+      fetchQuota: async () => ({
+        kind: 'ok',
+        windows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 0, futureReset)]
+      }),
+      fetchQuotaWithCredential: async () => {
+        sandboxCalls += 1
+        return { windows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 0, futureReset)] }
+      },
+      loadLedger: () => new Map(),
+      fetchGlobalResetFeed: async () => '',
+      fetchResetForecastText: async () => ''
+    })
+    await controller.loadConfig()
+    await controller.hydrateFromCache()
+    await controller.refresh({ reason: 'poll' })
+    const saved = orca.storage.get(STORAGE_CACHE_KEY)
+    const resetNotifs = orca.notifications.filter((n) => /全局|重置/.test(`${n.title ?? ''} ${n.body ?? ''}`))
+    controller.dispose()
+    return { sandboxCalls, resetNotifs, activeEpoch: saved?.resetCoordinator?.activeEpoch ?? null, extraAccounts }
+  }
+
+  const baseRoster = {
+    activeAccountId: 'acc-a',
+    selectedAccountId: 'acc-a',
+    accounts: [
+      { id: 'acc-a', label: 'alice@example.com', email: 'alice@example.com', subject: 'sub-alice', active: true },
+      { id: 'acc-b', label: 'bob@example.com', email: 'bob@example.com', subject: 'sub-bob', active: false }
+    ]
+  }
+  const driftedRoster = {
+    activeAccountId: 'acc-a',
+    selectedAccountId: 'acc-a',
+    nativeActiveAccountId: 'acc-b',
+    nativeDrifted: true,
+    accounts: baseRoster.accounts
+  }
+  const unknownIdentityRoster = {
+    activeAccountId: 'acc-a',
+    selectedAccountId: 'acc-a',
+    accounts: [
+      { id: 'acc-a', label: 'unknown', email: null, subject: null, active: true },
+      { id: 'acc-b', label: 'bob@example.com', email: 'bob@example.com', subject: 'sub-bob', active: false }
+    ]
+  }
+  const driftRes = await runScenario({
+    rosterBefore: baseRoster,
+    rosterAfter: driftedRoster,
+    credPayload: makeCredJson({ email: 'bob@example.com', subject: 'sub-bob', accessToken: 'tok-b' })
+  })
+  assert.equal(driftRes.resetNotifs.length, 0)
+  assert.equal(driftRes.activeEpoch, null)
+
+  const unknownRes = await runScenario({
+    rosterBefore: unknownIdentityRoster,
+    rosterAfter: unknownIdentityRoster,
+    credPayload: makeCredJson({ email: 'bob@example.com', subject: 'sub-bob', accessToken: 'tok-b' })
+  })
+  assert.equal(unknownRes.sandboxCalls, 0)
+  assert.equal(unknownRes.resetNotifs.length, 0)
+  assert.equal(unknownRes.activeEpoch, null)
+
+  const mismatchRes = await runScenario({
+    rosterBefore: baseRoster,
+    rosterAfter: baseRoster,
+    credPayload: makeCredJson({ email: 'wrong@example.com', subject: 'sub-wrong', accessToken: 'tok-wrong' })
+  })
+  assert.equal(mismatchRes.resetNotifs.length, 0)
+  assert.equal(mismatchRes.activeEpoch, null)
+})
+
+test('[Gate 03] selectSuddenResetConfirmCandidates orders B by usedPct desc -> farthest resetsAt -> newest updatedAt and never notifies without eligible B', async () => {
+  const mod = await import('./global-reset.mjs')
+  assert.equal(typeof mod.selectSuddenResetConfirmCandidates, 'function', 'global-reset.mjs must export selectSuddenResetConfirmCandidates')
+
+  const nowMs = Date.parse('2026-12-29T12:00:00.000Z')
+  const active = { id: 'acc-a', email: 'a@example.com', subject: 'sub-a', origin: 'orca', active: true }
+  const mk = (id, usedPct, resetIso, ageMin, extra = {}) => ({
+    id,
+    email: `${id}@example.com`,
+    subject: `sub-${id}`,
+    origin: 'orca',
+    active: false,
+    hasCredential: true,
+    paused: false,
+    updatedAt: new Date(nowMs - ageMin * 60_000).toISOString(),
+    windows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', usedPct, resetIso)],
+    ...extra
+  })
+
+  const ordered = mod.selectSuddenResetConfirmCandidates(
+    [
+      active,
+      mk('low-usage', 14, '2027-01-05T00:00:00.000Z', 10),
+      mk('no-cred', 95, '2027-01-05T00:00:00.000Z', 10, { hasCredential: false }),
+      mk('paused', 95, '2027-01-05T00:00:00.000Z', 10, { paused: true }),
+      mk('stale-25h', 95, '2027-01-05T00:00:00.000Z', 25 * 60),
+      mk('near-expiry', 95, new Date(nowMs + 20 * 60_000).toISOString(), 10),
+      mk('win-b', 80, '2027-01-04T00:00:00.000Z', 30),
+      mk('win-a', 80, '2027-01-05T00:00:00.000Z', 60),
+      mk('win-c', 80, '2027-01-04T00:00:00.000Z', 10),
+      mk('top', 85, '2027-01-02T00:00:00.000Z', 90)
+    ],
+    { activeAccount: active, nowMs }
+  )
+  assert.deepEqual(
+    ordered.map((a) => a.id),
+    ['top', 'win-a', 'win-c', 'win-b']
+  )
+
+  // Controller E2E: only 0% and no-credential backups exist -> MUST NOT notify or create epoch.
+  const orca = createFakeOrca({ autoSwitchEnabled: true, globalResetFeedEnabled: false })
+  orca.secrets.set(secretKeyForAccount('acc-zero'), makeCredJson({ email: 'zero@example.com', subject: 'sub-zero', accessToken: 'tok-zero' }))
+  orca.storage.set(STORAGE_CACHE_KEY, {
+    version: 1,
+    accounts: {
+      'acc-a': {
+        id: 'acc-a',
+        email: 'a@example.com',
+        updatedAt: new Date(nowMs - 10 * 60_000).toISOString(),
+        windows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 55, '2027-01-03T12:00:00.000Z')]
+      },
+      'acc-zero': {
+        id: 'acc-zero',
+        email: 'zero@example.com',
+        updatedAt: new Date(nowMs - 10 * 60_000).toISOString(),
+        windows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 0, '2027-01-03T12:00:00.000Z')]
+      },
+      'acc-nocred': {
+        id: 'acc-nocred',
+        email: 'nocred@example.com',
+        updatedAt: new Date(nowMs - 10 * 60_000).toISOString(),
+        windows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 80, '2027-01-03T12:00:00.000Z')]
+      }
+    },
+    credentialAccountIds: ['acc-zero']
+  })
+  let sandboxCalls = 0
+  const controller = createAgyQuotaController(orca, {
+    now: () => nowMs,
+    setInterval: () => ({ unref() {} }),
+    clearInterval: () => {},
+    listPairedServers: () => [],
+    fetchRoster: async () => ({
+      activeAccountId: 'acc-a',
+      selectedAccountId: 'acc-a',
+      accounts: [
+        { id: 'acc-a', email: 'a@example.com', subject: 'sub-a', active: true },
+        { id: 'acc-zero', email: 'zero@example.com', subject: 'sub-zero', active: false },
+        { id: 'acc-nocred', email: 'nocred@example.com', subject: 'sub-nocred', active: false }
+      ]
+    }),
+    fetchPausedAccountIds: async () => [],
+    fetchQuota: async () => ({ kind: 'ok', windows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 0, '2027-01-03T12:00:00.000Z')] }),
+    fetchQuotaWithCredential: async () => {
+      sandboxCalls += 1
+      return { windows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 0, '2027-01-03T12:00:00.000Z')] }
+    },
+    loadLedger: () => new Map(),
+    fetchGlobalResetFeed: async () => '',
+    fetchResetForecastText: async () => ''
+  })
+  await controller.loadConfig()
+  await controller.hydrateFromCache()
+  await controller.refresh({ reason: 'poll' })
+  assert.equal(sandboxCalls, 0)
+  assert.equal(orca.notifications.filter((n) => /全局|重置/.test(`${n.title ?? ''} ${n.body ?? ''}`)).length, 0)
+  assert.equal(orca.storage.get(STORAGE_CACHE_KEY)?.resetCoordinator?.activeEpoch ?? null, null)
+  controller.dispose()
+})
+
+test('[Gate 04] sudden reset probe falls back transiently from B to C (max 2) and enforces single +5m retry + 20m cooldown on explicit negative', async () => {
+  const mod = await import('./global-reset.mjs')
+  assert.equal(mod.SUDDEN_RESET_NEGATIVE_RETRY_MS, 5 * 60_000)
+  assert.equal(mod.SUDDEN_RESET_CANDIDATE_COOLDOWN_MS, 20 * 60_000)
+
+  const futureReset = '2027-01-03T12:00:00.000Z'
+  // Part A: B transient network error -> falls back to C (confirms 0%) -> creates local-confirm epoch & notifies once.
+  {
+    const nowMs = Date.parse('2026-12-29T12:00:00.000Z')
+    const probed = []
+    const orca = createFakeOrca({ autoSwitchEnabled: true, globalResetFeedEnabled: false })
+    for (const id of ['acc-b', 'acc-c', 'acc-d']) {
+      orca.secrets.set(secretKeyForAccount(id), makeCredJson({ email: `${id}@example.com`, subject: `sub-${id}`, accessToken: `tok-${id}` }))
+    }
+    orca.storage.set(STORAGE_CACHE_KEY, {
+      version: 1,
+      accounts: {
+        'acc-a': { id: 'acc-a', email: 'acc-a@example.com', updatedAt: new Date(nowMs - 10 * 60_000).toISOString(), windows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 50, futureReset)] },
+        'acc-b': { id: 'acc-b', email: 'acc-b@example.com', updatedAt: new Date(nowMs - 15 * 60_000).toISOString(), windows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 80, futureReset)] },
+        'acc-c': { id: 'acc-c', email: 'acc-c@example.com', updatedAt: new Date(nowMs - 15 * 60_000).toISOString(), windows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 60, futureReset)] },
+        'acc-d': { id: 'acc-d', email: 'acc-d@example.com', updatedAt: new Date(nowMs - 15 * 60_000).toISOString(), windows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 40, futureReset)] }
+      },
+      credentialAccountIds: ['acc-b', 'acc-c', 'acc-d']
+    })
+    const controller = createAgyQuotaController(orca, {
+      now: () => nowMs,
+      setInterval: () => ({ unref() {} }),
+      clearInterval: () => {},
+      batchStaggerMs: 0,
+      listPairedServers: () => [],
+      fetchRoster: async () => ({
+        activeAccountId: 'acc-a',
+        selectedAccountId: 'acc-a',
+        accounts: ['acc-a', 'acc-b', 'acc-c', 'acc-d'].map((id) => ({ id, email: `${id}@example.com`, subject: `sub-${id}`, active: id === 'acc-a' }))
+      }),
+      fetchPausedAccountIds: async () => [],
+      fetchQuota: async () => ({ kind: 'ok', windows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 0, futureReset)] }),
+      fetchQuotaWithCredential: async (cred) => {
+        if (cred.includes('tok-acc-b')) {
+          probed.push('acc-b')
+          const err = new Error('network timeout')
+          err.kind = 'fetch_error'
+          throw err
+        }
+        if (cred.includes('tok-acc-c')) {
+          probed.push('acc-c')
+          return { windows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 0, futureReset)] }
+        }
+        probed.push('acc-d')
+        return { windows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 0, futureReset)] }
+      },
+      loadLedger: () => new Map(),
+      fetchGlobalResetFeed: async () => '',
+      fetchResetForecastText: async () => ''
+    })
+    await controller.loadConfig()
+    await controller.hydrateFromCache()
+    await controller.refresh({ reason: 'poll' })
+    assert.deepEqual(probed.slice(0, 2), ['acc-b', 'acc-c'])
+    assert.equal(orca.storage.get(STORAGE_CACHE_KEY)?.resetCoordinator?.activeEpoch?.source, 'local-confirm')
+    assert.equal(orca.notifications.filter((n) => /全局|重置/.test(`${n.title ?? ''} ${n.body ?? ''}`)).length, 1)
+    controller.dispose()
+  }
+
+  // Part B: B explicitly negative (78%) -> single +5m retry, then 20m cooldown; never notifies.
+  {
+    let nowMs = Date.parse('2026-12-29T12:00:00.000Z')
+    const probeTimes = []
+    const orca = createFakeOrca({ autoSwitchEnabled: true, globalResetFeedEnabled: false })
+    orca.secrets.set(secretKeyForAccount('acc-b'), makeCredJson({ email: 'acc-b@example.com', subject: 'sub-b', accessToken: 'tok-b' }))
+    orca.storage.set(STORAGE_CACHE_KEY, {
+      version: 1,
+      accounts: {
+        'acc-a': { id: 'acc-a', email: 'acc-a@example.com', updatedAt: new Date(nowMs - 10 * 60_000).toISOString(), windows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 50, futureReset)] },
+        'acc-b': { id: 'acc-b', email: 'acc-b@example.com', updatedAt: new Date(nowMs - 15 * 60_000).toISOString(), windows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 80, futureReset)] }
+      },
+      credentialAccountIds: ['acc-b']
+    })
+    const controller = createAgyQuotaController(orca, {
+      now: () => nowMs,
+      setInterval: () => ({ unref() {} }),
+      clearInterval: () => {},
+      listPairedServers: () => [],
+      fetchRoster: async () => ({
+        activeAccountId: 'acc-a',
+        selectedAccountId: 'acc-a',
+        accounts: [
+          { id: 'acc-a', email: 'acc-a@example.com', subject: 'sub-a', active: true },
+          { id: 'acc-b', email: 'acc-b@example.com', subject: 'sub-b', active: false }
+        ]
+      }),
+      fetchPausedAccountIds: async () => [],
+      fetchQuota: async () => ({ kind: 'ok', windows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 0, futureReset)] }),
+      fetchQuotaWithCredential: async () => {
+        probeTimes.push(nowMs)
+        return { windows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 78, futureReset)] }
+      },
+      loadLedger: () => new Map(),
+      fetchGlobalResetFeed: async () => '',
+      fetchResetForecastText: async () => ''
+    })
+    await controller.loadConfig()
+    await controller.hydrateFromCache()
+    await controller.refresh({ reason: 'poll' })
+    assert.equal(probeTimes.length, 1)
+
+    // +2m: still before +5m retry window -> skip B.
+    nowMs += 2 * 60_000
+    orca.storage.get(STORAGE_CACHE_KEY).accounts['acc-a'].windows[0].usedPct = 50
+    await controller.hydrateFromCache()
+    await controller.refresh({ reason: 'poll' })
+    assert.equal(probeTimes.length, 1)
+
+    // +5m total: single +5m retry allowed -> probe B once more (still 78% negative).
+    nowMs += 3 * 60_000
+    orca.storage.get(STORAGE_CACHE_KEY).accounts['acc-a'].windows[0].usedPct = 50
+    await controller.hydrateFromCache()
+    await controller.refresh({ reason: 'poll' })
+    assert.equal(probeTimes.length, 2)
+
+    // +10m total: inside 20m cooldown after negative retry -> MUST NOT probe B again.
+    nowMs += 5 * 60_000
+    orca.storage.get(STORAGE_CACHE_KEY).accounts['acc-a'].windows[0].usedPct = 50
+    await controller.hydrateFromCache()
+    await controller.refresh({ reason: 'poll' })
+    assert.equal(probeTimes.length, 2)
+    assert.equal(orca.notifications.filter((n) => /全局|重置/.test(`${n.title ?? ''} ${n.body ?? ''}`)).length, 0)
+    controller.dispose()
+  }
+})
+
+test('[Gate 05] 21:13:07 propagation-delay fixture enters reconcile queue with +5m/+15m bounded rechecks and protects post-reset new consumption', async () => {
+  const mod = await import('./global-reset.mjs')
+  assert.equal(mod.GLOBAL_RESET_PROPAGATION_GRACE_MS, 5 * 60_000)
+  assert.deepEqual(mod.GLOBAL_RESET_PROPAGATION_RECHECK_DELAYS_MS, [5 * 60_000, 15 * 60_000])
+
+  const eventIso = '2026-12-28T21:11:06.000Z'
+  const wangReadIso = '2026-12-28T21:13:07.000Z' // Real propagation-delay reading: 2m01s after tweet, still 46%!
+  let nowMs = Date.parse('2026-12-28T21:13:30.000Z')
+  const wangUsedSeq = [46, 46, 0]
+  let wangProbeCount = 0
+  let agyEvent = {
+    id: 'x-2200000000000002111',
+    tweetId: '2200000000000002111',
+    timestamp: eventIso,
+    models: ['Gemini'],
+    url: 'https://x.com/_mohansolo/status/2200000000000002111',
+    authorHandle: '@_mohansolo',
+    quoteText: 'Gemini quotas reset'
+  }
+  let mirrorRss = ''
+
+  const orca = createFakeOrca({ autoSwitchEnabled: true, globalResetFeedEnabled: true })
+  orca.secrets.set(secretKeyForAccount('acc-wang'), makeCredJson({ email: 'wang@example.com', subject: 'sub-wang', accessToken: 'tok-wang' }))
+  orca.storage.set(STORAGE_CACHE_KEY, {
+    version: 1,
+    accounts: {
+      'acc-active': {
+        id: 'acc-active',
+        email: 'active@example.com',
+        updatedAt: '2026-12-28T21:00:00.000Z',
+        windows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 55, '2027-01-03T12:00:00.000Z')]
+      },
+      'acc-wang': {
+        id: 'acc-wang',
+        email: 'wang@example.com',
+        updatedAt: wangReadIso,
+        windows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 46, '2027-01-03T12:00:00.000Z')]
+      },
+      'acc-fresh': {
+        id: 'acc-fresh',
+        email: 'fresh@example.com',
+        updatedAt: '2026-12-28T21:20:00.000Z',
+        windows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 2, '2027-01-03T12:00:00.000Z')]
+      }
+    },
+    credentialAccountIds: ['acc-wang']
+  })
+
+  const controller = createAgyQuotaController(orca, {
+    now: () => nowMs,
+    setInterval: () => ({ unref() {} }),
+    clearInterval: () => {},
+    batchStaggerMs: 0,
+    listPairedServers: () => [],
+    fetchRoster: async () => ({
+      activeAccountId: 'acc-active',
+      selectedAccountId: 'acc-active',
+      accounts: [
+        { id: 'acc-active', email: 'active@example.com', subject: 'sub-active', active: true },
+        { id: 'acc-wang', email: 'wang@example.com', subject: 'sub-wang', active: false },
+        { id: 'acc-fresh', email: 'fresh@example.com', subject: 'sub-fresh', active: false }
+      ]
+    }),
+    fetchPausedAccountIds: async () => [],
+    fetchQuota: async () => ({
+      kind: 'ok',
+      windows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 0, '2027-01-03T12:00:00.000Z')]
+    }),
+    fetchQuotaWithCredential: async () => {
+      const used = wangUsedSeq[Math.min(wangProbeCount, wangUsedSeq.length - 1)]
+      wangProbeCount += 1
+      return { windows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', used, '2027-01-03T12:00:00.000Z')] }
+    },
+    fetchGlobalResetFeed: async () => mirrorRss,
+    fetchResetForecastText: async (url) => (url === mod.DEFAULT_ANTIGRAVITY_RESETS_URL ? JSON.stringify({ latest: agyEvent, upcomingReset: null }) : ''),
+    loadLedger: () => new Map()
+  })
+
+  await controller.loadConfig()
+  await controller.hydrateFromCache()
+  await controller.checkGlobalReset({ force: true, silent: true })
+
+  const epoch1 = orca.storage.get(STORAGE_CACHE_KEY)?.resetCoordinator?.activeEpoch
+  assert.ok(epoch1, 'activeEpoch must be persisted')
+  assert.equal(wangProbeCount, 1, 'acc-wang read at 21:13:07 (< 21:11:06 + 5m) must enter reconcile queue immediately')
+  assert.equal(epoch1.accounts['acc-wang'].state, 'propagation_recheck')
+
+  // +5m: first bounded recheck (still 46%).
+  nowMs += 5 * 60_000
+  await controller.refresh({ reason: 'poll' })
+  assert.equal(wangProbeCount, 2)
+  assert.equal(orca.storage.get(STORAGE_CACHE_KEY).resetCoordinator.activeEpoch.accounts['acc-wang'].state, 'propagation_recheck')
+
+  // +15m: second bounded recheck -> clears to 0% and transitions to reconciled.
+  nowMs += 15 * 60_000
+  await controller.refresh({ reason: 'poll' })
+  assert.equal(wangProbeCount, 3)
+  assert.equal(orca.storage.get(STORAGE_CACHE_KEY).resetCoordinator.activeEpoch.accounts['acc-wang'].state, 'reconciled')
+
+  // Late mirror RSS arrives describing the same reset event; acc-fresh's 2% post-reset usage MUST NOT be wiped to 0%!
+  nowMs += 2 * 60_000
+  mirrorRss = `<rss><channel><item><title>Gemini quota reset (all plans)</title><category>reset</category><guid>resetgemini-2200000000000002111</guid><pubDate>Mon, 28 Dec 2026 21:12:00 GMT</pubDate></item></channel></rss>`
+  await controller.checkGlobalReset({ force: true, silent: true })
+  assert.equal(orca.storage.get(STORAGE_CACHE_KEY).accounts['acc-fresh'].windows[0].usedPct, 2)
+  controller.dispose()
+})
+
+test('[Gate 06] confirm notifies once immediately, reconciles serially active-first skipping paused/no-cred, and switches once after first pass on real readings', async () => {
+  const nowMs = Date.parse('2026-12-29T12:00:00.000Z')
+  const timeline = []
+  let inflight = 0
+  let maxConcurrency = 0
+  const switched = []
+  const orca = createFakeOrca({ autoSwitchEnabled: true, globalResetFeedEnabled: true })
+  orca.secrets.set(secretKeyForAccount('acc-active'), makeCredJson({ email: 'active@example.com', subject: 'sub-active', accessToken: 'tok-active' }))
+  orca.secrets.set(secretKeyForAccount('acc-earlier'), makeCredJson({ email: 'earlier@example.com', subject: 'sub-earlier', accessToken: 'tok-earlier' }))
+  orca.secrets.set(secretKeyForAccount('acc-paused'), makeCredJson({ email: 'paused@example.com', subject: 'sub-paused', accessToken: 'tok-paused' }))
+  orca.storage.set(STORAGE_CACHE_KEY, {
+    version: 1,
+    accounts: {
+      'acc-active': { id: 'acc-active', email: 'active@example.com', updatedAt: '2026-12-29T11:30:00.000Z', windows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 60, '2027-01-03T12:00:00.000Z')] },
+      'acc-earlier': { id: 'acc-earlier', email: 'earlier@example.com', updatedAt: '2026-12-29T11:30:00.000Z', windows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 80, '2026-12-31T12:00:00.000Z')] },
+      'acc-paused': { id: 'acc-paused', email: 'paused@example.com', updatedAt: '2026-12-29T11:30:00.000Z', windows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 80, '2026-12-30T12:00:00.000Z')] },
+      'acc-nocred': { id: 'acc-nocred', email: 'nocred@example.com', updatedAt: '2026-12-29T11:30:00.000Z', windows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 80, '2026-12-30T00:00:00.000Z')] }
+    },
+    credentialAccountIds: ['acc-active', 'acc-earlier', 'acc-paused'],
+    autoSwitchPanelOverride: true
+  })
+  const origCall = orca.host.call
+  orca.host.call = async (method, params) => {
+    if (method === 'notifications.show') {
+      timeline.push('notify')
+    }
+    return origCall(method, params)
+  }
+
+  const controller = createAgyQuotaController(orca, {
+    now: () => nowMs,
+    setInterval: () => ({ unref() {} }),
+    clearInterval: () => {},
+    batchStaggerMs: 0,
+    listPairedServers: () => [],
+    fetchRoster: async () => ({
+      activeAccountId: 'acc-active',
+      selectedAccountId: 'acc-active',
+      accounts: [
+        { id: 'acc-active', email: 'active@example.com', subject: 'sub-active', active: true },
+        { id: 'acc-earlier', email: 'earlier@example.com', subject: 'sub-earlier', active: false },
+        { id: 'acc-paused', email: 'paused@example.com', subject: 'sub-paused', active: false },
+        { id: 'acc-nocred', email: 'nocred@example.com', subject: 'sub-nocred', active: false }
+      ]
+    }),
+    fetchPausedAccountIds: async () => ['acc-paused'],
+    fetchQuota: async () => ({ kind: 'ok', windows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 0, '2027-01-03T12:00:00.000Z')] }),
+    fetchQuotaWithCredential: async (cred) => {
+      const id = cred.includes('tok-active') ? 'acc-active' : cred.includes('tok-earlier') ? 'acc-earlier' : 'acc-paused'
+      inflight += 1
+      maxConcurrency = Math.max(maxConcurrency, inflight)
+      timeline.push(`start:${id}`)
+      await Promise.resolve()
+      timeline.push(`end:${id}`)
+      inflight -= 1
+      return { windows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 0, id === 'acc-earlier' ? '2026-12-31T12:00:00.000Z' : '2027-01-03T12:00:00.000Z')] }
+    },
+    selectOrcaAccount: async (id) => {
+      timeline.push(`switch:${id}`)
+      switched.push(id)
+    },
+    fetchGlobalResetFeed: async () => '',
+    fetchResetForecastText: async (url) =>
+      url.includes('antigravity-resets.com')
+        ? JSON.stringify({
+            latest: {
+              id: 'x-2200000000000006000',
+              tweetId: '2200000000000006000',
+              timestamp: '2026-12-29T11:59:00.000Z',
+              models: ['Gemini'],
+              url: 'https://x.com/_mohansolo/status/2200000000000006000',
+              authorHandle: '@_mohansolo',
+              quoteText: 'Reset!'
+            }
+          })
+        : '',
+    loadLedger: () => new Map()
+  })
+
+  await controller.loadConfig()
+  await controller.hydrateFromCache()
+  await controller.checkGlobalReset({ force: true, silent: true })
+
+  const epoch = orca.storage.get(STORAGE_CACHE_KEY)?.resetCoordinator?.activeEpoch
+  assert.ok(epoch, 'resetCoordinator.activeEpoch must be persisted')
+  assert.equal(epoch.notificationClaimed, true)
+  assert.ok(epoch.firstPassDoneAt, 'firstPassDoneAt must be set after serial reconcile')
+  assert.equal(epoch.accounts['acc-paused'].state, 'skipped_paused')
+  assert.equal(epoch.accounts['acc-nocred'].state, 'unverified_no_cred')
+  assert.equal(maxConcurrency, 1, 'reconcile queue must run strictly serially')
+  assert.equal(timeline[0], 'notify', 'notification must fire immediately before reconcile completes')
+  assert.ok(timeline.indexOf('start:acc-active') < timeline.indexOf('start:acc-earlier'), 'active must reconcile before backups')
+  assert.ok(!timeline.includes('start:acc-paused'), 'paused account must not be probed')
+  assert.deepEqual(switched, ['acc-earlier'], 'must NOT switch to unverified projection-only acc-nocred; switch once to acc-earlier after first pass')
+  assert.ok(timeline.indexOf('end:acc-earlier') < timeline.indexOf('switch:acc-earlier'), 'EDF switch must happen after first reconcile pass completes')
+  controller.dispose()
+})
+
+test('[Gate 07] stale in-flight response cannot reconcile new epoch and inFlightBatch does not swallow epoch arrived mid-batch', async () => {
+  const nowMs = Date.parse('2026-12-29T12:00:00.000Z')
+  const staleDeferred = makeGateDeferred()
+  const batchDeferred = makeGateDeferred()
+  const bakCalls = []
+
+  const orca = createFakeOrca({ autoSwitchEnabled: false, globalResetFeedEnabled: true })
+  orca.secrets.set(secretKeyForAccount('acc-bak'), makeCredJson({ email: 'bak@example.com', subject: 'sub-bak', accessToken: 'tok-bak' }))
+  orca.storage.set(STORAGE_CACHE_KEY, {
+    version: 1,
+    accounts: {
+      'acc-active': { id: 'acc-active', email: 'active@example.com', updatedAt: '2026-12-29T11:30:00.000Z', windows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 50, '2027-01-03T12:00:00.000Z')] },
+      'acc-bak': { id: 'acc-bak', email: 'bak@example.com', updatedAt: '2026-12-29T11:30:00.000Z', windows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 40, '2027-01-03T12:00:00.000Z')] }
+    },
+    credentialAccountIds: ['acc-bak']
+  })
+
+  const controller = createAgyQuotaController(orca, {
+    now: () => nowMs,
+    setInterval: () => ({ unref() {} }),
+    clearInterval: () => {},
+    batchStaggerMs: 0,
+    listPairedServers: () => [],
+    fetchRoster: async () => ({
+      activeAccountId: 'acc-active',
+      selectedAccountId: 'acc-active',
+      accounts: [
+        { id: 'acc-active', email: 'active@example.com', subject: 'sub-active', active: true },
+        { id: 'acc-bak', email: 'bak@example.com', subject: 'sub-bak', active: false }
+      ]
+    }),
+    fetchPausedAccountIds: async () => [],
+    fetchQuota: async () => ({ kind: 'ok', windows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 0, '2027-01-03T12:00:00.000Z')] }),
+    fetchQuotaWithCredential: async () => {
+      const idx = bakCalls.length
+      bakCalls.push(idx)
+      if (idx === 0) {
+        await staleDeferred.promise
+        await batchDeferred.promise
+        return { windows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 40, '2027-01-03T12:00:00.000Z')] }
+      }
+      return { windows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 0, '2027-01-03T12:00:00.000Z')] }
+    },
+    fetchGlobalResetFeed: async () => '',
+    fetchResetForecastText: async (url) =>
+      url.includes('antigravity-resets.com')
+        ? JSON.stringify({
+            latest: {
+              id: 'x-2200000000000007000',
+              tweetId: '2200000000000007000',
+              timestamp: '2026-12-29T12:00:00.000Z',
+              models: ['Gemini'],
+              url: 'https://x.com/_mohansolo/status/2200000000000007000',
+              authorHandle: '@_mohansolo',
+              quoteText: 'Mid-batch reset!'
+            }
+          })
+        : '',
+    loadLedger: () => new Map()
+  })
+
+  await controller.loadConfig()
+  await controller.hydrateFromCache()
+
+  // Start inFlightBatch BEFORE epoch exists.
+  const batchPromise = controller.refreshAllAuthorized()
+  await new Promise((r) => setImmediate(r))
+  assert.equal(bakCalls.length, 1, 'initial batch call should be in flight')
+
+  // Epoch arrives while inFlightBatch is running.
+  await controller.checkGlobalReset({ force: true, silent: true })
+  const midEpoch = orca.storage.get(STORAGE_CACHE_KEY)?.resetCoordinator?.activeEpoch
+  assert.ok(midEpoch, 'epoch arriving during inFlightBatch must be persisted instead of dropped')
+  assert.notEqual(midEpoch.accounts['acc-bak'].state, 'reconciled')
+
+  // Resolve the pre-epoch stale response and finish the batch.
+  staleDeferred.resolve()
+  batchDeferred.resolve()
+  await batchPromise
+  await new Promise((r) => setImmediate(r))
+  await new Promise((r) => setImmediate(r))
+
+  const afterEpoch = orca.storage.get(STORAGE_CACHE_KEY)?.resetCoordinator?.activeEpoch
+  assert.ok(bakCalls.length >= 2, 'coordinator must automatically drain acc-bak after inFlightBatch finishes')
+  assert.equal(afterEpoch.accounts['acc-bak'].state, 'reconciled')
+  controller.dispose()
+})
+
+test('[Gate 08] bidirectional dedup persists across restarts, merges late mirrors silently, and never merges distinct known tweetIds 3m apart', async () => {
+  const mod = await import('./global-reset.mjs')
+  // Distinct known tweetIds 3 minutes apart MUST return false!
+  assert.equal(
+    mod.isSameGlobalResetEvent(
+      { guid: 'resetgemini-2136233307503525904', pubDate: '2026-12-24T22:51:24.000Z' },
+      { guid: 'antigravity-resets-2136233307503525999', pubDate: '2026-12-24T22:54:24.000Z' }
+    ),
+    false,
+    'two distinct known tweetIds 3m apart must never be falsely merged'
+  )
+  assert.equal(typeof mod.matchExternalResetToEpoch, 'function', 'global-reset.mjs must export matchExternalResetToEpoch')
+  assert.equal(typeof mod.mergeExternalMetadataIntoEpoch, 'function', 'global-reset.mjs must export mergeExternalMetadataIntoEpoch')
+
+  const nowMs = Date.parse('2026-12-29T12:00:00.000Z')
+  const futureReset = '2027-01-03T12:00:00.000Z'
+  const sharedStorage = new Map()
+  const sharedSecrets = new Map()
+  sharedSecrets.set(secretKeyForAccount('acc-b'), makeCredJson({ email: 'acc-b@example.com', subject: 'sub-b', accessToken: 'tok-b' }))
+  sharedStorage.set(STORAGE_CACHE_KEY, {
+    version: 1,
+    accounts: {
+      'acc-a': { id: 'acc-a', email: 'acc-a@example.com', updatedAt: new Date(nowMs - 10 * 60_000).toISOString(), windows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 50, futureReset)] },
+      'acc-b': { id: 'acc-b', email: 'acc-b@example.com', updatedAt: new Date(nowMs - 15 * 60_000).toISOString(), windows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 60, futureReset)] }
+    },
+    credentialAccountIds: ['acc-b']
+  })
+
+  // Worker 1: local-confirm first -> 1 notification; external arrives 3m later -> silently merges metadata, no 2nd notify.
+  const orca1 = createFakeOrca({ autoSwitchEnabled: true, globalResetFeedEnabled: true }, { storage: sharedStorage, secrets: sharedSecrets })
+  const makeCtrl = (orca, forecastHandler) =>
+    createAgyQuotaController(orca, {
+      now: () => nowMs,
+      setInterval: () => ({ unref() {} }),
+      clearInterval: () => {},
+      batchStaggerMs: 0,
+      listPairedServers: () => [],
+      fetchRoster: async () => ({
+        activeAccountId: 'acc-a',
+        selectedAccountId: 'acc-a',
+        accounts: [
+          { id: 'acc-a', email: 'acc-a@example.com', subject: 'sub-a', active: true },
+          { id: 'acc-b', email: 'acc-b@example.com', subject: 'sub-b', active: false }
+        ]
+      }),
+      fetchPausedAccountIds: async () => [],
+      fetchQuota: async () => ({ kind: 'ok', windows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 0, futureReset)] }),
+      fetchQuotaWithCredential: async () => ({ windows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 0, futureReset)] }),
+      fetchGlobalResetFeed: async () => '',
+      fetchResetForecastText: forecastHandler,
+      loadLedger: () => new Map()
+    })
+
+  let externalPayload = ''
+  const ctrl1 = makeCtrl(orca1, async (url) => (url.includes('antigravity-resets.com') ? externalPayload : ''))
+  await ctrl1.loadConfig()
+  await ctrl1.hydrateFromCache()
+  await ctrl1.refresh({ reason: 'poll' })
+  assert.equal(orca1.notifications.filter((n) => /全局|重置/.test(`${n.title ?? ''} ${n.body ?? ''}`)).length, 1)
+
+  externalPayload = JSON.stringify({
+    latest: {
+      id: 'x-2200000000000008000',
+      tweetId: '2200000000000008000',
+      timestamp: '2026-12-29T12:03:00.000Z',
+      models: ['Gemini'],
+      url: 'https://x.com/_mohansolo/status/2200000000000008000',
+      authorHandle: '@_mohansolo',
+      quoteText: 'Official announcement'
+    }
+  })
+  await ctrl1.checkGlobalReset({ force: true, silent: true })
+  assert.equal(orca1.notifications.filter((n) => /全局|重置/.test(`${n.title ?? ''} ${n.body ?? ''}`)).length, 1, 'late external announcement must NOT double-notify')
+  const mergedEpoch = sharedStorage.get(STORAGE_CACHE_KEY)?.resetCoordinator?.activeEpoch
+  assert.ok(mergedEpoch?.externalAliases?.includes('2200000000000008000') || mergedEpoch?.tweetId === '2200000000000008000')
+  ctrl1.dispose()
+
+  // Worker 2 restarts from same persisted storage -> MUST NOT re-notify.
+  const orca2 = createFakeOrca({ autoSwitchEnabled: true, globalResetFeedEnabled: true }, { storage: sharedStorage, secrets: sharedSecrets })
+  const ctrl2 = makeCtrl(orca2, async (url) => (url.includes('antigravity-resets.com') ? externalPayload : ''))
+  await ctrl2.loadConfig()
+  await ctrl2.hydrateFromCache()
+  await ctrl2.checkGlobalReset({ force: true, silent: true })
+  assert.equal(orca2.notifications.filter((n) => /全局|重置/.test(`${n.title ?? ''} ${n.body ?? ''}`)).length, 0, 'restarted worker must honor persisted epoch notificationClaimed')
+  ctrl2.dispose()
+})
+
+test('[Gate 09] decoupled 60s primary feed uses ETag 304 keeping forecast, backs off 1/2/4/8/10m with Retry-After, speeds slow mirrors to 15m, and keeps running when promptLatched', async () => {
+  const mod = await import('./global-reset.mjs')
+  assert.equal(mod.DEFAULT_PRIMARY_RESET_POLL_MS, 60_000)
+  assert.equal(typeof mod.fetchResetFeedConditional, 'function', 'global-reset.mjs must export fetchResetFeedConditional')
+
+  // Conditional request sends If-None-Match and returns notModified on 304.
+  let capturedHeaders = null
+  const res304 = await mod.fetchResetFeedConditional(mod.DEFAULT_ANTIGRAVITY_RESETS_URL, {
+    etag: '"v1-etag"',
+    fetch: async (_url, init) => {
+      capturedHeaders = init?.headers ?? {}
+      return { ok: false, status: 304, headers: { get: () => null }, text: async () => '' }
+    }
+  })
+  assert.equal(capturedHeaders['If-None-Match'] ?? capturedHeaders['if-none-match'], '"v1-etag"')
+  assert.equal(res304.status, 304)
+  assert.equal(res304.notModified, true)
+
+  // Controller E2E: primary polls every 60s independently of 15m agy, preserves summary on 304,
+  // backs off on failure (respecting Retry-After), speeds slow mirrors from 60m to 15m after >=2 failures,
+  // continues when promptLatched, and respects persisted nextDueAt across restart.
+  let nowMs = Date.parse('2026-12-29T12:00:00.000Z')
+  const intervals = []
+  const reqs = []
+  let primaryMode = '200'
+  let agyPrompt = false
+
+  const orca = createFakeOrca({ autoSwitchEnabled: false, globalResetFeedEnabled: true })
+  const makeForecastFn = async (url, meta = {}) => {
+    reqs.push({ url, at: nowMs, etag: meta?.etag ?? null })
+    if (url === mod.DEFAULT_ANTIGRAVITY_RESETS_URL) {
+      if (primaryMode === '304') {
+        return { status: 304, notModified: true, etag: '"agy-etag"', body: '' }
+      }
+      if (primaryMode === '429') {
+        const err = new Error('HTTP 429')
+        err.status = 429
+        err.retryAfterMs = 3 * 60_000
+        throw err
+      }
+      return {
+        status: 200,
+        notModified: false,
+        etag: '"agy-etag"',
+        body: JSON.stringify({ upcomingReset: { title: 'Forecast check' } })
+      }
+    }
+    if (url === mod.DEFAULT_GEMINI_RESET_FORECAST_URL) {
+      return {
+        status: 200,
+        notModified: false,
+        body: JSON.stringify({
+          sample: { verified_gaps: 19, median_days: 7.0, mean_days: 11.5 },
+          interval_estimate_days: { p25: 2.9, p50: 7.0, p75: 15.8 },
+          estimate_window_utc: { p25_date: '2026-12-27', p50_date: '2026-12-31', p75_date: '2027-01-09' }
+        })
+      }
+    }
+    return { status: 200, notModified: false, body: JSON.stringify({ freshness: { stale_48h: false } }) }
+  }
+
+  const controller = createAgyQuotaController(orca, {
+    now: () => nowMs,
+    setInterval: (fn, ms) => {
+      const handle = { fn, ms, unref() {} }
+      intervals.push(handle)
+      return handle
+    },
+    clearInterval: () => {},
+    listPairedServers: () => [],
+    fetchRoster: async () => ({ activeAccountId: 'acc-a', selectedAccountId: 'acc-a', accounts: [{ id: 'acc-a', email: 'a@example.com', active: true }] }),
+    fetchPausedAccountIds: async () => [],
+    fetchQuota: async () => {
+      if (agyPrompt) return { kind: 'prompt', message: 'interactive prompt' }
+      return { kind: 'ok', windows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 10, '2027-01-03T12:00:00.000Z')] }
+    },
+    fetchGlobalResetFeed: async () => '',
+    fetchResetForecastText: makeForecastFn,
+    loadLedger: () => new Map()
+  })
+
+  await controller.loadConfig()
+  await controller.hydrateFromCache()
+  controller.startPolling()
+  const primaryTimer = intervals.find((h) => h.ms === 60_000)
+  assert.ok(primaryTimer, 'controller must schedule an independent 60s primary reset timer')
+
+  // Tick at +60s with 304 -> summary & intervalStats must be preserved.
+  nowMs += 60_000
+  primaryMode = '304'
+  await primaryTimer.fn()
+  const forecastAfter304 = orca.storage.get(STORAGE_CACHE_KEY)?.resetForecast
+  assert.equal(forecastAfter304?.intervalStats?.medianDays, 7.0)
+
+  // First 429 failure respects Retry-After (3m); second consecutive failure accelerates Tier-2 slow sources from 60m to 15m.
+  nowMs += 60_000
+  primaryMode = '429'
+  await primaryTimer.fn()
+  const primaryState1 = orca.storage.get(STORAGE_CACHE_KEY)?.resetCoordinator?.feedStates?.[mod.DEFAULT_ANTIGRAVITY_RESETS_URL]
+  assert.ok(Date.parse(primaryState1?.nextDueAt ?? '') >= nowMs + 3 * 60_000)
+
+  nowMs += 3 * 60_000
+  const callsBeforeSecondFail = reqs.length
+  await primaryTimer.fn()
+  const primaryState2 = orca.storage.get(STORAGE_CACHE_KEY)?.resetCoordinator?.feedStates?.[mod.DEFAULT_ANTIGRAVITY_RESETS_URL]
+  assert.equal(primaryState2?.consecutiveFailures, 2)
+  const slowState = orca.storage.get(STORAGE_CACHE_KEY)?.resetCoordinator?.feedStates?.[mod.DEFAULT_GEMINI_RESET_STATUS_URL]
+  assert.ok(slowState?.nextDueAt && Date.parse(slowState.nextDueAt) <= nowMs + 15 * 60_000 + 1000, 'slow source must accelerate to <=15m when primary fails >=2 times')
+  assert.ok(reqs.length >= callsBeforeSecondFail)
+
+  // Persisted nextDueAt prevents immediate re-fetch on worker restart.
+  const restartReqs = []
+  const restarted = createAgyQuotaController(
+    createFakeOrca({ autoSwitchEnabled: false, globalResetFeedEnabled: true }, { storage: orca.storage, secrets: orca.secrets }),
+    {
+      now: () => nowMs + 10_000,
+      setInterval: () => ({ unref() {} }),
+      clearInterval: () => {},
+      listPairedServers: () => [],
+      fetchRoster: async () => ({ activeAccountId: 'acc-a', selectedAccountId: 'acc-a', accounts: [{ id: 'acc-a', email: 'a@example.com', active: true }] }),
+      fetchPausedAccountIds: async () => [],
+      fetchQuota: async () => ({ kind: 'ok', windows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 10, '2027-01-03T12:00:00.000Z')] }),
+      fetchGlobalResetFeed: async () => '',
+      fetchResetForecastText: async (url) => {
+        restartReqs.push(url)
+        return { status: 200, notModified: false, body: '{}' }
+      },
+      loadLedger: () => new Map()
+    }
+  )
+  await restarted.loadConfig()
+  await restarted.hydrateFromCache()
+  await restarted.checkGlobalReset({ force: false, silent: true })
+  assert.equal(restartReqs.includes(mod.DEFAULT_ANTIGRAVITY_RESETS_URL), false, 'restarted worker must honor persisted nextDueAt')
+  restarted.dispose()
+
+  // promptLatched stops agy polling while external HTTP timer keeps running.
+  agyPrompt = true
+  await controller.refresh({ reason: 'poll' })
+  const countBeforeLatched = reqs.length
+  nowMs += 10 * 60_000
+  primaryMode = '200'
+  await primaryTimer.fn()
+  assert.ok(reqs.length > countBeforeLatched, 'primary external feed must keep running even when promptLatched')
+  controller.dispose()
+})
+
+test('[Gate 10] remote viewer skips local coordinator, disabled flag stops HTTP, upcomingReset never clears, >24h old event only anchors, and CLI reset-check preserves resetCoordinator', async () => {
+  const mod = await import('./global-reset.mjs')
+  const { runAgyQuotaCli } = await import('./cli.mjs')
+  const { mkdtempSync, rmSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+
+  const nowMs = Date.parse('2026-12-29T12:00:00.000Z')
+
+  // 0) remote viewer mode does NOT run local resetCoordinator / external HTTP polling.
+  {
+    let httpCalls = 0
+    const orca = createFakeOrca({ globalResetFeedEnabled: true })
+    const ctrl = createAgyQuotaController(orca, {
+      now: () => nowMs,
+      setInterval: () => ({ unref() {} }),
+      clearInterval: () => {},
+      hasLocalAgy: async () => false,
+      listPairedServers: () => [{ id: 'srv-remote', name: 'Remote', host: 'remote.example.com' }],
+      invokeRemoteAction: async () => ({ status: 'ok', accounts: [], activeAccountId: null }),
+      fetchGlobalResetFeed: async () => { httpCalls += 1; return '' },
+      fetchResetForecastText: async () => { httpCalls += 1; return '' },
+      loadLedger: () => new Map()
+    })
+    await ctrl.loadConfig()
+    await ctrl.hydrateFromCache()
+    ctrl.startPolling()
+    await ctrl.refresh({ reason: 'poll' })
+    assert.equal(httpCalls, 0, 'remote viewer must not execute local external HTTP reset polling')
+    assert.equal(orca.storage.get(STORAGE_CACHE_KEY)?.resetCoordinator?.activeEpoch ?? null, null)
+    ctrl.dispose()
+  }
+
+  // 1) globalResetFeedEnabled: false stops external HTTP.
+  {
+    let httpCalls = 0
+    const orca = createFakeOrca({ globalResetFeedEnabled: false })
+    const ctrl = createAgyQuotaController(orca, {
+      now: () => nowMs,
+      setInterval: () => ({ unref() {} }),
+      clearInterval: () => {},
+      listPairedServers: () => [],
+      fetchRoster: async () => ({ activeAccountId: 'a', selectedAccountId: 'a', accounts: [{ id: 'a', email: 'a@example.com', active: true }] }),
+      fetchPausedAccountIds: async () => [],
+      fetchQuota: async () => ({ kind: 'ok', windows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 20, '2027-01-03T12:00:00.000Z')] }),
+      fetchGlobalResetFeed: async () => { httpCalls += 1; return '' },
+      fetchResetForecastText: async () => { httpCalls += 1; return '' },
+      loadLedger: () => new Map()
+    })
+    await ctrl.loadConfig()
+    ctrl.startPolling()
+    await ctrl.refresh({ reason: 'poll' })
+    assert.equal(httpCalls, 0)
+    ctrl.dispose()
+  }
+
+  // 2) >24h old unseen historical announcement only records anchor without clearing or notifying.
+  {
+    const orca = createFakeOrca({ globalResetFeedEnabled: true })
+    orca.storage.set(STORAGE_CACHE_KEY, {
+      version: 1,
+      accounts: {
+        'acc-bak': {
+          id: 'acc-bak',
+          email: 'bak@example.com',
+          updatedAt: '2026-12-25T00:00:00.000Z',
+          windows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 65, '2027-01-03T12:00:00.000Z')]
+        }
+      }
+    })
+    const ctrl = createAgyQuotaController(orca, {
+      now: () => nowMs,
+      setInterval: () => ({ unref() {} }),
+      clearInterval: () => {},
+      listPairedServers: () => [],
+      fetchRoster: async () => ({ activeAccountId: 'acc-bak', selectedAccountId: 'acc-bak', accounts: [{ id: 'acc-bak', email: 'bak@example.com', active: true }] }),
+      fetchPausedAccountIds: async () => [],
+      fetchQuota: async () => ({ kind: 'ok', windows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 65, '2027-01-03T12:00:00.000Z')] }),
+      fetchGlobalResetFeed: async () => '',
+      fetchResetForecastText: async (url) =>
+        url === mod.DEFAULT_ANTIGRAVITY_RESETS_URL
+          ? JSON.stringify({
+              latest: {
+                id: 'x-2136233307503525904',
+                tweetId: '2136233307503525904',
+                timestamp: '2026-12-24T22:51:24.000Z', // 4.5 days old (>24h)!
+                models: ['Gemini'],
+                url: 'https://x.com/_mohansolo/status/2136233307503525904',
+                authorHandle: '@_mohansolo',
+                quoteText: 'Old historical reset'
+              },
+              upcomingReset: { title: 'Possible reset soon' }
+            })
+          : '',
+      loadLedger: () => new Map()
+    })
+    await ctrl.loadConfig()
+    await ctrl.hydrateFromCache()
+    await ctrl.checkGlobalReset({ force: false, silent: true })
+    assert.equal(orca.storage.get(STORAGE_CACHE_KEY).accounts['acc-bak'].windows[0].usedPct, 65, 'old >24h announcement & upcomingReset must NOT clear usage')
+    assert.equal(orca.notifications.filter((n) => n.title === 'Gemini 全局额度已重置').length, 0, 'old >24h announcement must NOT pop global reset notification')
+    ctrl.dispose()
+  }
+
+  // 3) CLI reset-check preserves running resetCoordinator state (single-writer safety).
+  const dataDir = mkdtempSync(join(tmpdir(), 'agy-quota-gate10-'))
+  try {
+    const existingCoordinator = {
+      activeEpoch: {
+        epochId: 'gr-active-1',
+        source: 'local-confirm',
+        detectedAt: '2026-12-29T11:55:00.000Z',
+        eventAt: '2026-12-29T11:55:00.000Z',
+        scope: 'all',
+        guid: 'local-confirm-1',
+        tweetId: null,
+        title: 'Local reset',
+        link: null,
+        externalAliases: [],
+        confirmedByAccountIds: ['acc-a', 'acc-b'],
+        notifiedAt: '2026-12-29T11:55:00.000Z',
+        notificationClaimed: true,
+        firstPassDoneAt: null,
+        accounts: {}
+      },
+      recentEpochs: [],
+      confirmState: { negativeRetryByAccountId: {} },
+      feedStates: { 'https://antigravity-resets.com/api/v1/status': { etag: '"keep-me"', nextDueAt: '2026-12-29T12:01:00.000Z', consecutiveFailures: 0, lastParsed: null } }
+    }
+    writeFileSync(join(dataDir, 'settings.json'), JSON.stringify({ globalResetFeedUrl: 'https://resetgemini.com/rss.xml', subscriptionCsvPath: '/tmp/none.csv' }))
+    writeFileSync(
+      join(dataDir, 'storage.json'),
+      JSON.stringify({
+        [STORAGE_CACHE_KEY]: {
+          version: 1,
+          accounts: {
+            'acc-a': { id: 'acc-a', email: 'a@example.com', updatedAt: '2026-12-29T11:00:00.000Z', windows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 50, '2027-01-03T12:00:00.000Z')] }
+          },
+          resetCoordinator: existingCoordinator
+        }
+      })
+    )
+    await runAgyQuotaCli(['reset-check', '--json'], {
+      dataDir,
+      now: () => nowMs,
+      listRoster: async () => ({ activeAccountId: 'acc-a', selectedAccountId: 'acc-a', accounts: [{ id: 'acc-a', email: 'a@example.com', origin: 'orca', active: true }] }),
+      fetchFeed: async () =>
+        `<rss><channel><item><title>Gemini quota reset (all plans)</title><category>reset</category><guid>resetgemini-2200000000000010000</guid><pubDate>Tue, 29 Dec 2026 11:58:00 GMT</pubDate></item></channel></rss>`,
+      restartPlugin: async () => false
+    })
+    const persisted = JSON.parse(readFileSync(join(dataDir, 'storage.json'), 'utf8'))[STORAGE_CACHE_KEY]
+    assert.deepEqual(persisted.resetCoordinator?.activeEpoch?.epochId, 'gr-active-1')
+    assert.equal(persisted.resetCoordinator?.feedStates?.['https://antigravity-resets.com/api/v1/status']?.etag, '"keep-me"')
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true })
+  }
+})
+
+test('[Gate 11] 48h expiry probe enforces DST-exact 48h bounds, rejects globalResetAt/bare-updatedAt spoofing, probes initially even in reset-only mode, rechecks every 2h, and kicks blocked', async () => {
+  const mod = await import('./global-reset.mjs')
+  const { execFileSync } = await import('node:child_process')
+
+  assert.equal(mod.EXPIRY_GRACE_DAYS, 2)
+  assert.equal(mod.EXPIRY_PROBE_GRACE_HOURS, 48)
+  assert.equal(mod.EXPIRY_PROBE_GRACE_MS, 48 * 3600_000)
+  assert.equal(mod.EXPIRY_PROBE_RECHECK_MS, 2 * 3600_000)
+
+  // DST exact 48h check (spring-forward 2026-03-07 and fall-back 2026-10-31 in America/New_York).
+  const dstOutput = execFileSync(
+    process.execPath,
+    [
+      '--input-type=module',
+      '-e',
+      `import assert from 'node:assert/strict';
+       import { accountExpiryBounds } from ${JSON.stringify(join(PLUGIN_DIR, 'global-reset.mjs'))};
+       for (const d of ['2026-03-07', '2026-10-31']) {
+         const b = accountExpiryBounds({ expiresAt: d, autoRenew: false });
+         assert.equal(b.hardDeathMs - b.nominalEndMs, 48 * 3600_000, d);
+       }`
+    ],
+    { env: { ...process.env, TZ: 'America/New_York' }, encoding: 'utf8' }
+  )
+  assert.equal(dstOutput, '')
+
+  // Projection (globalResetAt) or bare updatedAt > nominalEndMs without expiryProbe MUST NOT verify probe!
+  const endOfDay23 = new Date(2026, 11, 23, 23, 59, 59, 999).getTime()
+  const nowMs = new Date(2026, 11, 24, 12, 0, 0).getTime()
+  const spoofedAccount = {
+    id: 'acc-spoof',
+    email: 'spoof@example.com',
+    expiresAt: '2026-12-23',
+    autoRenew: false,
+    updatedAt: new Date(nowMs - 5 * 60_000).toISOString(),
+    windows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 0, '2026-12-30T00:00:00.000Z', { globalResetAt: new Date(nowMs - 5 * 60_000).toISOString() })]
+  }
+  assert.equal(
+    mod.isAccountExpiryProbeVerified(spoofedAccount, nowMs),
+    false,
+    'bare updatedAt or globalResetAt projection without real expiryProbe MUST NOT satisfy isAccountExpiryProbeVerified'
+  )
+
+  // Changed expiresAt invalidates stale expiryProbe.nominalEndMs; mismatched identity invalidates probe.
+  assert.equal(
+    mod.isAccountExpiryProbeVerified(
+      {
+        ...spoofedAccount,
+        expiresAt: '2026-12-24',
+        expiryProbe: { probedAt: new Date(nowMs - 5 * 60_000).toISOString(), nominalEndMs: endOfDay23, status: 'alive', identity: 'spoof@example.com' }
+      },
+      new Date(2026, 11, 25, 12, 0, 0).getTime()
+    ),
+    false
+  )
+  assert.equal(
+    mod.isAccountExpiryProbeVerified(
+      {
+        ...spoofedAccount,
+        expiryProbe: { probedAt: new Date(nowMs - 5 * 60_000).toISOString(), nominalEndMs: endOfDay23, status: 'alive', identity: 'other@example.com' }
+      },
+      nowMs
+    ),
+    false
+  )
+
+  // Controller E2E: initial probe runs even in reset-only mode; alive rechecks every 2h; blocked kicks out immediately.
+  let ctrlNowMs = new Date(2026, 11, 24, 12, 0, 0).getTime()
+  const probeReasons = []
+  let probeReturn = 'alive'
+  const orca = createFakeOrca({ autoSwitchEnabled: false, globalResetFeedEnabled: false })
+  orca.secrets.set(secretKeyForAccount('acc-grace'), makeCredJson({ email: 'grace@example.com', subject: 'sub-grace', accessToken: 'tok-grace' }))
+  orca.storage.set(STORAGE_CACHE_KEY, {
+    version: 1,
+    accounts: {
+      'acc-active': { id: 'acc-active', email: 'active@example.com', updatedAt: new Date(ctrlNowMs - 5 * 60_000).toISOString(), windows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 10, '2026-12-30T00:00:00.000Z')] },
+      'acc-grace': { id: 'acc-grace', email: 'grace@example.com', updatedAt: new Date(endOfDay23 - 3600_000).toISOString(), windows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 20, '2026-12-30T00:00:00.000Z')] }
+    },
+    credentialAccountIds: ['acc-grace']
+  })
+  const ctrl = createAgyQuotaController(orca, {
+    now: () => ctrlNowMs,
+    setInterval: () => ({ unref() {} }),
+    clearInterval: () => {},
+    listPairedServers: () => [],
+    fetchRoster: async () => ({
+      activeAccountId: 'acc-active',
+      selectedAccountId: 'acc-active',
+      accounts: [
+        { id: 'acc-active', email: 'active@example.com', subject: 'sub-active', active: true },
+        { id: 'acc-grace', email: 'grace@example.com', subject: 'sub-grace', active: false }
+      ]
+    }),
+    fetchPausedAccountIds: async () => [],
+    fetchQuota: async () => ({ kind: 'ok', windows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 10, '2026-12-30T00:00:00.000Z')] }),
+    fetchQuotaWithCredential: async () => {
+      probeReasons.push(ctrlNowMs)
+      if (probeReturn === 'blocked') {
+        const err = new Error('service disabled')
+        err.kind = 'tos_disabled'
+        throw err
+      }
+      return { windows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 20, '2026-12-30T00:00:00.000Z')] }
+    },
+    loadLedger: () => new Map([['grace@example.com', { expiresAt: '2026-12-23', autoRenew: false }]]),
+    fetchGlobalResetFeed: async () => '',
+    fetchResetForecastText: async () => ''
+  })
+  await ctrl.loadConfig()
+  await ctrl.hydrateFromCache()
+  await ctrl.refresh({ reason: 'poll' })
+  assert.equal(probeReasons.length, 1, 'unverified 48h grace account must trigger expiry_grace_initial_probe on poll')
+  assert.equal(orca.storage.get(STORAGE_CACHE_KEY).accounts['acc-grace'].expiryProbe?.status, 'alive')
+
+  ctrlNowMs += 60 * 60_000 // +1h (<2h) -> no recheck yet
+  await ctrl.refresh({ reason: 'poll' })
+  assert.equal(probeReasons.length, 1)
+
+  ctrlNowMs += 60 * 60_000 // +2h -> expiry_grace_recheck fires; returns blocked -> status='blocked'
+  probeReturn = 'blocked'
+  await ctrl.refresh({ reason: 'poll' })
+  assert.equal(probeReasons.length, 2)
+  assert.equal(orca.storage.get(STORAGE_CACHE_KEY).accounts['acc-grace'].expiryProbe?.status, 'blocked')
+  ctrl.dispose()
+})
+
+test('[Gate 12] verified 48h grace account preempts healthy active immediately (bypassing 2h margin and 8% buffer), guards dual-grace/manual-lock/thresholds, and rescues past-48h active', async () => {
+  const { evaluateProactiveSwitch, selectBestSwitchCandidate } = await import('./global-reset.mjs')
+  const nowMs = new Date(2026, 11, 24, 12, 0, 0).getTime()
+  const endOfDay23 = new Date(2026, 11, 23, 23, 59, 59, 999).getTime()
+
+  const healthyActive = {
+    id: 'acc-active',
+    email: 'active@example.com',
+    origin: 'orca',
+    active: true,
+    inSwitchPool: true,
+    updatedAt: new Date(nowMs - 5 * 60_000).toISOString(),
+    windows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 10, new Date(nowMs + 1 * 3600_000).toISOString())]
+  }
+  const verifiedGrace94 = {
+    id: 'acc-grace',
+    email: 'grace@example.com',
+    origin: 'orca',
+    active: false,
+    inSwitchPool: true,
+    expiresAt: '2026-12-23',
+    autoRenew: false,
+    updatedAt: new Date(nowMs - 5 * 60_000).toISOString(),
+    expiryProbe: {
+      probedAt: new Date(nowMs - 5 * 60_000).toISOString(),
+      nominalEndMs: endOfDay23,
+      status: 'alive',
+      identity: 'grace@example.com'
+    },
+    windows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 94, new Date(nowMs + 5 * 86_400_000).toISOString())]
+  }
+
+  // Verified 48h grace account at 94% used (inside 98% threshold, OUTSIDE 90% proactive 8% buffer) MUST preempt immediately!
+  const preempt = evaluateProactiveSwitch({
+    activeAccount: healthyActive,
+    accounts: [healthyActive, verifiedGrace94],
+    maxUsedPct: 98,
+    nowMs
+  })
+  assert.equal(preempt.shouldSwitch, true, 'verified 48h account at 94% must bypass 8% proactive buffer and 2h due margin')
+  assert.equal(preempt.reason, 'expiry_grace_alive')
+  assert.equal(preempt.candidate?.id, 'acc-grace')
+
+  // Dual-grace guard: when active is ALSO inside 48h probe window, do NOT preempt (no ping-pong).
+  const activeInGrace = {
+    ...healthyActive,
+    expiresAt: '2026-12-23',
+    autoRenew: false,
+    expiryProbe: {
+      probedAt: new Date(nowMs - 5 * 60_000).toISOString(),
+      nominalEndMs: endOfDay23,
+      status: 'alive',
+      identity: 'active@example.com'
+    }
+  }
+  assert.equal(
+    evaluateProactiveSwitch({
+      activeAccount: activeInGrace,
+      accounts: [activeInGrace, verifiedGrace94],
+      maxUsedPct: 98,
+      nowMs
+    }).shouldSwitch,
+    false
+  )
+
+  // Manual lock guard.
+  assert.equal(
+    evaluateProactiveSwitch({
+      activeAccount: healthyActive,
+      accounts: [healthyActive, verifiedGrace94],
+      maxUsedPct: 98,
+      nowMs,
+      manualLockActive: true
+    }).shouldSwitch,
+    false
+  )
+
+  // Candidate at threshold (98%) or Tier 1 (5h >= 90%) MUST NOT preempt.
+  assert.equal(
+    evaluateProactiveSwitch({
+      activeAccount: healthyActive,
+      accounts: [
+        healthyActive,
+        { ...verifiedGrace94, windows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 98, new Date(nowMs + 5 * 86_400_000).toISOString())] }
+      ],
+      maxUsedPct: 98,
+      nowMs
+    }).shouldSwitch,
+    false
+  )
+  assert.equal(
+    evaluateProactiveSwitch({
+      activeAccount: healthyActive,
+      accounts: [
+        healthyActive,
+        {
+          ...verifiedGrace94,
+          windows: [
+            makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 20, new Date(nowMs + 5 * 86_400_000).toISOString()),
+            makeGateWindow('gemini-5h', 'Gemini', '5h', 90, new Date(nowMs + 2 * 3600_000).toISOString())
+          ]
+        }
+      ],
+      maxUsedPct: 98,
+      nowMs
+    }).shouldSwitch,
+    false
+  )
+
+  // Active past 48h hard expiry -> passive rescue selects healthy non-expired candidate.
+  const hardExpiredActive = { ...healthyActive, expiresAt: '2026-12-21', autoRenew: false }
+  const healthyBackup = {
+    id: 'acc-healthy',
+    email: 'healthy@example.com',
+    origin: 'orca',
+    active: false,
+    inSwitchPool: true,
+    updatedAt: new Date(nowMs - 5 * 60_000).toISOString(),
+    windows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 10, new Date(nowMs + 5 * 86_400_000).toISOString())]
+  }
+  const rescue = selectBestSwitchCandidate([hardExpiredActive, healthyBackup], {
+    nowMs,
+    maxUsedPct: 98,
+    currentAccountId: hardExpiredActive.id
+  })
+  assert.equal(rescue.candidate?.id, 'acc-healthy')
+})
+
+test('[Fix 1] fetchResetFeedConditional parses HTTP proxy tunnel headers (200 Connection established), 304, 200+etag+body, 429+retry-after, and 302 redirect chains', async () => {
+  const { fetchResetFeedConditional, DEFAULT_ANTIGRAVITY_RESETS_URL } = await import('./global-reset.mjs')
+  const makeMockExec = (rawStdout) => (_cmd, _args, _opts, cb) => cb(null, rawStdout, '')
+
+  // 1) Proxy tunnel + HTTP/2 304 Not Modified
+  const r304 = await fetchResetFeedConditional(DEFAULT_ANTIGRAVITY_RESETS_URL, {
+    etag: '"old-etag"',
+    exec: makeMockExec('HTTP/1.1 200 Connection established\r\nProxy-Agent: test\r\n\r\nHTTP/2 304\r\netag: "new-etag"\r\n\r\n')
+  })
+  assert.equal(r304.status, 304)
+  assert.equal(r304.notModified, true)
+  assert.equal(r304.etag, '"new-etag"')
+  assert.equal(r304.body, '')
+
+  // 2) Proxy tunnel + HTTP/2 200 with etag and clean JSON body
+  const r200 = await fetchResetFeedConditional(DEFAULT_ANTIGRAVITY_RESETS_URL, {
+    exec: makeMockExec('HTTP/1.1 200 Connection established\r\n\r\nHTTP/2 200\r\netag: "v2"\r\ncontent-type: application/json\r\n\r\n{"ok":true,"n":42}')
+  })
+  assert.equal(r200.status, 200)
+  assert.equal(r200.notModified, false)
+  assert.equal(r200.etag, '"v2"')
+  assert.equal(r200.body, '{"ok":true,"n":42}')
+
+  // 3) Proxy tunnel + 302 redirect + second tunnel + HTTP/2 200
+  const rRedirect = await fetchResetFeedConditional(DEFAULT_ANTIGRAVITY_RESETS_URL, {
+    exec: makeMockExec(
+      'HTTP/1.1 200 Connection established\r\n\r\n' +
+        'HTTP/1.1 302 Found\r\nLocation: https://antigravity-resets.com/api/v1/status?v=2\r\n\r\n' +
+        'HTTP/1.1 200 Connection established\r\n\r\n' +
+        'HTTP/2 200\r\netag: "redir-etag"\r\n\r\n{"redirected":true}'
+    )
+  })
+  assert.equal(rRedirect.status, 200)
+  assert.equal(rRedirect.notModified, false)
+  assert.equal(rRedirect.etag, '"redir-etag"')
+  assert.equal(rRedirect.body, '{"redirected":true}')
+
+  // 4) Proxy tunnel + HTTP/2 429 with retry-after: 120
+  await assert.rejects(
+    () =>
+      fetchResetFeedConditional(DEFAULT_ANTIGRAVITY_RESETS_URL, {
+        nowMs: Date.parse('2026-12-29T12:00:00.000Z'),
+        exec: makeMockExec('HTTP/1.1 200 Connection established\r\n\r\nHTTP/2 429\r\nretry-after: 120\r\n\r\ntoo many requests')
+      }),
+    (err) => err.kind === 'reset_feed_error' && err.status === 429 && err.retryAfterMs === 120_000
+  )
+})
+
+test('[Fix 2] failed live/sandbox reconcile never marks projected 0% as reconciled, keeps pendingVerify blocking switches, and preserves propagation_recheck attempts on transient errors', async () => {
+  let nowMs = Date.parse('2026-12-29T12:00:00.000Z')
+  const futureReset = '2027-01-03T12:00:00.000Z'
+  const switched = []
+  const orca = createFakeOrca({ autoSwitchEnabled: true, globalResetFeedEnabled: true })
+  orca.secrets.set(secretKeyForAccount('acc-bak'), makeCredJson({ email: 'bak@example.com', subject: 'sub-bak', accessToken: 'tok-bak' }))
+  orca.storage.set(STORAGE_CACHE_KEY, {
+    version: 1,
+    accounts: {
+      'acc-active': {
+        id: 'acc-active',
+        email: 'active@example.com',
+        updatedAt: '2026-12-29T11:30:00.000Z',
+        windows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 99, futureReset)]
+      },
+      'acc-bak': {
+        id: 'acc-bak',
+        email: 'bak@example.com',
+        updatedAt: '2026-12-29T11:30:00.000Z',
+        windows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 80, '2026-12-31T12:00:00.000Z')]
+      }
+    },
+    credentialAccountIds: ['acc-bak'],
+    autoSwitchPanelOverride: true
+  })
+
+  const ctrl = createAgyQuotaController(orca, {
+    now: () => nowMs,
+    setInterval: () => ({ unref() {} }),
+    clearInterval: () => {},
+    batchStaggerMs: 0,
+    listPairedServers: () => [],
+    fetchRoster: async () => ({
+      activeAccountId: 'acc-active',
+      selectedAccountId: 'acc-active',
+      accounts: [
+        { id: 'acc-active', email: 'active@example.com', subject: 'sub-active', active: true },
+        { id: 'acc-bak', email: 'bak@example.com', subject: 'sub-bak', active: false }
+      ]
+    }),
+    fetchPausedAccountIds: async () => [],
+    fetchQuota: async () => {
+      const err = new Error('network timeout')
+      err.kind = 'fetch_error'
+      throw err
+    },
+    fetchQuotaWithCredential: async () => {
+      const err = new Error('ETIMEDOUT')
+      err.kind = 'fetch_error'
+      throw err
+    },
+    selectOrcaAccount: async (id) => { switched.push(id) },
+    fetchGlobalResetFeed: async () => '',
+    fetchResetForecastText: async (url) =>
+      url.includes('antigravity-resets.com')
+        ? JSON.stringify({
+            latest: {
+              id: 'x-2200000000000009001',
+              tweetId: '2200000000000009001',
+              timestamp: '2026-12-29T11:59:00.000Z',
+              models: ['Gemini'],
+              url: 'https://x.com/_mohansolo/status/2200000000000009001',
+              authorHandle: '@_mohansolo',
+              quoteText: 'Reset!'
+            }
+          })
+        : '',
+    loadLedger: () => new Map()
+  })
+
+  await ctrl.loadConfig()
+  await ctrl.hydrateFromCache()
+  await ctrl.checkGlobalReset({ force: true, silent: true })
+
+  const epoch = orca.storage.get(STORAGE_CACHE_KEY)?.resetCoordinator?.activeEpoch
+  assert.equal(epoch.accounts['acc-active'].state, 'failed', 'failed live reconcile must NOT be reconciled')
+  assert.equal(epoch.accounts['acc-bak'].state, 'failed', 'failed sandbox reconcile must NOT be reconciled')
+  const stateAfter = ctrl.getPublicState()
+  const activeView = stateAfter.accounts.find((a) => a.id === 'acc-active')
+  const bakView = stateAfter.accounts.find((a) => a.id === 'acc-bak')
+  assert.equal(activeView?.pendingVerify, true, 'failed acc-active must stay pendingVerify')
+  assert.equal(bakView?.pendingVerify, true, 'failed acc-bak must stay pendingVerify')
+  assert.deepEqual(switched, [], 'failed reconcile must block auto-switching onto projected 0%')
+  ctrl.dispose()
+
+  // Part B: propagation_recheck遇网络瞬态错不白耗attempts
+  const orca2 = createFakeOrca({ autoSwitchEnabled: false, globalResetFeedEnabled: false })
+  orca2.secrets.set(secretKeyForAccount('acc-bak'), makeCredJson({ email: 'bak@example.com', subject: 'sub-bak', accessToken: 'tok-bak' }))
+  orca2.storage.set(STORAGE_CACHE_KEY, {
+    version: 1,
+    accounts: {
+      'acc-active': { id: 'acc-active', email: 'active@example.com', updatedAt: '2026-12-29T11:59:00.000Z', windows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 0, futureReset)] },
+      'acc-bak': { id: 'acc-bak', email: 'bak@example.com', subject: 'sub-bak', updatedAt: '2026-12-29T12:00:00.000Z', windows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 45, futureReset)] }
+    },
+    credentialAccountIds: ['acc-bak'],
+    resetCoordinator: {
+      activeEpoch: {
+        epochId: 'gr-recheck-1',
+        source: 'external',
+        detectedAt: '2026-12-29T12:00:00.000Z',
+        eventAt: '2026-12-29T11:59:00.000Z',
+        scope: 'all',
+        guid: 'antigravity-resets-2200000000000009002',
+        tweetId: '2200000000000009002',
+        title: 'Reset',
+        link: null,
+        externalAliases: [],
+        confirmedByAccountIds: [],
+        notifiedAt: '2026-12-29T12:00:00.000Z',
+        notificationClaimed: true,
+        firstPassDoneAt: '2026-12-29T12:00:10.000Z',
+        accounts: {
+          'acc-active': { state: 'reconciled', attempts: 1, nextRetryAt: null, lastCheckedAt: '2026-12-29T12:00:05.000Z', observedUsedPct: 0, note: null },
+          'acc-bak': { state: 'propagation_recheck', attempts: 1, nextRetryAt: '2026-12-29T12:05:00.000Z', lastCheckedAt: '2026-12-29T12:00:05.000Z', observedUsedPct: 45, note: 'suspected_propagation_delay' }
+        }
+      },
+      recentEpochs: [],
+      confirmState: { negativeRetryByAccountId: {} },
+      feedStates: {}
+    }
+  })
+  nowMs = Date.parse('2026-12-29T12:06:00.000Z')
+  const ctrl2 = createAgyQuotaController(orca2, {
+    now: () => nowMs,
+    setInterval: () => ({ unref() {} }),
+    clearInterval: () => {},
+    batchStaggerMs: 0,
+    listPairedServers: () => [],
+    fetchRoster: async () => ({
+      activeAccountId: 'acc-active',
+      selectedAccountId: 'acc-active',
+      accounts: [
+        { id: 'acc-active', email: 'active@example.com', subject: 'sub-active', active: true },
+        { id: 'acc-bak', email: 'bak@example.com', subject: 'sub-bak', active: false }
+      ]
+    }),
+    fetchPausedAccountIds: async () => [],
+    fetchQuota: async () => ({ kind: 'ok', windows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 0, futureReset)] }),
+    fetchQuotaWithCredential: async () => {
+      const err = new Error('network timeout')
+      err.kind = 'fetch_error'
+      throw err
+    },
+    loadLedger: () => new Map()
+  })
+  await ctrl2.loadConfig()
+  await ctrl2.hydrateFromCache()
+  await ctrl2.refresh({ reason: 'poll' })
+  const bakEpoch = orca2.storage.get(STORAGE_CACHE_KEY)?.resetCoordinator?.activeEpoch?.accounts?.['acc-bak']
+  assert.equal(bakEpoch.state, 'propagation_recheck', 'transient error must keep propagation_recheck')
+  assert.equal(bakEpoch.attempts, 1, 'transient error must NOT burn propagation_recheck attempts')
+  assert.ok(Date.parse(bakEpoch.nextRetryAt) > nowMs, 'transient error must defer nextRetryAt')
+  ctrl2.dispose()
+})
+
+test('[Fix 3] restarted worker automatically resumes unfinished activeEpoch pending accounts and fills firstPassDoneAt', async () => {
+  const nowMs = Date.parse('2026-12-29T12:10:00.000Z')
+  const futureReset = '2027-01-03T12:00:00.000Z'
+  let bakProbeCalls = 0
+  const orca = createFakeOrca({ autoSwitchEnabled: false, globalResetFeedEnabled: false })
+  orca.secrets.set(secretKeyForAccount('acc-bak'), makeCredJson({ email: 'bak@example.com', subject: 'sub-bak', accessToken: 'tok-bak' }))
+  orca.storage.set(STORAGE_CACHE_KEY, {
+    version: 1,
+    accounts: {
+      'acc-active': { id: 'acc-active', email: 'active@example.com', updatedAt: '2026-12-29T12:01:00.000Z', windows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 0, futureReset)] },
+      'acc-bak': { id: 'acc-bak', email: 'bak@example.com', updatedAt: '2026-12-29T11:30:00.000Z', windows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 0, futureReset)] }
+    },
+    credentialAccountIds: ['acc-bak'],
+    resetCoordinator: {
+      activeEpoch: {
+        epochId: 'gr-restart-resume-1',
+        source: 'external',
+        detectedAt: '2026-12-29T12:00:00.000Z',
+        eventAt: '2026-12-29T11:59:00.000Z',
+        scope: 'all',
+        guid: 'antigravity-resets-2200000000000009003',
+        tweetId: '2200000000000009003',
+        title: 'Reset before restart',
+        link: null,
+        externalAliases: [],
+        confirmedByAccountIds: [],
+        notifiedAt: '2026-12-29T12:00:00.000Z',
+        notificationClaimed: true,
+        firstPassDoneAt: null,
+        accounts: {
+          'acc-active': { state: 'reconciled', attempts: 1, nextRetryAt: null, lastCheckedAt: '2026-12-29T12:01:00.000Z', observedUsedPct: 0, note: null },
+          'acc-bak': { state: 'pending', attempts: 0, nextRetryAt: null, lastCheckedAt: null, observedUsedPct: null, note: null }
+        }
+      },
+      recentEpochs: [],
+      confirmState: { negativeRetryByAccountId: {} },
+      feedStates: {}
+    }
+  })
+
+  const ctrl = createAgyQuotaController(orca, {
+    now: () => nowMs,
+    setInterval: () => ({ unref() {} }),
+    clearInterval: () => {},
+    batchStaggerMs: 0,
+    listPairedServers: () => [],
+    fetchRoster: async () => ({
+      activeAccountId: 'acc-active',
+      selectedAccountId: 'acc-active',
+      accounts: [
+        { id: 'acc-active', email: 'active@example.com', subject: 'sub-active', active: true },
+        { id: 'acc-bak', email: 'bak@example.com', subject: 'sub-bak', active: false }
+      ]
+    }),
+    fetchPausedAccountIds: async () => [],
+    fetchQuota: async () => ({ kind: 'ok', windows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 0, futureReset)] }),
+    fetchQuotaWithCredential: async () => {
+      bakProbeCalls += 1
+      return { windows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 0, futureReset)] }
+    },
+    loadLedger: () => new Map()
+  })
+
+  await ctrl.loadConfig()
+  await ctrl.hydrateFromCache()
+  await ctrl.refresh({ reason: 'startup' })
+
+  const epoch = orca.storage.get(STORAGE_CACHE_KEY)?.resetCoordinator?.activeEpoch
+  assert.equal(bakProbeCalls, 1, 'restarted worker must resume pending sandbox reconcile for acc-bak')
+  assert.equal(epoch.accounts['acc-bak'].state, 'reconciled')
+  assert.ok(epoch.firstPassDoneAt, 'firstPassDoneAt must be filled after resumed pass completes')
+  assert.equal(orca.notifications.filter((n) => n.title === 'Gemini 全局额度已重置').length, 0, 'already-claimed epoch must not re-notify')
+  ctrl.dispose()
+})
+
+test('[Fix 4] slow pre-epoch runRefresh response (80%) is discarded and never overwrites reconciled 0% cache or state.windows', async () => {
+  let nowMs = Date.parse('2026-12-29T12:00:00.000Z')
+  const futureReset = '2027-01-03T12:00:00.000Z'
+  const slowFetchDeferred = makeGateDeferred()
+  let quotaCalls = 0
+  const orca = createFakeOrca({ autoSwitchEnabled: false, globalResetFeedEnabled: true })
+  orca.storage.set(STORAGE_CACHE_KEY, {
+    version: 1,
+    accounts: {
+      'acc-active': {
+        id: 'acc-active',
+        email: 'active@example.com',
+        updatedAt: '2026-12-29T11:50:00.000Z',
+        windows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 80, futureReset)]
+      }
+    }
+  })
+
+  const ctrl = createAgyQuotaController(orca, {
+    now: () => nowMs,
+    setInterval: () => ({ unref() {} }),
+    clearInterval: () => {},
+    batchStaggerMs: 0,
+    listPairedServers: () => [],
+    fetchRoster: async () => ({
+      activeAccountId: 'acc-active',
+      selectedAccountId: 'acc-active',
+      accounts: [{ id: 'acc-active', email: 'active@example.com', subject: 'sub-active', active: true }]
+    }),
+    fetchPausedAccountIds: async () => [],
+    fetchQuota: async () => {
+      quotaCalls += 1
+      if (quotaCalls === 1) {
+        await slowFetchDeferred.promise
+        return { kind: 'ok', windows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 80, futureReset)] }
+      }
+      return { kind: 'ok', windows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 0, futureReset)] }
+    },
+    fetchGlobalResetFeed: async () => '',
+    fetchResetForecastText: async (url) =>
+      url.includes('antigravity-resets.com')
+        ? JSON.stringify({
+            latest: {
+              id: 'x-2200000000000009004',
+              tweetId: '2200000000000009004',
+              timestamp: '2026-12-29T12:01:00.000Z',
+              models: ['Gemini'],
+              url: 'https://x.com/_mohansolo/status/2200000000000009004',
+              authorHandle: '@_mohansolo',
+              quoteText: 'Reset mid-refresh!'
+            }
+          })
+        : '',
+    loadLedger: () => new Map()
+  })
+
+  await ctrl.loadConfig()
+  await ctrl.hydrateFromCache()
+
+  // Start slow live runRefresh at 12:00:00 (before epoch).
+  const slowRefresh = ctrl.refresh({ reason: 'poll' })
+  await new Promise((r) => setImmediate(r))
+  assert.equal(quotaCalls, 1)
+
+  // At 12:02:00 global reset confirms and reconciles acc-active to 0%.
+  nowMs = Date.parse('2026-12-29T12:02:00.000Z')
+  await ctrl.checkGlobalReset({ force: true, silent: true })
+  assert.equal(orca.storage.get(STORAGE_CACHE_KEY).accounts['acc-active'].windows[0].usedPct, 0)
+  assert.equal(ctrl.getPublicState().windows[0].usedPct, 0)
+
+  // Now the pre-epoch slow runRefresh resolves with stale 80%.
+  nowMs = Date.parse('2026-12-29T12:03:00.000Z')
+  slowFetchDeferred.resolve()
+  await slowRefresh
+
+  assert.equal(orca.storage.get(STORAGE_CACHE_KEY).accounts['acc-active'].windows[0].usedPct, 0, 'pre-epoch 80% must NOT overwrite reconciled 0% in cache')
+  assert.equal(ctrl.getPublicState().windows[0].usedPct, 0, 'pre-epoch 80% must NOT overwrite reconciled 0% in state.windows')
+  ctrl.dispose()
+})
+
+test('[Fix 5] live runRefresh does not record expiryProbe: alive when fetchRoster fails or active identity is unknown', async () => {
+  const nowMs = Date.parse('2026-12-29T12:00:00.000Z')
+  const futureReset = '2027-01-03T12:00:00.000Z'
+
+  // Case A: fetchRoster throws (rosterBeforeLive === false)
+  {
+    let rosterCalls = 0
+    const orca = createFakeOrca({ autoSwitchEnabled: false, globalResetFeedEnabled: false })
+    orca.storage.set(STORAGE_CACHE_KEY, {
+      version: 1,
+      accounts: {
+        'acc-active': {
+          id: 'acc-active',
+          email: 'active@example.com',
+          updatedAt: '2026-12-29T11:00:00.000Z',
+          windows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 20, futureReset)],
+          expiryProbe: null
+        }
+      }
+    })
+    const ctrl = createAgyQuotaController(orca, {
+      now: () => nowMs,
+      setInterval: () => ({ unref() {} }),
+      clearInterval: () => {},
+      listPairedServers: () => [],
+      fetchRoster: async () => {
+        rosterCalls += 1
+        if (rosterCalls === 1) {
+          return {
+            activeAccountId: 'acc-active',
+            selectedAccountId: 'acc-active',
+            accounts: [{ id: 'acc-active', email: 'active@example.com', subject: 'sub-active', active: true }]
+          }
+        }
+        throw new Error('roster ipc failed')
+      },
+      fetchPausedAccountIds: async () => [],
+      fetchQuota: async () => ({ kind: 'ok', windows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 25, futureReset)] }),
+      loadLedger: () => new Map([['active@example.com', { expiresAt: '2026-12-28', autoRenew: false }]])
+    })
+    await ctrl.loadConfig()
+    await ctrl.hydrateFromCache()
+    await ctrl.refresh({ reason: 'manual' })
+    assert.equal(orca.storage.get(STORAGE_CACHE_KEY).accounts['acc-active'].expiryProbe ?? null, null, 'failed fetchRoster must NOT write expiryProbe: alive')
+    ctrl.dispose()
+  }
+
+  // Case B: roster returns active account with empty email and empty subject
+  {
+    const orca = createFakeOrca({ autoSwitchEnabled: false, globalResetFeedEnabled: false })
+    const ctrl = createAgyQuotaController(orca, {
+      now: () => nowMs,
+      setInterval: () => ({ unref() {} }),
+      clearInterval: () => {},
+      listPairedServers: () => [],
+      fetchRoster: async () => ({
+        activeAccountId: 'acc-unknown',
+        selectedAccountId: 'acc-unknown',
+        accounts: [{ id: 'acc-unknown', label: 'Unknown', email: null, subject: null, active: true }]
+      }),
+      fetchPausedAccountIds: async () => [],
+      fetchQuota: async () => ({ kind: 'ok', windows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 25, futureReset)] }),
+      loadLedger: () => new Map()
+    })
+    await ctrl.loadConfig()
+    await ctrl.hydrateFromCache()
+    await ctrl.refresh({ reason: 'manual' })
+    assert.equal(orca.storage.get(STORAGE_CACHE_KEY).accounts['acc-unknown'].expiryProbe ?? null, null, 'unknown identity account must NOT write expiryProbe: alive')
+    ctrl.dispose()
+  }
+})
+
+test('[Fix 6] cli switch-next preserves activeEpoch, reset-check skips >24h old events, and new reset staged by CLI is still notified once and reconciled by worker', async () => {
+  const { runAgyQuotaCli } = await import('./cli.mjs')
+  const { mkdtempSync, readFileSync, rmSync, writeFileSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const nowMs = Date.parse('2026-12-29T12:00:00.000Z')
+  const futureReset = '2027-01-03T12:00:00.000Z'
+
+  // 1) switch-next preserves existing activeEpoch & feedStates without overwriting resetCoordinator
+  const dataDir1 = mkdtempSync(join(tmpdir(), 'agy-quota-fix6-switch-'))
+  try {
+    const existingCoordinator = {
+      activeEpoch: {
+        epochId: 'gr-keep-switch-1',
+        source: 'local-confirm',
+        detectedAt: '2026-12-29T11:55:00.000Z',
+        eventAt: '2026-12-29T11:55:00.000Z',
+        scope: 'all',
+        guid: 'local-confirm-keep',
+        tweetId: null,
+        title: 'Keep me',
+        link: null,
+        externalAliases: [],
+        confirmedByAccountIds: ['acc-main'],
+        notifiedAt: '2026-12-29T11:55:00.000Z',
+        notificationClaimed: true,
+        firstPassDoneAt: '2026-12-29T11:56:00.000Z',
+        accounts: {
+          'acc-bak': { state: 'reconciled', attempts: 1, nextRetryAt: null, lastCheckedAt: '2026-12-29T11:56:00.000Z', observedUsedPct: 0, note: null }
+        }
+      },
+      recentEpochs: [],
+      confirmState: { negativeRetryByAccountId: {} },
+      feedStates: { 'https://antigravity-resets.com/api/v1/status': { etag: '"keep-switch"', nextDueAt: null, consecutiveFailures: 0, lastParsed: null } }
+    }
+    writeFileSync(join(dataDir1, 'settings.json'), JSON.stringify({ globalResetFeedUrl: 'https://resetgemini.com/rss.xml', subscriptionCsvPath: '/tmp/none.csv' }))
+    writeFileSync(
+      join(dataDir1, 'storage.json'),
+      JSON.stringify({
+        [STORAGE_CACHE_KEY]: {
+          version: 1,
+          accounts: {
+            'acc-main': { id: 'acc-main', email: 'main@example.com', updatedAt: '2026-12-29T11:50:00.000Z', windows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 99, futureReset)] },
+            'acc-bak': { id: 'acc-bak', email: 'bak@example.com', updatedAt: '2026-12-29T11:56:00.000Z', windows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 5, futureReset)] }
+          },
+          resetCoordinator: existingCoordinator
+        }
+      })
+    )
+    const freshRss = `<rss><channel><item><title>Gemini quota reset (all plans)</title><category>reset</category><guid>resetgemini-2200000000000009010</guid><pubDate>Tue, 29 Dec 2026 11:59:00 GMT</pubDate></item></channel></rss>`
+    const res = await runAgyQuotaCli(['switch-next', '--json'], {
+      dataDir: dataDir1,
+      now: () => nowMs,
+      listRoster: async () => ({
+        activeAccountId: 'acc-main',
+        selectedAccountId: 'acc-main',
+        accounts: [
+          { id: 'acc-main', email: 'main@example.com', origin: 'orca', active: true },
+          { id: 'acc-bak', email: 'bak@example.com', origin: 'orca', active: false }
+        ]
+      }),
+      fetchFeed: async () => freshRss,
+      selectAccount: async () => {},
+      readQuota: async () => ({ windows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 5, futureReset)] }),
+      restartPlugin: async () => false
+    })
+    assert.equal(res.exitCode, 0)
+    assert.equal(res.payload.resetApplied, false, 'switch-next must defer reset when activeEpoch exists')
+    const saved = JSON.parse(readFileSync(join(dataDir1, 'storage.json'), 'utf8'))[STORAGE_CACHE_KEY]
+    assert.equal(saved.resetCoordinator?.activeEpoch?.epochId, 'gr-keep-switch-1')
+    assert.equal(saved.resetCoordinator?.feedStates?.['https://antigravity-resets.com/api/v1/status']?.etag, '"keep-switch"')
+    assert.equal(saved.accounts['acc-bak'].windows[0].usedPct, 5, 'switch-next must not wipe reconciled 5% under activeEpoch')
+  } finally {
+    rmSync(dataDir1, { recursive: true, force: true })
+  }
+
+  // 2) reset-check ignores >24h old event; stages fresh event without claiming notification so worker notifies once and reconciles
+  const dataDir2 = mkdtempSync(join(tmpdir(), 'agy-quota-fix6-reset-'))
+  try {
+    writeFileSync(join(dataDir2, 'settings.json'), JSON.stringify({ globalResetFeedUrl: 'https://resetgemini.com/rss.xml', subscriptionCsvPath: '/tmp/none.csv' }))
+    writeFileSync(
+      join(dataDir2, 'storage.json'),
+      JSON.stringify({
+        [STORAGE_CACHE_KEY]: {
+          version: 1,
+          accounts: {
+            'acc-main': { id: 'acc-main', email: 'main@example.com', updatedAt: '2026-12-28T00:00:00.000Z', windows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 70, futureReset)] },
+            'acc-bak': { id: 'acc-bak', email: 'bak@example.com', updatedAt: '2026-12-28T00:00:00.000Z', windows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 60, futureReset)] }
+          },
+          credentialAccountIds: ['acc-bak']
+        }
+      })
+    )
+    const oldRss = `<rss><channel><item><title>Old Gemini quota reset</title><category>reset</category><guid>resetgemini-2200000000000009020</guid><pubDate>Sat, 26 Dec 2026 00:00:00 GMT</pubDate></item></channel></rss>`
+    const oldRes = await runAgyQuotaCli(['reset-check', '--json'], {
+      dataDir: dataDir2,
+      now: () => nowMs,
+      listRoster: async () => ({
+        activeAccountId: 'acc-main',
+        selectedAccountId: 'acc-main',
+        accounts: [
+          { id: 'acc-main', email: 'main@example.com', subject: 'sub-main', origin: 'orca', active: true },
+          { id: 'acc-bak', email: 'bak@example.com', subject: 'sub-bak', origin: 'orca', active: false }
+        ]
+      }),
+      fetchFeed: async () => oldRss,
+      restartPlugin: async () => false
+    })
+    assert.equal(oldRes.payload.applied, false)
+    assert.equal(oldRes.payload.stale, true)
+    assert.equal(JSON.parse(readFileSync(join(dataDir2, 'storage.json'), 'utf8'))[STORAGE_CACHE_KEY].accounts['acc-main'].windows[0].usedPct, 70)
+
+    const freshRss = `<rss><channel><item><title>Fresh Gemini quota reset</title><category>reset</category><guid>resetgemini-2200000000000009021</guid><pubDate>Tue, 29 Dec 2026 11:50:00 GMT</pubDate></item></channel></rss>`
+    const freshRes = await runAgyQuotaCli(['reset-check', '--json'], {
+      dataDir: dataDir2,
+      now: () => nowMs,
+      listRoster: async () => ({
+        activeAccountId: 'acc-main',
+        selectedAccountId: 'acc-main',
+        accounts: [
+          { id: 'acc-main', email: 'main@example.com', subject: 'sub-main', origin: 'orca', active: true },
+          { id: 'acc-bak', email: 'bak@example.com', subject: 'sub-bak', origin: 'orca', active: false }
+        ]
+      }),
+      fetchFeed: async () => freshRss,
+      restartPlugin: async () => false
+    })
+    assert.equal(freshRes.payload.applied, true)
+    const staged = JSON.parse(readFileSync(join(dataDir2, 'storage.json'), 'utf8'))[STORAGE_CACHE_KEY]
+    assert.equal(staged.resetCoordinator?.activeEpoch?.notificationClaimed, false, 'CLI must leave notificationClaimed=false for worker')
+    assert.equal(staged.resetCoordinator?.activeEpoch?.firstPassDoneAt, null)
+
+    // Worker wakes up with CLI-staged storage and sees the same feed -> MUST notify exactly once & reconcile acc-bak!
+    let bakReconciled = 0
+    const orca = createFakeOrca({ autoSwitchEnabled: false, globalResetFeedEnabled: true })
+    orca.secrets.set(secretKeyForAccount('acc-bak'), makeCredJson({ email: 'bak@example.com', subject: 'sub-bak', accessToken: 'tok-bak' }))
+    orca.storage.set(STORAGE_CACHE_KEY, staged)
+    const ctrl = createAgyQuotaController(orca, {
+      now: () => nowMs,
+      setInterval: () => ({ unref() {} }),
+      clearInterval: () => {},
+      batchStaggerMs: 0,
+      listPairedServers: () => [],
+      fetchRoster: async () => ({
+        activeAccountId: 'acc-main',
+        selectedAccountId: 'acc-main',
+        accounts: [
+          { id: 'acc-main', email: 'main@example.com', subject: 'sub-main', active: true },
+          { id: 'acc-bak', email: 'bak@example.com', subject: 'sub-bak', active: false }
+        ]
+      }),
+      fetchPausedAccountIds: async () => [],
+      fetchQuota: async () => ({ kind: 'ok', windows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 0, futureReset)] }),
+      fetchQuotaWithCredential: async () => {
+        bakReconciled += 1
+        return { windows: [makeGateWindow('gemini-weekly', 'Gemini', 'weekly', 0, futureReset)] }
+      },
+      fetchGlobalResetFeed: async () => freshRss,
+      fetchResetForecastText: async () => '',
+      loadLedger: () => new Map()
+    })
+    await ctrl.loadConfig()
+    await ctrl.hydrateFromCache()
+    await ctrl.checkGlobalReset({ force: true, silent: true })
+    await ctrl.refresh({ reason: 'startup' })
+    assert.equal(orca.notifications.filter((n) => n.title === 'Gemini 全局额度已重置').length, 1, 'worker must emit exactly 1 notification for CLI-staged epoch')
+    assert.equal(bakReconciled, 1, 'worker must reconcile acc-bak once')
+    assert.equal(orca.storage.get(STORAGE_CACHE_KEY).resetCoordinator.activeEpoch.accounts['acc-bak'].state, 'reconciled')
+    assert.ok(orca.storage.get(STORAGE_CACHE_KEY).resetCoordinator.activeEpoch.firstPassDoneAt)
+    ctrl.dispose()
+  } finally {
+    rmSync(dataDir2, { recursive: true, force: true })
+  }
 })

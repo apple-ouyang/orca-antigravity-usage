@@ -1433,21 +1433,25 @@
             : 'Resets in ' + minutes + 'm'
         }
 
-        function formatExpiryInfo(expiresAt, expiryNote, nowMs) {
+        function formatExpiryInfo(expiresAt, expiryNote, nowMs, options) {
           if (!expiresAt) return null
           var m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(expiresAt)
           if (!m) return null
-          var targetDay = Math.floor(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])) / 86400000)
+          var year = Number(m[1])
+          var month = Number(m[2]) - 1
+          var day = Number(m[3])
+          var targetDay = Math.floor(Date.UTC(year, month, day) / 86400000)
           var now = new Date(nowMs)
           var todayDay = localDayIndex(now)
           var delta = targetDay - todayDay
-          var shortDate = Number(m[1]) === now.getFullYear() ? m[2] + '/' + m[3] : expiresAt
+          var shortDate = year === now.getFullYear() ? m[2] + '/' + m[3] : expiresAt
           var zh = isZh()
           var noteText = expiryNote
           if (!zh && noteText) {
             if (noteText === '自动续订') noteText = 'auto-renew'
             else if (noteText === '预计') noteText = 'est.'
           }
+          var autoRenew = Boolean(options && options.autoRenew) || expiryNote === '自动续订'
           var suffix = zh
             ? noteText
               ? shortDate + ' ' + noteText
@@ -1457,9 +1461,39 @@
               : 'exp ' + shortDate
           var label
           var tone = ''
+          var extraFull = ''
           if (delta < 0) {
             label = zh ? '已过期 ' + Math.abs(delta) + ' 天（' + suffix + '）' : 'Expired ' + Math.abs(delta) + 'd ago (' + suffix + ')'
             tone = 'danger'
+            if (options && options.isAntigravity && !autoRenew && delta >= -2) {
+              var probe = options.expiryProbe
+              var nominalEndMs = new Date(year, month, day, 23, 59, 59, 999).getTime()
+              var probeMatchesEnd =
+                !probe ||
+                typeof probe.nominalEndMs !== 'number' ||
+                probe.nominalEndMs === nominalEndMs
+              var probeAfterEnd = true
+              if (probe && probe.probedAt) {
+                var probedAtMs = Date.parse(probe.probedAt)
+                if (Number.isFinite(probedAtMs)) {
+                  probeAfterEnd = probedAtMs > nominalEndMs
+                }
+              }
+              var probeStatus = probe && probeMatchesEnd && probeAfterEnd ? probe.status : null
+              if (probeStatus === 'alive') {
+                extraFull = zh ? ' · 探活可用（优先烧完）' : ' · probed alive (drain first)'
+                label += extraFull
+                tone = 'warning'
+              } else if (probeStatus === 'blocked') {
+                extraFull = zh ? ' · 探活失效' : ' · probe blocked'
+                label += extraFull
+                tone = 'danger'
+              } else {
+                extraFull = zh ? ' · 48h 探活中' : ' · probing (48h grace)'
+                label += extraFull
+                tone = 'warning'
+              }
+            }
           } else if (delta === 0) {
             label = zh ? '今天到期（' + suffix + '）' : 'Expires today (' + suffix + ')'
             tone = 'danger'
@@ -1468,7 +1502,7 @@
             if (delta <= 3) tone = 'danger'
             else if (delta <= 7) tone = 'warning'
           }
-          return { text: label, tone: tone, full: expiresAt + (noteText ? ' · ' + noteText : '') }
+          return { text: label, tone: tone, full: expiresAt + (noteText ? ' · ' + noteText : '') + extraFull }
         }
 
         function toneClass(used, warn) {
@@ -1793,10 +1827,10 @@
           var autoSwitchSummary = zh
             ? '触发条件：① 当前号达到 ' +
               thresholdLabel +
-              ' 或异常时自动救场；② 全局重置、当前号自己重置跳到下周、或池里出现截止早至少 2 小时且余量 ≥ 10% 的健康号时，主动切去先把快重置/快到期（无宽限期、自动续订除外）的额度烧满：'
+              ' 或异常时自动救场；② 全局重置、当前号自己重置跳到下周、或池里出现截止早至少 2 小时且余量 ≥ 10% 的健康号时，主动切去先把快重置/快到期（过期后 48h 内自动探活、确认可用则第一时间抢切烧完，自动续订除外）的额度烧满：'
             : 'Triggers on (1) active account >= ' +
               thresholdLabel +
-              ' or blocked, or (2) proactive Earliest-Deadline-First rotation after global/cycle resets when a healthy pooled account (5h < 90%, >= 10% left) resets or expires (no grace period, auto-renew exempt) at least 2h sooner:'
+              ' or blocked, or (2) proactive Earliest-Deadline-First rotation after global/cycle resets when a healthy pooled account (5h < 90%, >= 10% left) resets or expires (non-auto-renew plans are probed for 48h post-expiry and drained first if alive) at least 2h sooner:'
           var autoSwitchBullets = zh
             ? [
                 ['仅 Gemini（默认）', '仅看 Gemini 5h/周额度，Claude/GPT 用完不切；按最早重置/到期顺序先烧满快截止的号。'],
@@ -2082,7 +2116,13 @@
             var rf = state && state.resetForecast ? state.resetForecast : null
             if (rf && (rf.lastReset || rf.upcomingReset || (rf.intervalStats && (rf.intervalStats.p50Date || rf.intervalStats.p75Date)))) {
               var rfParts = []
-              var rfCadenceMin = rf.recommendedPollMs ? Math.max(1, Math.round(rf.recommendedPollMs / 60000)) : 15
+              var rfCadenceMs = rf.recommendedPollMs || 60000
+              var rfCadenceLabel =
+                rfCadenceMs === 60000
+                  ? '60s'
+                  : rfCadenceMs < 60000
+                    ? Math.max(1, Math.round(rfCadenceMs / 1000)) + 's'
+                    : Math.max(1, Math.round(rfCadenceMs / 60000)) + 'm'
               if (rf.upcomingReset && rf.upcomingReset.title) {
                 rfParts.push(zh ? '重置预告：' + rf.upcomingReset.title : 'Upcoming reset: ' + rf.upcomingReset.title)
               } else {
@@ -2108,9 +2148,11 @@
                   }
                 }
               }
-              rfParts.push(zh ? 'HTTP 监测 ' + rfCadenceMin + 'm' : 'Feed check ' + rfCadenceMin + 'm')
+              rfParts.push(zh ? 'HTTP 监测 ' + rfCadenceLabel : 'Feed check ' + rfCadenceLabel)
               setTextIfChanged(elResetForecastText, rfParts.join(' · '))
-              elResetForecastText.title = 'Data: geminireset.net / antigravity-resets.com'
+              elResetForecastText.title = zh
+                ? '主源 60s（ETag/304 + 退避）· 慢源 60m（主源故障 ≥2 次提速至 15m）· 预测 60m'
+                : 'Primary 60s (ETag/304 + backoff) · Mirrors 60m (15m fallback) · Forecast 60m'
               elResetForecastRow.hidden = false
             } else {
               elResetForecastRow.hidden = true
@@ -2373,7 +2415,12 @@
                   section.append(busyLine)
                 }
 
-                var expiryInfo = formatExpiryInfo(account.expiresAt, account.expiryNote, nowMs)
+                var expiryOptions = {
+                  isAntigravity: true,
+                  autoRenew: account.autoRenew === true,
+                  expiryProbe: account.expiryProbe
+                }
+                var expiryInfo = formatExpiryInfo(account.expiresAt, account.expiryNote, nowMs, expiryOptions)
                 var latestCheckedAt = account.updatedAt || null
                 if (account.lastError && account.lastError.checkedAt) {
                   var errCheckTs = Date.parse(account.lastError.checkedAt)
@@ -2394,8 +2441,9 @@
                       openMetaEditor(account)
                     })
                     var syncAccountExpiry = function (currentMs) {
-                      var info = formatExpiryInfo(account.expiresAt, account.expiryNote, currentMs)
+                      var info = formatExpiryInfo(account.expiresAt, account.expiryNote, currentMs, expiryOptions)
                       if (!info) return
+                      expBtn.title = info.full + (zh ? '（点击编辑）' : ' (click to edit)')
                       setClassIfChanged(expBtn, 'btn-link expiry-text' + (info.tone ? ' ' + info.tone : ''))
                       setTextIfChanged(expBtn, info.text)
                     }

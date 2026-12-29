@@ -16,12 +16,35 @@ export const DEFAULT_AUTO_SWITCH_STRATEGY = 'gemini'
 export const DEFAULT_AUTO_SWITCH_COOLDOWN_MS = 5 * 60_000
 export const DEFAULT_RESET_FEED_POLL_MS = 15 * 60_000
 export const DEFAULT_RESET_FORECAST_URGENT_POLL_MS = 5 * 60_000
+export const DEFAULT_PRIMARY_RESET_POLL_MS = 60_000
+export const DEFAULT_SLOW_RESET_POLL_MS = 60 * 60_000
+export const DEFAULT_SLOW_RESET_DEGRADED_POLL_MS = 15 * 60_000
+export const DEFAULT_FORECAST_POLL_MS = 60 * 60_000
+export const PRIMARY_RESET_BACKOFF_SCHEDULE_MS = Object.freeze([60_000, 120_000, 240_000, 480_000, 600_000])
+export const SUDDEN_RESET_MIN_PREV_USED_PCT = 15
+export const SUDDEN_RESET_MAX_CURR_USED_PCT = 5
+export const SUDDEN_RESET_MIN_DROP_PCT = 10
+export const SUDDEN_RESET_MIN_EARLY_MS = 30 * 60_000
+export const SUDDEN_RESET_RESET_AT_DRIFT_MS = 2 * 60_000
+export const SUDDEN_RESET_ACTIVE_BASELINE_MAX_AGE_MS = 30 * 60_000
+export const SUDDEN_RESET_BACKUP_BASELINE_MAX_AGE_MS = 24 * 3600_000
+export const SUDDEN_RESET_NEGATIVE_RETRY_MS = 5 * 60_000
+export const SUDDEN_RESET_CANDIDATE_COOLDOWN_MS = 20 * 60_000
+export const GLOBAL_RESET_PROPAGATION_GRACE_MS = 5 * 60_000
+export const GLOBAL_RESET_PROPAGATION_RECHECK_DELAYS_MS = Object.freeze([5 * 60_000, 15 * 60_000])
+export const GLOBAL_RESET_BIDIRECTIONAL_MATCH_WINDOW_MS = 15 * 60_000
+export const GLOBAL_RESET_MAX_STALE_EVENT_AGE_MS = 24 * 3600_000
+const GLOBAL_RESET_MAX_RECENT_EPOCHS = 8
 const GLOBAL_RESET_DEDUP_WINDOW_MS = 10 * 60_000
 /** Default hold window (minutes) after a manual account switch during which proactive EDF preemption pauses (0 = off). */
 export const DEFAULT_MANUAL_SWITCH_HOLD_MINUTES = 120
 export const MAX_MANUAL_SWITCH_HOLD_MINUTES = 24 * 60
-/** Non-auto-renewing plans expire at end of day on their nominal expiry date (no billing grace period for agy). */
-export const EXPIRY_GRACE_DAYS = 0
+/** Non-auto-renewing plans stay in a 48h post-expiry probe window (2 days) after nominal end of day. */
+export const EXPIRY_GRACE_DAYS = 2
+export const EXPIRY_PROBE_GRACE_HOURS = EXPIRY_GRACE_DAYS * 24
+export const EXPIRY_PROBE_GRACE_MS = EXPIRY_PROBE_GRACE_HOURS * 60 * 60 * 1000
+/** Re-probe interval for alive backups inside the 48h post-expiry probe window. */
+export const EXPIRY_PROBE_RECHECK_MS = 2 * 60 * 60 * 1000
 /** Proactive EDF switch requires the candidate deadline to be at least 2 hours earlier (absorbs 1-60m wakeup jitter). */
 export const PROACTIVE_DUE_MARGIN_MS = 2 * 60 * 60 * 1000
 /** Proactive EDF switch requires candidate usage <= threshold - 8% (e.g. <= 90% at 98% threshold, >= 10% headroom). */
@@ -261,20 +284,27 @@ function extractTweetId(value) {
 
 /**
  * Determine whether two global reset events represent the same announcement across mirror feeds
- * (matching guid, matching tweet ID, or timestamps within 10 minutes).
+ * (matching guid, matching tweet ID, or timestamps within 10 minutes when either lacks a tweet ID).
+ * Two distinct known tweet IDs are never merged solely by proximity.
  */
 export function isSameGlobalResetEvent(existing, candidate) {
   if (!existing || typeof existing !== 'object' || !candidate || typeof candidate !== 'object') {
     return false
   }
-  if (existing.guid && candidate.guid && existing.guid === candidate.guid) {
-    return true
-  }
   const existingTweet =
-    extractTweetId(existing.guid) ?? extractTweetId(existing.link) ?? extractTweetId(existing.sourceUrl)
+    extractTweetId(existing.tweetId) ??
+    extractTweetId(existing.guid) ??
+    extractTweetId(existing.link) ??
+    extractTweetId(existing.sourceUrl)
   const candidateTweet =
-    extractTweetId(candidate.guid) ?? extractTweetId(candidate.link) ?? extractTweetId(candidate.sourceUrl)
-  if (existingTweet && candidateTweet && existingTweet === candidateTweet) {
+    extractTweetId(candidate.tweetId) ??
+    extractTweetId(candidate.guid) ??
+    extractTweetId(candidate.link) ??
+    extractTweetId(candidate.sourceUrl)
+  if (existingTweet && candidateTweet) {
+    return existingTweet === candidateTweet
+  }
+  if (existing.guid && candidate.guid && existing.guid === candidate.guid) {
     return true
   }
   const existingMs =
@@ -633,6 +663,911 @@ export function sanitizeResetForecast(raw) {
   }
 }
 
+function parseTimestampMs(value) {
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return value
+  }
+  if (typeof value === 'string' && value.trim().length > 0) {
+    const parsed = Date.parse(value.trim())
+    return Number.isFinite(parsed) ? parsed : Number.NaN
+  }
+  return Number.NaN
+}
+
+function normalizeIdentityToken(value) {
+  return typeof value === 'string' && value.trim().length > 0 ? value.trim().toLowerCase() : null
+}
+
+function normalizeIsoString(value) {
+  const ms = parseTimestampMs(value)
+  return Number.isFinite(ms) && ms >= EARLIEST_VALID_RESET_MS ? new Date(ms).toISOString() : null
+}
+
+function sanitizeStringArray(raw, maxItems = 32, maxLen = 160) {
+  if (!Array.isArray(raw)) {
+    return []
+  }
+  const out = []
+  const seen = new Set()
+  for (const item of raw) {
+    if (typeof item !== 'string') {
+      continue
+    }
+    const trimmed = item.trim().slice(0, maxLen)
+    if (!trimmed || seen.has(trimmed)) {
+      continue
+    }
+    seen.add(trimmed)
+    out.push(trimmed)
+    if (out.length >= maxItems) {
+      break
+    }
+  }
+  return out
+}
+
+const VALID_EPOCH_ACCOUNT_STATES = new Set([
+  'pending',
+  'reconciled',
+  'propagation_recheck',
+  'unverified_no_cred',
+  'skipped_paused',
+  'skipped_free',
+  'failed'
+])
+
+function sanitizeEpochRecord(raw, includeAccounts = true) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return null
+  }
+  const epochId = typeof raw.epochId === 'string' && raw.epochId.trim() ? raw.epochId.trim().slice(0, 128) : null
+  if (!epochId) {
+    return null
+  }
+  const source = raw.source === 'local-confirm' ? 'local-confirm' : 'external'
+  const detectedAt = normalizeIsoString(raw.detectedAt) ?? normalizeIsoString(raw.eventAt)
+  const eventAt = normalizeIsoString(raw.eventAt) ?? detectedAt
+  if (!detectedAt || !eventAt) {
+    return null
+  }
+  const tweetId =
+    extractTweetId(raw.tweetId) ??
+    extractTweetId(raw.guid) ??
+    extractTweetId(raw.link) ??
+    null
+  const guid = typeof raw.guid === 'string' && raw.guid.trim() ? raw.guid.trim().slice(0, 160) : epochId
+  const scope = raw.scope === 'paid' ? 'paid' : 'all'
+  const title = typeof raw.title === 'string' && raw.title.trim() ? raw.title.trim().slice(0, 160) : 'Gemini quota reset'
+  const link = typeof raw.link === 'string' && isSafeResetFeedUrl(raw.link) ? raw.link.trim() : null
+  const accounts = {}
+  if (includeAccounts && raw.accounts && typeof raw.accounts === 'object' && !Array.isArray(raw.accounts)) {
+    for (const [accountId, entry] of Object.entries(raw.accounts)) {
+      if (!accountId || !entry || typeof entry !== 'object' || Array.isArray(entry)) {
+        continue
+      }
+      const state = VALID_EPOCH_ACCOUNT_STATES.has(entry.state) ? entry.state : 'pending'
+      const attempts =
+        typeof entry.attempts === 'number' && Number.isFinite(entry.attempts) && entry.attempts >= 0
+          ? Math.floor(entry.attempts)
+          : 0
+      const observedUsedPct =
+        typeof entry.observedUsedPct === 'number' && Number.isFinite(entry.observedUsedPct)
+          ? Math.min(100, Math.max(0, Math.round(entry.observedUsedPct)))
+          : null
+      accounts[accountId] = {
+        state,
+        attempts,
+        nextRetryAt: normalizeIsoString(entry.nextRetryAt),
+        lastCheckedAt: normalizeIsoString(entry.lastCheckedAt),
+        observedUsedPct,
+        note: typeof entry.note === 'string' && entry.note.trim() ? entry.note.trim().slice(0, 200) : null
+      }
+    }
+  }
+  return {
+    epochId,
+    source,
+    detectedAt,
+    eventAt,
+    obsWindowStartAt: normalizeIsoString(raw.obsWindowStartAt) ?? eventAt,
+    obsWindowEndAt: normalizeIsoString(raw.obsWindowEndAt) ?? detectedAt,
+    scope,
+    guid,
+    tweetId,
+    title,
+    link,
+    externalAliases: sanitizeStringArray(raw.externalAliases, 32, 160),
+    confirmedByAccountIds: sanitizeStringArray(raw.confirmedByAccountIds, 32, 160),
+    notifiedAt: normalizeIsoString(raw.notifiedAt),
+    notificationClaimed: raw.notificationClaimed === true,
+    firstPassDoneAt: normalizeIsoString(raw.firstPassDoneAt),
+    accounts
+  }
+}
+
+export function sanitizeResetCoordinator(raw) {
+  const input = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}
+  const activeEpoch = sanitizeEpochRecord(input.activeEpoch, true)
+  const recentEpochs = []
+  if (Array.isArray(input.recentEpochs)) {
+    for (const item of input.recentEpochs) {
+      const cleaned = sanitizeEpochRecord(item, false)
+      if (cleaned) {
+        recentEpochs.push(cleaned)
+      }
+      if (recentEpochs.length >= GLOBAL_RESET_MAX_RECENT_EPOCHS) {
+        break
+      }
+    }
+  }
+  const negativeRetryByAccountId = {}
+  const rawNeg = input.confirmState?.negativeRetryByAccountId
+  if (rawNeg && typeof rawNeg === 'object' && !Array.isArray(rawNeg)) {
+    for (const [accountId, entry] of Object.entries(rawNeg)) {
+      if (!accountId || !entry || typeof entry !== 'object' || Array.isArray(entry)) {
+        continue
+      }
+      const firstFailedAt = normalizeIsoString(entry.firstFailedAt)
+      if (!firstFailedAt) {
+        continue
+      }
+      negativeRetryByAccountId[accountId] = {
+        firstFailedAt,
+        retried: entry.retried === true,
+        retryAfterAt: normalizeIsoString(entry.retryAfterAt),
+        cooldownUntil: normalizeIsoString(entry.cooldownUntil)
+      }
+    }
+  }
+  const feedStates = {}
+  if (input.feedStates && typeof input.feedStates === 'object' && !Array.isArray(input.feedStates)) {
+    for (const [url, state] of Object.entries(input.feedStates)) {
+      if (!isSafeResetFeedUrl(url) || !state || typeof state !== 'object' || Array.isArray(state)) {
+        continue
+      }
+      const consecutiveFailures =
+        typeof state.consecutiveFailures === 'number' && Number.isFinite(state.consecutiveFailures) && state.consecutiveFailures >= 0
+          ? Math.floor(state.consecutiveFailures)
+          : 0
+      feedStates[url.trim()] = {
+        etag: typeof state.etag === 'string' && state.etag.trim() ? state.etag.trim().slice(0, 512) : null,
+        lastModified:
+          typeof state.lastModified === 'string' && state.lastModified.trim()
+            ? state.lastModified.trim().slice(0, 256)
+            : null,
+        lastCheckedAt: normalizeIsoString(state.lastCheckedAt),
+        nextDueAt: normalizeIsoString(state.nextDueAt),
+        consecutiveFailures,
+        lastParsed:
+          state.lastParsed && typeof state.lastParsed === 'object' && !Array.isArray(state.lastParsed)
+            ? state.lastParsed
+            : null
+      }
+    }
+  }
+  return {
+    activeEpoch,
+    recentEpochs,
+    confirmState: {
+      negativeRetryByAccountId
+    },
+    feedStates
+  }
+}
+
+export function isExternalResetEventTooOld(
+  event,
+  nowMs = Date.now(),
+  maxAgeMs = GLOBAL_RESET_MAX_STALE_EVENT_AGE_MS
+) {
+  if (!event || typeof event !== 'object') {
+    return true
+  }
+  const resetAtMs =
+    typeof event.resetAtMs === 'number' && Number.isFinite(event.resetAtMs)
+      ? event.resetAtMs
+      : parseTimestampMs(event.pubDate ?? event.iso ?? event.timestamp)
+  if (!Number.isFinite(resetAtMs) || resetAtMs < EARLIEST_VALID_RESET_MS) {
+    return true
+  }
+  return nowMs - resetAtMs > maxAgeMs
+}
+
+function findGeminiWeeklyWindow(windows) {
+  if (!Array.isArray(windows) || windows.length === 0) {
+    return null
+  }
+  let best = null
+  let bestUsed = -1
+  for (const window of windows) {
+    if (!isGeminiWindow(window) || window.window !== 'weekly') {
+      continue
+    }
+    const used = typeof window.usedPct === 'number' && Number.isFinite(window.usedPct) ? window.usedPct : -1
+    if (best === null || used > bestUsed) {
+      best = window
+      bestUsed = used
+    }
+  }
+  return best
+}
+
+/**
+ * Detect a sudden (bonus/global) reset on the Gemini weekly bucket for a single account.
+ * Requires prev >= 15%, curr <= 5%, drop >= 10pp, same resetsAt (±2m), >= 30m before natural expiry,
+ * and baseline updatedAt within `maxBaselineAgeMs`.
+ */
+export function detectSuddenGeminiWeeklyReset({
+  prevWindows,
+  prevUpdatedAt,
+  currWindows,
+  nowMs = Date.now(),
+  maxBaselineAgeMs = SUDDEN_RESET_ACTIVE_BASELINE_MAX_AGE_MS
+} = {}) {
+  const prevUpdatedAtMs = parseTimestampMs(prevUpdatedAt)
+  if (!Number.isFinite(prevUpdatedAtMs)) {
+    return { detected: false, reason: 'missing_prev_updated_at' }
+  }
+  if (prevUpdatedAtMs > nowMs) {
+    return { detected: false, reason: 'future_prev_updated_at' }
+  }
+  if (nowMs - prevUpdatedAtMs > maxBaselineAgeMs) {
+    return { detected: false, reason: 'stale_baseline' }
+  }
+  const prevWeekly = findGeminiWeeklyWindow(prevWindows)
+  if (!prevWeekly) {
+    return { detected: false, reason: 'missing_prev_weekly' }
+  }
+  const prevUsedPct = effectiveWindowUsedPct(prevWeekly, nowMs, false)
+  if (prevUsedPct === null) {
+    return { detected: false, reason: 'invalid_prev_usage' }
+  }
+  if (prevUsedPct < SUDDEN_RESET_MIN_PREV_USED_PCT) {
+    return { detected: false, reason: 'prev_usage_too_low' }
+  }
+  const prevResetMs = parseTimestampMs(prevWeekly.resetsAt)
+  if (!Number.isFinite(prevResetMs) || prevResetMs < EARLIEST_VALID_RESET_MS) {
+    return { detected: false, reason: 'missing_prev_reset_at' }
+  }
+  const earlyByMs = prevResetMs - nowMs
+  if (earlyByMs < SUDDEN_RESET_MIN_EARLY_MS) {
+    return { detected: false, reason: 'too_close_to_natural_reset' }
+  }
+  const currWeekly = findGeminiWeeklyWindow(currWindows)
+  if (!currWeekly) {
+    return { detected: false, reason: 'missing_curr_weekly' }
+  }
+  const currUsedPct = effectiveWindowUsedPct(currWeekly, nowMs, false)
+  if (currUsedPct === null) {
+    return { detected: false, reason: 'invalid_curr_usage' }
+  }
+  if (currUsedPct > SUDDEN_RESET_MAX_CURR_USED_PCT) {
+    return { detected: false, reason: 'curr_usage_too_high' }
+  }
+  const dropPct = prevUsedPct - currUsedPct
+  if (dropPct < SUDDEN_RESET_MIN_DROP_PCT) {
+    return { detected: false, reason: 'drop_too_small' }
+  }
+  const currResetMs = parseTimestampMs(currWeekly.resetsAt)
+  if (!Number.isFinite(currResetMs) || currResetMs < EARLIEST_VALID_RESET_MS) {
+    return { detected: false, reason: 'missing_curr_reset_at' }
+  }
+  const resetAtDriftMs = Math.abs(currResetMs - prevResetMs)
+  if (resetAtDriftMs > SUDDEN_RESET_RESET_AT_DRIFT_MS) {
+    return { detected: false, reason: 'reset_at_shifted' }
+  }
+  return {
+    detected: true,
+    prevUsedPct,
+    currUsedPct,
+    dropPct,
+    prevResetsAt: prevWeekly.resetsAt,
+    currResetsAt: currWeekly.resetsAt,
+    earlyByMs,
+    resetAtDriftMs
+  }
+}
+
+function isCandidateInConfirmCooldown(cooldownEntry, nowMs) {
+  if (!cooldownEntry) {
+    return false
+  }
+  if (typeof cooldownEntry === 'number' || typeof cooldownEntry === 'string') {
+    const untilMs = parseTimestampMs(cooldownEntry)
+    return Number.isFinite(untilMs) && nowMs < untilMs
+  }
+  if (typeof cooldownEntry !== 'object') {
+    return false
+  }
+  const cooldownUntilMs = parseTimestampMs(cooldownEntry.cooldownUntil)
+  const retryAfterMs = parseTimestampMs(cooldownEntry.retryAfterAt)
+  if (cooldownEntry.retried === true) {
+    return Number.isFinite(cooldownUntilMs) && nowMs < cooldownUntilMs
+  }
+  if (Number.isFinite(retryAfterMs)) {
+    return nowMs < retryAfterMs
+  }
+  return Number.isFinite(cooldownUntilMs) && nowMs < cooldownUntilMs
+}
+
+/**
+ * Select ordered backup candidates (B, C, ...) to confirm a sudden Gemini weekly reset observed on active account A.
+ * Excludes same Google identity (normalized subject or email), no-credential, paused, blocked, expired,
+ * stale (>24h), low-usage (<15%), or near-natural-reset (<30m) accounts.
+ * Sorted by prevUsedPct desc -> farthest resetsAt desc -> newest updatedAt desc.
+ */
+export function selectSuddenResetConfirmCandidates(
+  accounts = [],
+  { activeAccount = null, nowMs = Date.now(), excludeAccountIds = [], cooldownById = {} } = {}
+) {
+  const excluded = new Set(Array.isArray(excludeAccountIds) ? excludeAccountIds : [])
+  const activeSubject = normalizeIdentityToken(activeAccount?.subject)
+  const activeEmail = normalizeIdentityToken(activeAccount?.email)
+  const candidates = []
+
+  for (const account of Array.isArray(accounts) ? accounts : []) {
+    if (!account || typeof account.id !== 'string') {
+      continue
+    }
+    if (account.origin !== 'orca' || account.active === true || (activeAccount?.id && account.id === activeAccount.id)) {
+      continue
+    }
+    const candSubject = normalizeIdentityToken(account.subject)
+    const candEmail = normalizeIdentityToken(account.email)
+    if (activeSubject && candSubject && candSubject === activeSubject) {
+      continue
+    }
+    if (activeEmail && candEmail && candEmail === activeEmail) {
+      continue
+    }
+    if (account.hasCredential !== true || account.paused === true) {
+      continue
+    }
+    if (isCachedSwitchBlocked(account) || isAccountExpired(account, nowMs)) {
+      continue
+    }
+    if (excluded.has(account.id)) {
+      continue
+    }
+    if (cooldownById && typeof cooldownById === 'object' && isCandidateInConfirmCooldown(cooldownById[account.id], nowMs)) {
+      continue
+    }
+    const updatedAtMs = parseTimestampMs(account.updatedAt)
+    if (
+      !Number.isFinite(updatedAtMs) ||
+      updatedAtMs > nowMs ||
+      nowMs - updatedAtMs > SUDDEN_RESET_BACKUP_BASELINE_MAX_AGE_MS
+    ) {
+      continue
+    }
+    const weekly = findGeminiWeeklyWindow(account.windows)
+    if (!weekly) {
+      continue
+    }
+    const usedPct = effectiveWindowUsedPct(weekly, nowMs, false)
+    if (usedPct === null || usedPct < SUDDEN_RESET_MIN_PREV_USED_PCT) {
+      continue
+    }
+    const resetMs = parseTimestampMs(weekly.resetsAt)
+    if (!Number.isFinite(resetMs) || resetMs < EARLIEST_VALID_RESET_MS || resetMs - nowMs < SUDDEN_RESET_MIN_EARLY_MS) {
+      continue
+    }
+    candidates.push({ account, usedPct, resetMs, updatedAtMs })
+  }
+
+  candidates.sort((a, b) => {
+    if (a.usedPct !== b.usedPct) return b.usedPct - a.usedPct
+    if (a.resetMs !== b.resetMs) return b.resetMs - a.resetMs
+    return b.updatedAtMs - a.updatedAtMs
+  })
+  return candidates.map((entry) => entry.account)
+}
+
+export function createGlobalResetEpoch({
+  source = 'external',
+  event = null,
+  accounts = [],
+  nowMs = Date.now(),
+  eventAtMs = null,
+  obsWindowStartAt = null,
+  obsWindowEndAt = null,
+  confirmedByAccountIds = [],
+  pausedAccountIds = []
+} = {}) {
+  const safeSource = source === 'local-confirm' ? 'local-confirm' : 'external'
+  const rawEventMs =
+    typeof eventAtMs === 'number' && Number.isFinite(eventAtMs)
+      ? eventAtMs
+      : typeof event?.resetAtMs === 'number' && Number.isFinite(event.resetAtMs)
+        ? event.resetAtMs
+        : parseTimestampMs(event?.pubDate ?? event?.iso ?? event?.timestamp)
+  const resolvedEventAtMs =
+    Number.isFinite(rawEventMs) && rawEventMs >= EARLIEST_VALID_RESET_MS ? rawEventMs : nowMs
+  const tweetId =
+    extractTweetId(event?.tweetId) ??
+    extractTweetId(event?.guid) ??
+    extractTweetId(event?.link) ??
+    null
+  const epochId =
+    typeof event?.epochId === 'string' && event.epochId.trim()
+      ? event.epochId.trim().slice(0, 128)
+      : `gr-${tweetId || `${safeSource === 'local-confirm' ? 'local' : 'ext'}-${Math.round(resolvedEventAtMs / 1000)}`}`
+  const guid =
+    typeof event?.guid === 'string' && event.guid.trim()
+      ? event.guid.trim().slice(0, 160)
+      : `${safeSource === 'local-confirm' ? 'local-confirm' : 'ext'}-${Math.round(resolvedEventAtMs / 1000)}`
+  const scope = event?.scope === 'paid' ? 'paid' : 'all'
+  const title =
+    typeof event?.title === 'string' && event.title.trim()
+      ? event.title.trim().slice(0, 160)
+      : safeSource === 'local-confirm'
+        ? 'Gemini quota reset (local confirm)'
+        : 'Gemini quota reset'
+  const link = typeof event?.link === 'string' && isSafeResetFeedUrl(event.link) ? event.link.trim() : null
+  const confirmedSet = new Set(Array.isArray(confirmedByAccountIds) ? confirmedByAccountIds : [])
+  const pausedSet = new Set(Array.isArray(pausedAccountIds) ? pausedAccountIds : [])
+  const aliases = sanitizeStringArray([guid, tweetId, ...(Array.isArray(event?.externalAliases) ? event.externalAliases : [])])
+  const epochAccounts = {}
+  const eventIso = new Date(resolvedEventAtMs).toISOString()
+  const detectedIso = new Date(nowMs).toISOString()
+
+  for (const account of Array.isArray(accounts) ? accounts : []) {
+    if (!account || typeof account.id !== 'string') {
+      continue
+    }
+    const id = account.id
+    if (account.paused === true || pausedSet.has(id)) {
+      epochAccounts[id] = { state: 'skipped_paused', attempts: 0, nextRetryAt: null, lastCheckedAt: null, observedUsedPct: null, note: null }
+      continue
+    }
+    if (scope === 'paid' && isFreePlan(account.plan)) {
+      epochAccounts[id] = { state: 'skipped_free', attempts: 0, nextRetryAt: null, lastCheckedAt: null, observedUsedPct: null, note: null }
+      continue
+    }
+    if (confirmedSet.has(id)) {
+      const weekly = findGeminiWeeklyWindow(account.windows)
+      const observedUsedPct = weekly ? effectiveWindowUsedPct(weekly, nowMs, false) : null
+      epochAccounts[id] = {
+        state: 'reconciled',
+        attempts: 1,
+        nextRetryAt: null,
+        lastCheckedAt: detectedIso,
+        observedUsedPct,
+        note: 'confirmed_source'
+      }
+      continue
+    }
+    if (account.hasCredential !== true && account.active !== true) {
+      epochAccounts[id] = { state: 'unverified_no_cred', attempts: 0, nextRetryAt: null, lastCheckedAt: null, observedUsedPct: null, note: null }
+      continue
+    }
+    const updatedAtMs = parseTimestampMs(account.updatedAt)
+    const weekly = findGeminiWeeklyWindow(account.windows)
+    const currUsedPct = weekly ? effectiveWindowUsedPct(weekly, nowMs, false) : null
+    if (
+      Number.isFinite(updatedAtMs) &&
+      updatedAtMs >= resolvedEventAtMs + GLOBAL_RESET_PROPAGATION_GRACE_MS &&
+      currUsedPct !== null &&
+      currUsedPct <= SUDDEN_RESET_MAX_CURR_USED_PCT
+    ) {
+      epochAccounts[id] = {
+        state: 'reconciled',
+        attempts: 1,
+        nextRetryAt: null,
+        lastCheckedAt: new Date(updatedAtMs).toISOString(),
+        observedUsedPct: currUsedPct,
+        note: 'post_grace_low'
+      }
+      continue
+    }
+    epochAccounts[id] = { state: 'pending', attempts: 0, nextRetryAt: null, lastCheckedAt: null, observedUsedPct: null, note: null }
+  }
+
+  return {
+    epochId,
+    source: safeSource,
+    detectedAt: detectedIso,
+    eventAt: eventIso,
+    obsWindowStartAt: normalizeIsoString(obsWindowStartAt) ?? eventIso,
+    obsWindowEndAt: normalizeIsoString(obsWindowEndAt) ?? detectedIso,
+    scope,
+    guid,
+    tweetId,
+    title,
+    link,
+    externalAliases: aliases,
+    confirmedByAccountIds: sanitizeStringArray(confirmedByAccountIds),
+    notifiedAt: null,
+    notificationClaimed: false,
+    firstPassDoneAt: null,
+    accounts: epochAccounts
+  }
+}
+
+function matchesSingleEpoch(epoch, externalEvent, windowMs) {
+  if (!epoch || typeof epoch !== 'object' || !externalEvent || typeof externalEvent !== 'object') {
+    return false
+  }
+  const extGuid = typeof externalEvent.guid === 'string' && externalEvent.guid.trim() ? externalEvent.guid.trim() : null
+  const extTweetId =
+    extractTweetId(externalEvent.tweetId) ??
+    extractTweetId(externalEvent.guid) ??
+    extractTweetId(externalEvent.link) ??
+    extractTweetId(externalEvent.sourceUrl) ??
+    null
+  const aliases = new Set(
+    [epoch.guid, epoch.tweetId, ...(Array.isArray(epoch.externalAliases) ? epoch.externalAliases : [])].filter(Boolean)
+  )
+  if (extGuid && aliases.has(extGuid)) {
+    return true
+  }
+  if (extTweetId && aliases.has(extTweetId)) {
+    return true
+  }
+  if (epoch.tweetId && extTweetId && epoch.tweetId !== extTweetId) {
+    return false
+  }
+  const extMs =
+    typeof externalEvent.resetAtMs === 'number' && Number.isFinite(externalEvent.resetAtMs)
+      ? externalEvent.resetAtMs
+      : parseTimestampMs(externalEvent.pubDate ?? externalEvent.iso ?? externalEvent.timestamp)
+  if (!Number.isFinite(extMs) || extMs < EARLIEST_VALID_RESET_MS) {
+    return false
+  }
+  if (epoch.source !== 'local-confirm' && externalEvent.scope && epoch.scope && externalEvent.scope !== epoch.scope) {
+    return false
+  }
+  const points = [
+    parseTimestampMs(epoch.obsWindowStartAt),
+    parseTimestampMs(epoch.obsWindowEndAt),
+    parseTimestampMs(epoch.eventAt),
+    parseTimestampMs(epoch.detectedAt)
+  ].filter((ms) => Number.isFinite(ms) && ms >= EARLIEST_VALID_RESET_MS)
+  if (points.length === 0) {
+    return false
+  }
+  const startMs = Math.min(...points)
+  const endMs = Math.max(...points)
+  return extMs >= startMs - windowMs && extMs <= endMs + windowMs
+}
+
+/**
+ * Match an incoming external global reset event against a single epoch or an array of epochs
+ * (active + recent), using alias/tweetId matching or ±15m bidirectional observation window matching.
+ * Never merges two distinct known tweet IDs. Returns the matched epoch object or null.
+ */
+export function matchExternalResetToEpoch(
+  epochOrRecent,
+  externalEvent,
+  windowMs = GLOBAL_RESET_BIDIRECTIONAL_MATCH_WINDOW_MS
+) {
+  if (Array.isArray(epochOrRecent)) {
+    for (const epoch of epochOrRecent) {
+      if (matchesSingleEpoch(epoch, externalEvent, windowMs)) {
+        return epoch
+      }
+    }
+    return null
+  }
+  return matchesSingleEpoch(epochOrRecent, externalEvent, windowMs) ? epochOrRecent : null
+}
+
+/**
+ * Merge metadata from a matching late external announcement into an existing epoch without
+ * resetting notificationClaimed, firstPassDoneAt, or account reconciliation progress.
+ */
+export function mergeExternalMetadataIntoEpoch(epoch, externalEvent) {
+  if (!epoch || typeof epoch !== 'object') {
+    return epoch
+  }
+  if (!externalEvent || typeof externalEvent !== 'object') {
+    return { ...epoch }
+  }
+  const extGuid = typeof externalEvent.guid === 'string' && externalEvent.guid.trim() ? externalEvent.guid.trim() : null
+  const extTweetId =
+    extractTweetId(externalEvent.tweetId) ??
+    extractTweetId(externalEvent.guid) ??
+    extractTweetId(externalEvent.link) ??
+    extractTweetId(externalEvent.sourceUrl) ??
+    null
+  const extLink =
+    typeof externalEvent.link === 'string' && isSafeResetFeedUrl(externalEvent.link)
+      ? externalEvent.link.trim()
+      : null
+  const extTitle =
+    typeof externalEvent.title === 'string' && externalEvent.title.trim()
+      ? externalEvent.title.trim().slice(0, 160)
+      : null
+  const existingAliases = Array.isArray(epoch.externalAliases) ? epoch.externalAliases : []
+  const externalAliases = sanitizeStringArray([epoch.guid, epoch.tweetId, ...existingAliases, extGuid, extTweetId])
+  const shouldReplaceTitle =
+    Boolean(extTitle) &&
+    (!epoch.title || /^Gemini quota reset(?:\s*\(local confirm\))?$/i.test(epoch.title))
+  return {
+    ...epoch,
+    tweetId: epoch.tweetId || extTweetId || null,
+    link: epoch.link || extLink || null,
+    title: shouldReplaceTitle ? extTitle : epoch.title,
+    externalAliases
+  }
+}
+
+export function parseRetryAfterMs(headerValue, nowMs = Date.now()) {
+  if (headerValue === null || headerValue === undefined) {
+    return null
+  }
+  const raw = typeof headerValue === 'number' ? String(headerValue) : typeof headerValue === 'string' ? headerValue.trim() : ''
+  if (!raw) {
+    return null
+  }
+  if (/^\d+(?:\.\d+)?$/.test(raw)) {
+    const seconds = Number(raw)
+    if (Number.isFinite(seconds) && seconds >= 0) {
+      return Math.min(24 * HOUR_MS, Math.round(seconds * 1000))
+    }
+    return null
+  }
+  const targetMs = Date.parse(raw)
+  if (!Number.isFinite(targetMs)) {
+    return null
+  }
+  return Math.min(24 * HOUR_MS, Math.max(0, Math.round(targetMs - nowMs)))
+}
+
+export function computePrimaryResetNextDelayMs({ consecutiveFailures = 0, retryAfterMs = null } = {}) {
+  const failures =
+    typeof consecutiveFailures === 'number' && Number.isFinite(consecutiveFailures) && consecutiveFailures > 0
+      ? Math.floor(consecutiveFailures)
+      : 0
+  const baseMs =
+    failures === 0
+      ? DEFAULT_PRIMARY_RESET_POLL_MS
+      : PRIMARY_RESET_BACKOFF_SCHEDULE_MS[Math.min(failures - 1, PRIMARY_RESET_BACKOFF_SCHEDULE_MS.length - 1)]
+  if (typeof retryAfterMs === 'number' && Number.isFinite(retryAfterMs) && retryAfterMs > 0) {
+    return Math.max(baseMs, Math.round(retryAfterMs))
+  }
+  return baseMs
+}
+
+export function computeSlowMirrorPollMs(primaryConsecutiveFailures = 0) {
+  return Number(primaryConsecutiveFailures) >= 2
+    ? DEFAULT_SLOW_RESET_DEGRADED_POLL_MS
+    : DEFAULT_SLOW_RESET_POLL_MS
+}
+
+function parseCurlHeaderDump(rawOutput) {
+  const text = typeof rawOutput === 'string' ? rawOutput : ''
+  let offset = 0
+  let lastStatus = 0
+  let lastHeaders = {}
+  while (offset < text.length) {
+    const sepIndex = text.indexOf('\r\n\r\n', offset)
+    const lfSepIndex = text.indexOf('\n\n', offset)
+    let endIdx = -1
+    let sepLen = 0
+    if (sepIndex !== -1 && (lfSepIndex === -1 || sepIndex <= lfSepIndex)) {
+      endIdx = sepIndex
+      sepLen = 4
+    } else if (lfSepIndex !== -1) {
+      endIdx = lfSepIndex
+      sepLen = 2
+    } else {
+      break
+    }
+    const block = text.slice(offset, endIdx)
+    if (!/^HTTP\/\d(?:\.\d)?\s+\d{3}\b/i.test(block)) {
+      break
+    }
+    const lines = block.split(/\r?\n/)
+    const statusMatch = /^HTTP\/\d(?:\.\d)?\s+(\d{3})\b/i.exec(lines[0] ?? '')
+    const status = statusMatch ? Number(statusMatch[1]) : 0
+    const headers = {}
+    for (let i = 1; i < lines.length; i += 1) {
+      const colonIdx = lines[i].indexOf(':')
+      if (colonIdx <= 0) {
+        continue
+      }
+      const key = lines[i].slice(0, colonIdx).trim().toLowerCase()
+      const val = lines[i].slice(colonIdx + 1).trim()
+      if (key) {
+        headers[key] = val
+      }
+    }
+    lastStatus = status
+    lastHeaders = headers
+    offset = endIdx + sepLen
+    const isProxyTunnelHeader = /^HTTP\/\d(?:\.\d)?\s+200\s+connection\s+established\b/i.test(lines[0] ?? '')
+    const hasNextHeaderBlock = /^HTTP\/\d(?:\.\d)?\s+\d{3}\b/i.test(text.slice(offset))
+    // Continue consuming subsequent response header blocks (1xx, proxy tunnel 200, 3xx redirects, or chained HTTP status blocks).
+    if (
+      !isProxyTunnelHeader &&
+      !(status >= 100 && status < 200) &&
+      !(status >= 300 && status < 400 && headers.location) &&
+      !hasNextHeaderBlock
+    ) {
+      break
+    }
+  }
+  return { status: lastStatus, headers: lastHeaders, body: text.slice(offset) }
+}
+
+/**
+ * Fetch a reset feed URL with conditional HTTP headers (If-None-Match / If-Modified-Since).
+ * Returns `{ status, notModified, etag, lastModified, retryAfterMs, body }`.
+ * Uses an explicitly injected `fetch` directly; otherwise uses curl (respecting proxy env) with fetch fallback.
+ */
+export async function fetchResetFeedConditional(url, options = {}) {
+  const trimmed = typeof url === 'string' ? url.trim() : ''
+  if (!isSafeResetFeedUrl(trimmed)) {
+    const error = new Error('Reset feed URL must be a valid public HTTPS URL.')
+    error.kind = 'invalid_feed_url'
+    throw error
+  }
+  const etag = typeof options.etag === 'string' && options.etag.trim() ? options.etag.trim() : null
+  const lastModified =
+    typeof options.lastModified === 'string' && options.lastModified.trim() ? options.lastModified.trim() : null
+  const env = options.env ?? process.env
+  const exec = options.exec ?? execFile
+  const hasInjectedFetch = typeof options.fetch === 'function'
+  const fetchImpl = hasInjectedFetch
+    ? options.fetch
+    : typeof globalThis.fetch === 'function'
+      ? globalThis.fetch
+      : null
+  const nowMs = typeof options.nowMs === 'number' && Number.isFinite(options.nowMs) ? options.nowMs : Date.now()
+  const timeoutMs =
+    typeof options.timeoutMs === 'number' && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+      ? Math.round(options.timeoutMs)
+      : RESET_FEED_TIMEOUT_MS
+  const headers = { 'User-Agent': 'orca-antigravity-usage/1.8' }
+  if (etag) {
+    headers['If-None-Match'] = etag
+  }
+  if (lastModified) {
+    headers['If-Modified-Since'] = lastModified
+  }
+
+  const doFetch = async () => {
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), timeoutMs)
+    if (typeof timer.unref === 'function') {
+      timer.unref()
+    }
+    try {
+      const res = await fetchImpl(trimmed, { headers, signal: controller.signal })
+      const getHeader = (name) => {
+        if (!res?.headers) return null
+        if (typeof res.headers.get === 'function') {
+          return res.headers.get(name)
+        }
+        const target = name.toLowerCase()
+        for (const [k, v] of Object.entries(res.headers)) {
+          if (k.toLowerCase() === target) return v
+        }
+        return null
+      }
+      const status = typeof res.status === 'number' ? res.status : res.ok ? 200 : 500
+      const respEtag = getHeader('etag') || etag
+      const respLastModified = getHeader('last-modified') || lastModified
+      const retryAfterMs = parseRetryAfterMs(getHeader('retry-after'), nowMs)
+      if (status === 304) {
+        return {
+          status: 304,
+          notModified: true,
+          etag: respEtag,
+          lastModified: respLastModified,
+          retryAfterMs: null,
+          body: ''
+        }
+      }
+      if (status < 200 || status >= 400) {
+        const error = new Error(`HTTP ${status}`)
+        error.kind = 'reset_feed_error'
+        error.status = status
+        error.retryAfterMs = retryAfterMs
+        throw error
+      }
+      const body = typeof res.text === 'function' ? await res.text() : ''
+      return {
+        status,
+        notModified: false,
+        etag: respEtag,
+        lastModified: respLastModified,
+        retryAfterMs,
+        body
+      }
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
+  if (hasInjectedFetch) {
+    return doFetch()
+  }
+
+  const curlArgs = [
+    '-sS',
+    '-L',
+    '-D',
+    '-',
+    '--max-time',
+    String(Math.ceil(timeoutMs / 1000)),
+    '--max-filesize',
+    String(RESET_FEED_MAX_BYTES),
+    '-A',
+    headers['User-Agent']
+  ]
+  if (etag) {
+    curlArgs.push('-H', `If-None-Match: ${etag}`)
+  }
+  if (lastModified) {
+    curlArgs.push('-H', `If-Modified-Since: ${lastModified}`)
+  }
+  curlArgs.push(trimmed)
+
+  try {
+    const rawOut = await new Promise((resolve, reject) => {
+      exec(
+        'curl',
+        curlArgs,
+        {
+          timeout: timeoutMs + 2_000,
+          maxBuffer: RESET_FEED_MAX_BYTES + 32 * 1024,
+          env,
+          windowsHide: true
+        },
+        (error, stdout) => {
+          if (error) {
+            reject(error)
+            return
+          }
+          resolve(typeof stdout === 'string' ? stdout : '')
+        }
+      )
+    })
+    const parsed = parseCurlHeaderDump(rawOut)
+    const status = parsed.status || 200
+    const respEtag = parsed.headers.etag || etag
+    const respLastModified = parsed.headers['last-modified'] || lastModified
+    const retryAfterMs = parseRetryAfterMs(parsed.headers['retry-after'], nowMs)
+    if (status === 304) {
+      return {
+        status: 304,
+        notModified: true,
+        etag: respEtag,
+        lastModified: respLastModified,
+        retryAfterMs: null,
+        body: ''
+      }
+    }
+    if (status < 200 || status >= 400) {
+      const error = new Error(`HTTP ${status}`)
+      error.kind = 'reset_feed_error'
+      error.status = status
+      error.retryAfterMs = retryAfterMs
+      throw error
+    }
+    return {
+      status,
+      notModified: false,
+      etag: respEtag,
+      lastModified: respLastModified,
+      retryAfterMs,
+      body: parsed.body
+    }
+  } catch (error) {
+    if (error && error.kind === 'reset_feed_error') {
+      throw error
+    }
+    if (error && error.code === 'ENOENT' && fetchImpl) {
+      return doFetch()
+    }
+    const wrapped = new Error(`Failed to fetch global reset feed: ${error instanceof Error ? error.message : 'network error'}`)
+    wrapped.kind = 'reset_feed_error'
+    throw wrapped
+  }
+}
+
 /**
  * Fetch the RSS feed text, respecting HTTP_PROXY / HTTPS_PROXY via curl when available,
  * with a clean fallback to Node's built-in fetch.
@@ -823,7 +1758,8 @@ export function clearGeminiWindowsForGlobalReset(windows, resetIso) {
  * Compute local end-of-day expiry bounds for non-auto-renewing accounts.
  * Auto-renewing accounts (`autoRenew === true`) ignore `expiresAt` because billing dates do not reset
  * weekly quota or terminate access (and ledger dates may lag auto-renewal).
- * Non-auto-renewing accounts expire at end of day on `expiresAt` (`hardDeathMs`, no grace period by default).
+ * Non-auto-renewing accounts reach nominal expiry at end of day on `expiresAt` (`nominalEndMs`), then
+ * enter a 48-hour post-expiry probe window until `hardDeathMs = nominalEndMs + graceDays * 24h`.
  */
 export function accountExpiryBounds(account, graceDays = EXPIRY_GRACE_DAYS) {
   if (account?.autoRenew === true) {
@@ -838,11 +1774,84 @@ export function accountExpiryBounds(account, graceDays = EXPIRY_GRACE_DAYS) {
   const monthIndex = Number(match[2]) - 1
   const day = Number(match[3])
   const nominalEndMs = new Date(year, monthIndex, day, 23, 59, 59, 999).getTime()
-  const hardDeathMs = new Date(year, monthIndex, day + graceDays, 23, 59, 59, 999).getTime()
+  const safeGraceDays = typeof graceDays === 'number' && Number.isFinite(graceDays) && graceDays >= 0 ? graceDays : EXPIRY_GRACE_DAYS
+  const hardDeathMs = nominalEndMs + safeGraceDays * 24 * HOUR_MS
   if (!Number.isFinite(nominalEndMs) || !Number.isFinite(hardDeathMs)) {
     return { nominalEndMs: null, hardDeathMs: null }
   }
   return { nominalEndMs, hardDeathMs }
+}
+
+export function sanitizeExpiryProbe(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return null
+  }
+  const status = raw.status === 'alive' || raw.status === 'blocked' ? raw.status : null
+  if (!status) {
+    return null
+  }
+  const probedAt = normalizeIsoString(raw.probedAt)
+  if (!probedAt) {
+    return null
+  }
+  const nominalEndMs =
+    typeof raw.nominalEndMs === 'number' && Number.isFinite(raw.nominalEndMs) && raw.nominalEndMs > 0
+      ? raw.nominalEndMs
+      : null
+  const identity =
+    typeof raw.identity === 'string' && raw.identity.trim()
+      ? raw.identity.trim().slice(0, 320)
+      : null
+  const errorKind =
+    typeof raw.errorKind === 'string' && raw.errorKind.trim()
+      ? raw.errorKind.trim().slice(0, 64)
+      : null
+  return { probedAt, nominalEndMs, status, identity, errorKind }
+}
+
+export function isAccountInExpiryProbeWindow(account, nowMs = Date.now()) {
+  const { nominalEndMs, hardDeathMs } = accountExpiryBounds(account)
+  return nominalEndMs !== null && hardDeathMs !== null && nowMs > nominalEndMs && nowMs <= hardDeathMs
+}
+
+export function isAccountExpiryProbeVerified(account, nowMs = Date.now()) {
+  if (!isAccountInExpiryProbeWindow(account, nowMs)) {
+    return false
+  }
+  if (isCachedSwitchBlocked(account)) {
+    return false
+  }
+  if (!Array.isArray(account?.windows) || account.windows.length === 0) {
+    return false
+  }
+  const probe = account?.expiryProbe
+  if (!probe || typeof probe !== 'object' || probe.status !== 'alive') {
+    return false
+  }
+  const { nominalEndMs } = accountExpiryBounds(account)
+  if (nominalEndMs === null) {
+    return false
+  }
+  const probedAtMs = parseTimestampMs(probe.probedAt)
+  if (!Number.isFinite(probedAtMs) || probedAtMs <= nominalEndMs) {
+    return false
+  }
+  if (probe.nominalEndMs !== null && probe.nominalEndMs !== undefined) {
+    if (typeof probe.nominalEndMs !== 'number' || !Number.isFinite(probe.nominalEndMs) || probe.nominalEndMs !== nominalEndMs) {
+      return false
+    }
+  }
+  const probeIdentity = normalizeIdentityToken(probe.identity)
+  if (probeIdentity) {
+    const accountEmail = normalizeIdentityToken(account?.email)
+    const accountSubject = normalizeIdentityToken(account?.subject)
+    if (accountEmail || accountSubject) {
+      if (probeIdentity !== accountEmail && probeIdentity !== accountSubject) {
+        return false
+      }
+    }
+  }
+  return true
 }
 
 export function isAccountExpired(account, nowMs = Date.now()) {
@@ -1132,15 +2141,21 @@ function readingIsFresh(updatedAtMs, nowMs) {
 }
 
 function accountExpiryAtMs(account, nowMs) {
-  const { hardDeathMs } = accountExpiryBounds(account)
-  return hardDeathMs !== null && hardDeathMs >= nowMs ? hardDeathMs : null
+  const { nominalEndMs, hardDeathMs } = accountExpiryBounds(account)
+  if (nominalEndMs === null || hardDeathMs === null || nowMs > hardDeathMs) {
+    return null
+  }
+  // Use nominal end-of-day as the EDF deadline so accounts drain before nominal expiry,
+  // and verified-alive accounts inside the 48h post-expiry probe window (nominalEndMs < nowMs)
+  // naturally sort ahead of every non-expired account.
+  return nominalEndMs
 }
 
 /**
  * Evaluate a cached account's usable headroom and EDF (Earliest Deadline First) schedule.
  * Usable remaining is the bottleneck across active windows in the group: `100 - max(usedPct)`.
- * `dueAtMs` is `min(weeklyResetAtMs ?? now + 7d, hardDeathMs)` where `hardDeathMs` is end-of-day on `expiresAt`
- * (plus `EXPIRY_GRACE_DAYS`, currently 0; ignored when `autoRenew === true`). 5h-only accounts without a weekly window use `now + 7d` so
+ * `dueAtMs` is `min(weeklyResetAtMs ?? now + 7d, nominalEndMs)` while `nowMs <= hardDeathMs`
+ * (`hardDeathMs = nominalEndMs + 48h`, ignored when `autoRenew === true`). 5h-only accounts without a weekly window use `now + 7d` so
  * they never preempt weekly accounts every 5 hours.
  * Cached weekly 0% readings with a valid `updatedAt` (or passed/global reset) remain EDF-eligible so idle backups
  * and post-reset accounts are not skipped behind later-deadline accounts; `staleZero` only breaks ties within the
@@ -1167,6 +2182,7 @@ function windowGroupSwitchHeadroom(windows, predicate, nowMs = Date.now(), updat
       expiryAtMs: null,
       dueAtMs: null,
       isExpiryDriven: false,
+      inExpiryProbeWindow: false,
       pacePerHour: 0,
       rateCapLow: false
     }
@@ -1238,6 +2254,7 @@ function windowGroupSwitchHeadroom(windows, predicate, nowMs = Date.now(), updat
       expiryAtMs: null,
       dueAtMs: null,
       isExpiryDriven: false,
+      inExpiryProbeWindow: false,
       pacePerHour: 0,
       rateCapLow: false
     }
@@ -1271,6 +2288,7 @@ function windowGroupSwitchHeadroom(windows, predicate, nowMs = Date.now(), updat
     expiryAtMs,
     dueAtMs,
     isExpiryDriven,
+    inExpiryProbeWindow: isAccountInExpiryProbeWindow(account, nowMs),
     pacePerHour,
     rateCapLow: fiveHourUsedPct !== null && fiveHourUsedPct >= GEMINI_RATE_CAP_LOW_SHARE
   }
@@ -1344,6 +2362,7 @@ export function strategySwitchHeadroom(
         expiryAtMs: gemini.expiryAtMs ?? opus.expiryAtMs,
         dueAtMs: earliestDue.dueAtMs,
         isExpiryDriven: earliestDue.isExpiryDriven,
+        inExpiryProbeWindow: gemini.inExpiryProbeWindow === true || opus.inExpiryProbeWindow === true,
         pacePerHour: Math.max(gemini.pacePerHour, opus.pacePerHour),
         rateCapLow: gemini.rateCapLow || opus.rateCapLow
       }
@@ -1398,6 +2417,7 @@ function buildSwitchScore(account, headroom, { hasQuota, tier }) {
       expiryAtMs: null,
       dueAtMs: null,
       isExpiryDriven: false,
+      inExpiryProbeWindow: false,
       geminiRemaining: -1,
       weeklyRemaining: -1,
       geminiUsedPct: null,
@@ -1415,6 +2435,7 @@ function buildSwitchScore(account, headroom, { hasQuota, tier }) {
     expiryAtMs: headroom.expiryAtMs,
     dueAtMs: headroom.dueAtMs,
     isExpiryDriven: headroom.isExpiryDriven === true,
+    inExpiryProbeWindow: headroom.inExpiryProbeWindow === true,
     geminiRemaining: headroom.remainingPct,
     weeklyRemaining: headroom.weeklyRemainingPct ?? headroom.remainingPct,
     geminiUsedPct: headroom.maxUsedPct,
@@ -1446,12 +2467,15 @@ export function compareSwitchScores(a, b) {
 /**
  * Select the best eligible Orca Antigravity account from the switch pool using pure EDF
  * (Earliest Deadline First) with 5h rate-cap tier protection:
- * 1. Exclude accounts at/above `maxUsedPct` (default 98%), 0% remaining, excluded, expired (no grace period; autoRenew ignored), or blocked.
+ * 1. Exclude accounts at/above `maxUsedPct` (default 98%), 0% remaining, excluded, past the 48h post-expiry
+ *    probe window (`autoRenew` ignored), unverified inside the 48h probe window (must be probed after
+ *    `nominalEndMs` first), or blocked.
  * 2. Tier 0 (5h rate cap < 90%; weekly 90-97% stays Tier 0 so expiring weekly budget is drained)
  *    goes ahead of Tier 1 (5h rate cap 90-97%).
- * 3. Inside Tier 0, sort strictly by earliest effective deadline `dueAtMs = min(weeklyReset ?? now+7d, hardDeath)`
- *    bucketed to the hour. Ties break by expiry-driven deadline first, then earliest plan expiry,
- *    then highest usable remaining, then highest weekly remaining, then earliest 5h reset, then newest reading.
+ * 3. Inside Tier 0, sort strictly by earliest effective deadline `dueAtMs = min(weeklyReset ?? now+7d, nominalEndMs)`
+ *    bucketed to the hour (verified-alive 48h post-expiry accounts have `nominalEndMs < now`, so they win immediately).
+ *    Ties break by expiry-driven deadline first, then earliest plan expiry, then highest usable remaining,
+ *    then highest weekly remaining, then earliest 5h reset, then newest reading.
  * 4. Inside Tier 1, prefer highest usable remaining.
  */
 export function selectBestSwitchCandidate(accounts = [], options = {}) {
@@ -1490,6 +2514,12 @@ export function selectBestSwitchCandidate(accounts = [], options = {}) {
     if (isAccountExpired(account, nowMs) || isCachedSwitchBlocked(account)) {
       continue
     }
+    if (isAccountInExpiryProbeWindow(account, nowMs) && !isAccountExpiryProbeVerified(account, nowMs)) {
+      continue
+    }
+    if (account.pendingVerify === true || (Array.isArray(account.windows) && account.windows.some((w) => w?.pendingVerify === true))) {
+      continue
+    }
     const headroom = strategySwitchHeadroom(account.windows, strategy, nowMs, account.updatedAt, account)
     if (headroom.known) {
       if (headroomBelowThresholds(headroom, { maxUsedPct, fiveHourMaxUsedPct, weeklyMaxUsedPct })) {
@@ -1516,7 +2546,8 @@ export function selectBestSwitchCandidate(accounts = [], options = {}) {
       pacePerHour: null,
       dueAt: null,
       dueAtMs: null,
-      isExpiryDriven: false
+      isExpiryDriven: false,
+      inExpiryProbeWindow: false
     }
   }
   const top = scored[0]
@@ -1534,7 +2565,8 @@ export function selectBestSwitchCandidate(accounts = [], options = {}) {
     pacePerHour: top.hasQuota ? Number(top.pacePerHour.toFixed(3)) : null,
     dueAt: top.hasQuota && Number.isFinite(top.dueAtMs) ? new Date(top.dueAtMs).toISOString() : null,
     dueAtMs: top.hasQuota && Number.isFinite(top.dueAtMs) ? top.dueAtMs : null,
-    isExpiryDriven: top.isExpiryDriven === true
+    isExpiryDriven: top.isExpiryDriven === true,
+    inExpiryProbeWindow: top.inExpiryProbeWindow === true
   }
 }
 
@@ -1549,6 +2581,12 @@ function classifyDisplayAccount(account, { nowMs, strategy, maxUsedPct, fiveHour
   }
   if (isAccountExpired(account, nowMs)) {
     return { group: 7, poolSubRank: 0, hasData, hasCredential, score: buildSwitchScore(account, null, { hasQuota: false, tier: 8 }) }
+  }
+  if (isAccountInExpiryProbeWindow(account, nowMs) && !isAccountExpiryProbeVerified(account, nowMs)) {
+    if (account?.origin === 'local' || account?.inSwitchPool === false) {
+      return { group: 7, poolSubRank: 0, hasData, hasCredential, score: buildSwitchScore(account, null, { hasQuota: false, tier: 8 }) }
+    }
+    return { group: 4, poolSubRank: 0, hasData, hasCredential, score: buildSwitchScore(account, null, { hasQuota: false, tier: 2 }) }
   }
   const headroom = strategySwitchHeadroom(account?.windows, strategy, nowMs, account?.updatedAt, account)
   if (account?.origin === 'local' || account?.inSwitchPool === false) {
@@ -1592,7 +2630,7 @@ function classifyDisplayAccount(account, { nowMs, strategy, maxUsedPct, fiveHour
  * 4. Unknown/stale-quota switch-pool accounts (needing refresh)
  * 5. Exhausted switch-pool accounts (soonest due/reset first)
  * 6. Out-of-pool healthy accounts (manually excluded → paused → local-only)
- * 7. Expired non-auto-renewing accounts (past end of day on `expiresAt`)
+ * 7. Expired non-auto-renewing accounts (past the 48h post-expiry probe window)
  * 8. Blocked / unavailable accounts (signed_out, tos_disabled, no_quota, region/verification/ineligible)
  */
 export function sortAccountsForDisplay(accounts = [], options = {}) {
@@ -1652,9 +2690,11 @@ export function sortAccountsForDisplay(accounts = [], options = {}) {
 }
 
 /**
- * Evaluate whether a healthy active account should proactively switch to a pooled Tier-0 candidate
- * whose effective deadline (`min(weeklyReset, hardDeath)`) is strictly earlier by at least
- * `PROACTIVE_DUE_MARGIN_MS` (default 2h) and has sufficient remaining headroom (`<= threshold - 8%`).
+ * Evaluate whether a healthy active account should proactively switch to a pooled Tier-0 candidate:
+ * - Immediately when a verified-alive account inside the 48h post-expiry probe window is available
+ *   (and the active account is not itself inside the 48h post-expiry window), or
+ * - Otherwise when a candidate's effective deadline (`min(weeklyReset, nominalEndMs)`) is strictly
+ *   earlier by at least `PROACTIVE_DUE_MARGIN_MS` (default 2h) and has sufficient remaining headroom (`<= threshold - 8%`).
  */
 export function evaluateProactiveSwitch({
   activeAccount,
@@ -1680,6 +2720,38 @@ export function evaluateProactiveSwitch({
   if (!activeHeadroom.known || !Number.isFinite(activeHeadroom.dueAtMs)) {
     return { shouldSwitch: false, reason: 'active_unknown', candidate: null, activeHeadroom }
   }
+  const activeInGrace = isAccountInExpiryProbeWindow(activeAccount, nowMs)
+  if (!activeInGrace) {
+    const graceAccounts = (Array.isArray(accounts) ? accounts : []).filter(
+      (account) => isAccountInExpiryProbeWindow(account, nowMs) && isAccountExpiryProbeVerified(account, nowMs)
+    )
+    if (graceAccounts.length > 0) {
+      const graceBest = selectBestSwitchCandidate(graceAccounts, {
+        nowMs,
+        maxUsedPct,
+        fiveHourMaxUsedPct,
+        weeklyMaxUsedPct,
+        strategy,
+        excludeAccountIds,
+        allowUnread: false,
+        currentAccountId: activeAccount.id
+      })
+      if (graceBest.candidate && graceBest.tier === 0 && Number.isFinite(graceBest.dueAtMs)) {
+        const leadMs = activeHeadroom.dueAtMs - graceBest.dueAtMs
+        return {
+          shouldSwitch: true,
+          reason: 'expiry_grace_alive',
+          candidate: graceBest.candidate,
+          best: graceBest,
+          activeHeadroom,
+          activeDueAtMs: activeHeadroom.dueAtMs,
+          candidateDueAtMs: graceBest.dueAtMs,
+          leadMs,
+          leadHours: Number((Math.max(0, leadMs) / HOUR_MS).toFixed(1))
+        }
+      }
+    }
+  }
   const proactiveMaxUsedExclusive = Math.max(1, Math.min(100, Math.round(maxUsedPct) - headroomBufferPct + 1))
   const best = selectBestSwitchCandidate(accounts, {
     nowMs,
@@ -1694,20 +2766,24 @@ export function evaluateProactiveSwitch({
   if (!best.candidate || best.tier !== 0 || !Number.isFinite(best.dueAtMs)) {
     return { shouldSwitch: false, reason: 'no_earlier_candidate', candidate: null, activeHeadroom, best }
   }
+  if (activeInGrace && best.inExpiryProbeWindow === true) {
+    return { shouldSwitch: false, reason: 'dual_expiry_grace', candidate: null, activeHeadroom, best }
+  }
   const leadMs = activeHeadroom.dueAtMs - best.dueAtMs
-  if (leadMs < dueMarginMs) {
+  const urgentExpiryGrace = best.inExpiryProbeWindow === true && !activeInGrace
+  if (!urgentExpiryGrace && leadMs < dueMarginMs) {
     return { shouldSwitch: false, reason: 'within_margin', candidate: null, activeHeadroom, best, leadMs }
   }
   return {
     shouldSwitch: true,
-    reason: 'earlier_deadline',
+    reason: urgentExpiryGrace ? 'expiry_grace_alive' : 'earlier_deadline',
     candidate: best.candidate,
     best,
     activeHeadroom,
     activeDueAtMs: activeHeadroom.dueAtMs,
     candidateDueAtMs: best.dueAtMs,
     leadMs,
-    leadHours: Number((leadMs / HOUR_MS).toFixed(1))
+    leadHours: Number((Math.max(0, leadMs) / HOUR_MS).toFixed(1))
   }
 }
 

@@ -31,30 +31,56 @@ import {
   DEFAULT_BURST_FIVE_HOUR_THRESHOLD_PERCENT,
   DEFAULT_BURST_POLL_INTERVAL_MINUTES,
   DEFAULT_BURST_WEEKLY_THRESHOLD_PERCENT,
+  DEFAULT_FORECAST_POLL_MS,
   DEFAULT_GEMINI_RESET_FORECAST_URL,
   DEFAULT_GEMINI_RESET_STATUS_URL,
   DEFAULT_GLOBAL_RESET_FEED_URL,
   DEFAULT_MANUAL_SWITCH_HOLD_MINUTES,
+  DEFAULT_PRIMARY_RESET_POLL_MS,
   DEFAULT_RESET_FEED_POLL_MS,
   DEFAULT_RESET_FORECAST_URGENT_POLL_MS,
+  EXPIRY_PROBE_RECHECK_MS,
+  GLOBAL_RESET_BIDIRECTIONAL_MATCH_WINDOW_MS,
+  GLOBAL_RESET_PROPAGATION_GRACE_MS,
+  GLOBAL_RESET_PROPAGATION_RECHECK_DELAYS_MS,
   PROACTIVE_DUE_MARGIN_MS,
+  SUDDEN_RESET_BACKUP_BASELINE_MAX_AGE_MS,
+  SUDDEN_RESET_CANDIDATE_COOLDOWN_MS,
+  SUDDEN_RESET_MIN_PREV_USED_PCT,
+  SUDDEN_RESET_NEGATIVE_RETRY_MS,
+  SUDDEN_RESET_RESET_AT_DRIFT_MS,
   SWITCH_READING_MAX_AGE_MS,
+  accountExpiryBounds,
   applyGlobalGeminiResetToCache,
   buildAutoSwitchPlan,
   buildResetForecastSummary,
   clearGeminiWindowsForGlobalReset,
   computeGeminiUsageSummary,
+  computePrimaryResetNextDelayMs,
+  computeSlowMirrorPollMs,
   computeStrategyUsageSummary,
+  createGlobalResetEpoch,
+  detectSuddenGeminiWeeklyReset,
+  effectiveWindowUsedPct,
   evaluateProactiveSwitch,
   evaluateWindowThresholds,
+  fetchResetFeedConditional,
   fetchResetFeedText,
   isAccountExpired,
+  isAccountExpiryProbeVerified,
+  isAccountInExpiryProbeWindow,
+  isExternalResetEventTooOld,
   isGeminiWindow,
+  isSameGlobalResetEvent,
   isSafeResetFeedUrl,
   latestResetEventFromRss,
+  matchExternalResetToEpoch,
+  mergeExternalMetadataIntoEpoch,
   parseAntigravityResetsStatusJson,
   parseGeminiResetStatusJson,
   pickNewestGlobalResetEvent,
+  sanitizeExpiryProbe,
+  sanitizeResetCoordinator,
   sanitizeResetForecast,
   isCachedLoginDead,
   isCachedSwitchBlocked,
@@ -62,6 +88,7 @@ import {
   normalizeAutoSwitchStrategy,
   normalizeManualSwitchHoldMinutes,
   selectBestSwitchCandidate,
+  selectSuddenResetConfirmCandidates,
   sortAccountsForDisplay,
   strategySwitchHeadroom
 } from './global-reset.mjs'
@@ -596,6 +623,7 @@ export function sanitizeStoredCache(raw) {
     ompCache: null,
     lastGlobalReset: null,
     resetForecast: null,
+    resetCoordinator: sanitizeResetCoordinator(null),
     upcomingResetNotifiedKey: null,
     serviceWatchSince: null,
     tosNotifiedFor: null,
@@ -638,7 +666,8 @@ export function sanitizeStoredCache(raw) {
         subject: normalizeSubject(entry.subject),
         windows: windows && windows.length > 0 ? windows : null,
         updatedAt,
-        lastError
+        lastError,
+        expiryProbe: sanitizeExpiryProbe(entry.expiryProbe)
       }
     }
   }
@@ -719,6 +748,7 @@ export function sanitizeStoredCache(raw) {
   const ompCache = sanitizeStoredOmpCache(raw.ompCache)
   const lastGlobalReset = sanitizeLastGlobalReset(raw.lastGlobalReset)
   const resetForecast = sanitizeResetForecast(raw.resetForecast)
+  const resetCoordinator = sanitizeResetCoordinator(raw.resetCoordinator)
   const upcomingResetNotifiedKey =
     typeof raw.upcomingResetNotifiedKey === 'string' && raw.upcomingResetNotifiedKey.trim()
       ? raw.upcomingResetNotifiedKey.trim().slice(0, 200)
@@ -760,6 +790,7 @@ export function sanitizeStoredCache(raw) {
     ompCache,
     lastGlobalReset,
     resetForecast,
+    resetCoordinator,
     upcomingResetNotifiedKey,
     serviceWatchSince,
     tosNotifiedFor,
@@ -865,12 +896,49 @@ export function mergeAccountsWithCache(roster, activeWindows, options = {}) {
         inSwitchPool: !switchPoolDisabledIds.has('current') && !pausedAccountIds.has('current'),
         recommendedSwitch: false,
         refreshing: refreshingIds.has('current'),
+        expiryProbe: fallbackCached?.expiryProbe ?? null,
+        pendingVerify: false,
         ...meta
       }
     ]
   }
 
   const active = combined.find((account) => account.active) ?? combined[0]
+  const activeEpoch = cache?.resetCoordinator?.activeEpoch ?? null
+  const epochAccounts = activeEpoch?.accounts && typeof activeEpoch.accounts === 'object' ? activeEpoch.accounts : null
+  const hasCredentialedBackupInEpoch = Boolean(
+    epochAccounts &&
+      combined.some(
+        (acc) =>
+          acc.id !== active.id &&
+          (acc.origin ?? 'orca') !== 'local' &&
+          credentialIds.has(acc.id) &&
+          !pausedAccountIds.has(acc.id) &&
+          !switchPoolDisabledIds.has(acc.id)
+      )
+  )
+  const isPendingVerifyAccount = (accountId) => {
+    if (!epochAccounts) {
+      return false
+    }
+    const entry = epochAccounts[accountId]
+    if (!entry) {
+      return false
+    }
+    if (entry.state === 'failed') {
+      return true
+    }
+    if (!hasCredentialedBackupInEpoch) {
+      return false
+    }
+    if (entry.state === 'unverified_no_cred') {
+      return true
+    }
+    if (entry.state === 'pending' && !activeEpoch.firstPassDoneAt) {
+      return true
+    }
+    return false
+  }
   const rows = combined.map((account) => {
     const isActive = account.id === active.id
     const cached = cache.accounts?.[account.id] ?? null
@@ -879,6 +947,8 @@ export function mergeAccountsWithCache(roster, activeWindows, options = {}) {
     const origin = account.origin ?? 'orca'
     const paused = origin !== 'local' && pausedAccountIds.has(account.id)
     const inSwitchPool = origin !== 'local' && !switchPoolDisabledIds.has(account.id) && !paused
+    const expiryProbe = cached?.expiryProbe ?? account.expiryProbe ?? null
+    const pendingVerify = isPendingVerifyAccount(account.id)
     const meta = resolveAccountMetaFields(
       { ...account, email: account.email ?? cached?.email ?? null },
       cache,
@@ -912,6 +982,8 @@ export function mergeAccountsWithCache(roster, activeWindows, options = {}) {
         inSwitchPool,
         recommendedSwitch: false,
         refreshing: isRefreshing,
+        expiryProbe,
+        pendingVerify,
         ...meta
       }
     }
@@ -941,6 +1013,8 @@ export function mergeAccountsWithCache(roster, activeWindows, options = {}) {
       inSwitchPool,
       recommendedSwitch: false,
       refreshing: isRefreshing,
+      expiryProbe,
+      pendingVerify,
       ...meta
     }
   })
@@ -1581,6 +1655,7 @@ export function createAgyQuotaController(orca, options = {}) {
   const openBrowserUrl = options.openAuthUrl ?? ((url) => openAuthUrlInBrowser(url, options))
   const loadLedger =
     options.loadSubscriptionLedger ??
+    options.loadLedger ??
     ((csvPath) => loadSubscriptionLedger(csvPath ? { ...options, csvPath } : options))
   const sleep = options.sleep ?? delayMs
   const batchStaggerMs = options.batchStaggerMs ?? DEFAULT_BATCH_STAGGER_MS
@@ -1817,7 +1892,11 @@ export function createAgyQuotaController(orca, options = {}) {
   let clockTimer = null
   let rosterTimer = null
   let wakeupTimer = null
+  let resetMonitorTimer = null
   let inFlightWakeupTick = null
+  let inFlightReconcileDrain = null
+  let pendingReconcileDrain = false
+  let inFlightResetCheck = null
   let currentPollIntervalMs = null
   let nextRefreshAt = null
   let lastStatusBarSignature = null
@@ -1954,6 +2033,7 @@ export function createAgyQuotaController(orca, options = {}) {
       if (!localAvailable && servers.length > 0) {
         remoteModeState = { mode: 'remote', activeServer: servers[0], availableServers: servers, preference: 'auto' }
         stopPolling()
+        stopResetMonitor()
         ensureRemoteSyncPolling()
         return remoteModeState
       }
@@ -1966,6 +2046,7 @@ export function createAgyQuotaController(orca, options = {}) {
     if (matched) {
       remoteModeState = { mode: 'remote', activeServer: matched, availableServers: servers, preference: matched.id }
       stopPolling()
+      stopResetMonitor()
       ensureRemoteSyncPolling()
       return remoteModeState
     }
@@ -2171,6 +2252,8 @@ export function createAgyQuotaController(orca, options = {}) {
       expiryNote: account.expiryNote ?? null,
       autoRenew: account.autoRenew === true,
       metaSource: account.metaSource ?? null,
+      expiryProbe: account.expiryProbe ? { ...account.expiryProbe } : null,
+      pendingVerify: account.pendingVerify === true,
       windows: Array.isArray(account.windows) ? account.windows.map((window) => ({ ...window })) : null
     }))
   }
@@ -2735,12 +2818,43 @@ export function createAgyQuotaController(orca, options = {}) {
     return true
   }
 
+  function stopResetMonitor() {
+    if (resetMonitorTimer !== null) {
+      cancelInterval(resetMonitorTimer)
+      resetMonitorTimer = null
+    }
+  }
+
+  function startResetMonitor() {
+    if (disposed || remoteModeState.mode !== 'local' || !config.globalResetFeedEnabled) {
+      stopResetMonitor()
+      return
+    }
+    if (resetMonitorTimer !== null) {
+      return
+    }
+    resetMonitorTimer = scheduleInterval(() => {
+      if (disposed || remoteModeState.mode !== 'local' || !config.globalResetFeedEnabled) {
+        return
+      }
+      return checkGlobalReset({ force: false, silent: true, trigger: 'primary-timer' }).catch(() => {})
+    }, DEFAULT_PRIMARY_RESET_POLL_MS)
+    if (resetMonitorTimer && typeof resetMonitorTimer.unref === 'function') {
+      resetMonitorTimer.unref()
+    }
+  }
+
   function startClock() {
     if (disposed || clockTimer !== null) {
       return
     }
     clockTimer = scheduleInterval(() => {
       void tickStatusBar()
+      if (!disposed && remoteModeState.mode !== 'remote') {
+        void resumeActiveEpochIfNeeded()
+          .then(() => runPropagationRechecksIfDue())
+          .catch(() => {})
+      }
     }, CLOCK_TICK_INTERVAL_MS)
     if (clockTimer && typeof clockTimer.unref === 'function') {
       clockTimer.unref()
@@ -2752,9 +2866,11 @@ export function createAgyQuotaController(orca, options = {}) {
       stopPolling()
       stopRosterWatch()
       stopWeeklyWakeupWatch()
+      stopResetMonitor()
       return
     }
     startRosterWatch()
+    startResetMonitor()
     if (promptLatched) {
       stopPolling()
       stopWeeklyWakeupWatch()
@@ -3015,7 +3131,61 @@ export function createAgyQuotaController(orca, options = {}) {
     return blockError
   }
 
-  function updateCachedAccountQuota(account, windows, updatedAtIso, lastError = undefined) {
+  function ensureResetCoordinator() {
+    if (!cache.resetCoordinator || typeof cache.resetCoordinator !== 'object') {
+      cache.resetCoordinator = sanitizeResetCoordinator(null)
+    }
+    if (!Array.isArray(cache.resetCoordinator.recentEpochs)) {
+      cache.resetCoordinator.recentEpochs = []
+    }
+    if (!cache.resetCoordinator.confirmState || typeof cache.resetCoordinator.confirmState !== 'object') {
+      cache.resetCoordinator.confirmState = { negativeRetryByAccountId: {} }
+    }
+    if (
+      !cache.resetCoordinator.confirmState.negativeRetryByAccountId ||
+      typeof cache.resetCoordinator.confirmState.negativeRetryByAccountId !== 'object'
+    ) {
+      cache.resetCoordinator.confirmState.negativeRetryByAccountId = {}
+    }
+    if (!cache.resetCoordinator.feedStates || typeof cache.resetCoordinator.feedStates !== 'object') {
+      cache.resetCoordinator.feedStates = {}
+    }
+    return cache.resetCoordinator
+  }
+
+  function withResolvedAccountMeta(account) {
+    if (!account) return account
+    if (account.expiresAt !== undefined || account.autoRenew !== undefined) {
+      return account
+    }
+    let ledger = null
+    try {
+      ledger = loadLedger(config.subscriptionCsvPath || undefined)
+    } catch {
+      ledger = null
+    }
+    const meta = resolveAccountMetaFields(
+      { ...account, email: account.email ?? cache.accounts?.[account.id]?.email ?? null },
+      cache,
+      ledger
+    )
+    return { ...account, ...meta }
+  }
+
+  function buildExpiryProbe(account, { status, probedAtIso, errorKind = null }) {
+    const resolved = withResolvedAccountMeta(account)
+    const { nominalEndMs } = accountExpiryBounds(resolved)
+    const identity = normalizeEmail(resolved?.email) ?? normalizeSubject(resolved?.subject) ?? null
+    return {
+      probedAt: probedAtIso,
+      nominalEndMs: nominalEndMs ?? null,
+      status,
+      identity,
+      errorKind: status === 'blocked' ? errorKind || 'blocked' : null
+    }
+  }
+
+  function updateCachedAccountQuota(account, windows, updatedAtIso, lastError = undefined, opts = {}) {
     const prev = cache.accounts[account.id] ?? null
     const resolved =
       lastError === undefined
@@ -3023,6 +3193,14 @@ export function createAgyQuotaController(orca, options = {}) {
           ? storedPersistentBlockError(prev?.lastError)
           : null
         : storedPersistentBlockError(lastError)
+    const expiryProbe =
+      opts.recordExpiryProbe === true
+        ? buildExpiryProbe(account, {
+            status: isAccountBlockingError(resolved) ? 'blocked' : 'alive',
+            probedAtIso: updatedAtIso,
+            errorKind: isAccountBlockingError(resolved) ? resolved.kind : null
+          })
+        : prev?.expiryProbe ?? null
     cache.accounts[account.id] = {
       id: account.id,
       label: account.label,
@@ -3030,14 +3208,25 @@ export function createAgyQuotaController(orca, options = {}) {
       subject: account.subject ?? prev?.subject ?? null,
       windows: windows.map((window) => ({ ...window })),
       updatedAt: updatedAtIso,
-      lastError: resolved
+      lastError: resolved,
+      expiryProbe
     }
   }
 
-  function updateCachedAccountError(account, kind, message, checkedAtIso = null) {
+  function updateCachedAccountError(account, kind, message, checkedAtIso = null, opts = {}) {
     const prev = cache.accounts[account.id] ?? null
     const checkedAt =
       typeof checkedAtIso === 'string' && Number.isFinite(Date.parse(checkedAtIso)) ? checkedAtIso : null
+    const shouldMarkBlocked =
+      opts.recordExpiryProbe === true &&
+      (kind === 'signed_out' || kind === 'no_quota' || isAccountBlockingError({ kind, message }))
+    const expiryProbe = shouldMarkBlocked
+      ? buildExpiryProbe(account, {
+          status: 'blocked',
+          probedAtIso: checkedAt ?? new Date(now()).toISOString(),
+          errorKind: kind
+        })
+      : prev?.expiryProbe ?? null
     cache.accounts[account.id] = {
       id: account.id,
       label: account.label,
@@ -3045,7 +3234,8 @@ export function createAgyQuotaController(orca, options = {}) {
       subject: account.subject ?? prev?.subject ?? null,
       windows: prev?.windows ?? null,
       updatedAt: prev?.updatedAt ?? null,
-      lastError: { kind, message, ...(checkedAt ? { checkedAt } : {}) }
+      lastError: { kind, message, ...(checkedAt ? { checkedAt } : {}) },
+      expiryProbe
     }
   }
 
@@ -3268,6 +3458,7 @@ export function createAgyQuotaController(orca, options = {}) {
   }
 
   async function hydrateFromCache() {
+    cacheLoaded = false
     await loadCache()
     try {
       await loadHostRoster()
@@ -3369,10 +3560,11 @@ export function createAgyQuotaController(orca, options = {}) {
     }
     startPolling()
     const attemptIso = new Date(now()).toISOString()
+    const refreshStartedAtMs = now()
     let signedOutAccount = null
+    let rosterBeforeLive = false
     try {
       let rosterBefore = lastRoster
-      let rosterBeforeLive = false
       try {
         await loadHostRoster()
         rosterBeforeLive = true
@@ -3383,12 +3575,19 @@ export function createAgyQuotaController(orca, options = {}) {
         return getPublicState()
       }
       rosterBefore = lastRoster
+      const rosterBeforeActiveId = (rosterBefore.accounts ?? []).find((account) => account.active)?.id ?? null
       let active = lastRoster.accounts.find((account) => account.active) ?? lastRoster.accounts[0] ?? {
         id: 'current',
         label: '当前登录',
         email: lastRoster.currentAccount?.email ?? null,
         subject: lastRoster.currentAccount?.subject ?? null
       }
+      const prevCachedActive = cache.accounts[active.id] ?? null
+      const prevActiveWindows = Array.isArray(prevCachedActive?.windows)
+        ? prevCachedActive.windows.map((w) => ({ ...w }))
+        : null
+      const prevActiveUpdatedAt = prevCachedActive?.updatedAt ?? null
+      let activeIdentityVerified = false
       const hasSavedOrcaAccounts = Array.isArray(lastRoster.accounts) && lastRoster.accounts.length > 0
       const driftBefore = inspectRosterDrift(lastRoster)
       signedOutAccount = active?.id && active.id !== 'current' ? active : null
@@ -3405,6 +3604,11 @@ export function createAgyQuotaController(orca, options = {}) {
         }
         if (sandbox && sandbox.windows.length > 0) {
           windows = sandbox.windows
+          activeIdentityVerified = Boolean(
+            hasSavedOrcaAccounts &&
+              active.id !== 'current' &&
+              (normalizeEmail(active.email) || normalizeSubject(active.subject))
+          )
           orca.log(`[agy-usage-status] native keychain drifted; refreshed selected account via sandbox (${active.id.slice(0, 8)})`)
         } else if (sandbox) {
           throw makeSafeError('no_quota', 'agy did not report quota.')
@@ -3435,6 +3639,11 @@ export function createAgyQuotaController(orca, options = {}) {
             if (sandbox && sandbox.windows.length > 0) {
               windows = sandbox.windows
               sandboxRecovered = true
+              activeIdentityVerified = Boolean(
+                hasSavedOrcaAccounts &&
+                  active.id !== 'current' &&
+                  (normalizeEmail(active.email) || normalizeSubject(active.subject))
+              )
               orca.log(
                 `[agy-usage-status] native agy reported signed_out while sandbox succeeded (likely locked keychain); kept active account (${active.id.slice(0, 8)})`
               )
@@ -3493,14 +3702,41 @@ export function createAgyQuotaController(orca, options = {}) {
         }
         if (nativeVerified) {
           windows = Array.isArray(quota?.windows) ? quota.windows : []
+          activeIdentityVerified = Boolean(
+            rosterBeforeLive &&
+              hasSavedOrcaAccounts &&
+              active.id !== 'current' &&
+              active.id === rosterBeforeActiveId &&
+              !inspectRosterDrift(lastRoster).drifted &&
+              (normalizeEmail(active.email) || normalizeSubject(active.subject))
+          )
         }
       }
 
       if (windows.length === 0) {
         throw makeSafeError('no_quota', 'agy did not report quota.')
       }
+      const activeEpochAfterFetch = ensureResetCoordinator().activeEpoch
+      const epochDetectedMs = activeEpochAfterFetch?.detectedAt
+        ? Date.parse(activeEpochAfterFetch.detectedAt)
+        : Number.NaN
+      if (
+        Boolean(activeEpochAfterFetch) &&
+        Number.isFinite(epochDetectedMs) &&
+        refreshStartedAtMs < epochDetectedMs
+      ) {
+        orca.log(
+          `[agy-usage-status] discarded pre-epoch stale live refresh (${reason}, started=${new Date(refreshStartedAtMs).toISOString()}, epoch=${activeEpochAfterFetch.detectedAt})`
+        )
+        rebuildAccounts()
+        await syncStatusBar()
+        postStateToPanels()
+        return getPublicState()
+      }
       const serviceBlockError = await resolveActiveServiceBlockError(active, reason, attemptIso)
-      updateCachedAccountQuota(active, windows, attemptIso, serviceBlockError)
+      updateCachedAccountQuota(active, windows, attemptIso, serviceBlockError, {
+        recordExpiryProbe: activeIdentityVerified === true
+      })
       await persistCache()
 
       promptLatched = false
@@ -3548,8 +3784,36 @@ export function createAgyQuotaController(orca, options = {}) {
       orca.log(
         `[agy-usage-status] refreshed (${reason}): ${headlineWindows(windows).map((window) => `${window.groupShort} ${window.usedPct}%`).join(' ')} accounts=${accounts.length} unread=${unread}`
       )
+      // Check sudden Gemini weekly reset (A) with dual-account confirmation (B/C).
+      if (
+        !disposed &&
+        remoteModeState.mode === 'local' &&
+        activeIdentityVerified &&
+        !isAccountBlockingError(serviceBlockError) &&
+        !inFlightBatch &&
+        !switchingAccountId &&
+        refreshStartedAtMs >= Date.parse(ensureResetCoordinator().activeEpoch?.detectedAt ?? '1970-01-01T00:00:00.000Z')
+      ) {
+        const confirmNowMs = now()
+        const activeDetection = detectSuddenGeminiWeeklyReset({
+          prevWindows: prevActiveWindows,
+          prevUpdatedAt: prevActiveUpdatedAt,
+          currWindows: windows,
+          nowMs: confirmNowMs
+        })
+        if (activeDetection.detected) {
+          await tryConfirmSuddenGlobalReset(active, {
+            prevActiveUpdatedAt,
+            nowMs: confirmNowMs
+          }).catch(() => {})
+        }
+      }
       if (config.globalResetFeedEnabled && !disposed) {
-        await checkGlobalReset({ force: false, silent: true }).catch(() => {})
+        await checkGlobalReset({ force: false, silent: true, trigger: 'poll' }).catch(() => {})
+      }
+      if (!disposed) {
+        await resumeActiveEpochIfNeeded().catch(() => {})
+        await runPropagationRechecksIfDue().catch(() => {})
       }
       if (effectiveAutoWakeupEnabled() && !disposed) {
         await runWeeklyWakeupTick().catch(() => {})
@@ -3590,6 +3854,9 @@ export function createAgyQuotaController(orca, options = {}) {
         await syncStatusBar()
         postStateToPanels()
         orca.log(`[agy-usage-status] refresh skipped transient network error (${reason})`)
+        if (!disposed && remoteModeState.mode !== 'remote') {
+          await resumeActiveEpochIfNeeded().catch(() => {})
+        }
         return getPublicState()
       }
       const blockingError = isAccountBlockingError({ kind, message: failureMessage })
@@ -3598,7 +3865,15 @@ export function createAgyQuotaController(orca, options = {}) {
           signedOutAccount,
           kind,
           kind === 'no_quota' ? '读不到额度' : failureMessage.slice(0, 320),
-          attemptIso
+          attemptIso,
+          {
+            recordExpiryProbe: Boolean(
+              rosterBeforeLive &&
+                signedOutAccount.id !== 'current' &&
+                !inspectRosterDrift(lastRoster).drifted &&
+                (normalizeEmail(signedOutAccount.email) || normalizeSubject(signedOutAccount.subject))
+            )
+          }
         )
         await persistCache()
       }
@@ -3609,6 +3884,9 @@ export function createAgyQuotaController(orca, options = {}) {
       postStateToPanels()
       const proxySource = typeof error === 'object' && error !== null && typeof error.proxySource === 'string' ? error.proxySource : ''
       orca.log(`[agy-usage-status] refresh failed (${reason}, ${kind}${proxySource ? `, proxy=${proxySource}` : ''})`)
+      if (!disposed && remoteModeState.mode !== 'remote') {
+        await resumeActiveEpochIfNeeded().catch(() => {})
+      }
       const activeRow = rebuildAccounts().find((account) => account.active) ?? null
       if (
         !disposed &&
@@ -3651,10 +3929,16 @@ export function createAgyQuotaController(orca, options = {}) {
       return refresh({ reason: 'account-refresh' })
     }
     if (refreshingIds.has(accountId)) {
+      if (opts.probeOutcome && typeof opts.probeOutcome === 'object') {
+        opts.probeOutcome.skipped = true
+      }
       return getPublicState()
     }
     const credential = await loadCredential(accountId)
     if (!credential) {
+      if (opts.probeOutcome && typeof opts.probeOutcome === 'object') {
+        opts.probeOutcome.errorKind = 'no_credential'
+      }
       updateCachedAccountError(target, 'no_credential', '未保存令牌，请点顶部「补录令牌」')
       await persistCache()
       rebuildAccounts()
@@ -3664,6 +3948,9 @@ export function createAgyQuotaController(orca, options = {}) {
     try {
       const parsedCred = parseNativeCredential(credential)
       if (credentialConflictsWithAccount(parsedCred, target)) {
+        if (opts.probeOutcome && typeof opts.probeOutcome === 'object') {
+          opts.probeOutcome.errorKind = 'identity_mismatch'
+        }
         updateCachedAccountError(target, 'identity_mismatch', '保存的令牌与该账号身份不一致，请点顶部「同步账号」重新捕获')
         await persistCache()
         rebuildAccounts()
@@ -3671,6 +3958,9 @@ export function createAgyQuotaController(orca, options = {}) {
         return getPublicState()
       }
     } catch {
+      if (opts.probeOutcome && typeof opts.probeOutcome === 'object') {
+        opts.probeOutcome.errorKind = 'invalid_credential'
+      }
       updateCachedAccountError(target, 'invalid_credential', '保存的令牌格式无效，请点顶部「同步账号」重新捕获')
       await persistCache()
       rebuildAccounts()
@@ -3680,10 +3970,14 @@ export function createAgyQuotaController(orca, options = {}) {
     refreshingIds.add(accountId)
     rebuildAccounts()
     postStateToPanels()
-    const attemptIso = new Date(now()).toISOString()
+    const attemptStartedAtMs = now()
+    const attemptIso = new Date(attemptStartedAtMs).toISOString()
     try {
       const result = await fetchQuotaWithCredential(credential)
       if (disposed) {
+        if (opts.probeOutcome && typeof opts.probeOutcome === 'object') {
+          opts.probeOutcome.skipped = true
+        }
         return getPublicState()
       }
       if (result.refreshedCredential) {
@@ -3707,12 +4001,28 @@ export function createAgyQuotaController(orca, options = {}) {
           sticky = storedPersistentBlockError(verdict)
         }
       }
-      updateCachedAccountQuota(target, windows, attemptIso, sticky)
-      if (target.active) {
-        state.status = 'ok'
-        state.windows = windows.map((window) => ({ ...window }))
-        state.updatedAt = attemptIso
-        state.lastError = sticky
+      const activeEpoch = ensureResetCoordinator().activeEpoch
+      const epochDetectedMs = activeEpoch?.detectedAt ? Date.parse(activeEpoch.detectedAt) : Number.NaN
+      const isPreEpochStale =
+        Boolean(activeEpoch) &&
+        !opts.reconcileEpochId &&
+        Number.isFinite(epochDetectedMs) &&
+        attemptStartedAtMs < epochDetectedMs
+      if (!isPreEpochStale) {
+        const doneIso = new Date(now()).toISOString()
+        updateCachedAccountQuota(target, windows, doneIso, sticky, { recordExpiryProbe: true })
+        if (target.active) {
+          state.status = 'ok'
+          state.windows = windows.map((window) => ({ ...window }))
+          state.updatedAt = doneIso
+          state.lastError = sticky
+        }
+        if (opts.probeOutcome && typeof opts.probeOutcome === 'object') {
+          opts.probeOutcome.ok = true
+        }
+      } else if (opts.probeOutcome && typeof opts.probeOutcome === 'object') {
+        opts.probeOutcome.skipped = true
+        opts.probeOutcome.errorKind = 'pre_epoch_stale'
       }
       await persistCache()
       orca.log(`[agy-usage-status] sandbox refreshed account (${accountId.slice(0, 8)}): windows=${windows.length}`)
@@ -3726,6 +4036,10 @@ export function createAgyQuotaController(orca, options = {}) {
             : error instanceof Error
               ? error.message
               : '刷新该账号失败'
+      if (opts.probeOutcome && typeof opts.probeOutcome === 'object') {
+        opts.probeOutcome.errorKind = kind
+        opts.probeOutcome.transient = isTransientQuotaFailure(kind, message)
+      }
       if (isTransientQuotaFailure(kind, message)) {
         if (clearTransientCachedError(target)) {
           await persistCache()
@@ -3738,7 +4052,7 @@ export function createAgyQuotaController(orca, options = {}) {
         }
         orca.log(`[agy-usage-status] sandbox refresh skipped transient network error (${accountId.slice(0, 8)})`)
       } else {
-        updateCachedAccountError(target, kind, message, attemptIso)
+        updateCachedAccountError(target, kind, message, attemptIso, { recordExpiryProbe: true })
         await persistCache()
         orca.log(`[agy-usage-status] sandbox refresh failed (${accountId.slice(0, 8)}, ${kind})`)
       }
@@ -3767,6 +4081,15 @@ export function createAgyQuotaController(orca, options = {}) {
     if (isAccountExpired(account, nowMs) || isCachedSwitchBlocked(account)) {
       return null
     }
+    if (isAccountInExpiryProbeWindow(account, nowMs)) {
+      if (!isAccountExpiryProbeVerified(account, nowMs)) {
+        return 'expiry_grace_initial_probe'
+      }
+      const probeMs = account.expiryProbe?.probedAt ? Date.parse(account.expiryProbe.probedAt) : Number.NaN
+      if (!Number.isFinite(probeMs) || nowMs - probeMs >= EXPIRY_PROBE_RECHECK_MS) {
+        return 'expiry_grace_recheck'
+      }
+    }
     if (!Array.isArray(account.windows) || account.windows.length === 0) {
       return 'missing_windows'
     }
@@ -3774,9 +4097,14 @@ export function createAgyQuotaController(orca, options = {}) {
     if (!Number.isFinite(updatedAtMs)) {
       return mode === 'pre-switch' ? 'stale_age' : null
     }
-    // After a confirmed global Gemini reset, verify each eligible saved backup once.
+    // After a confirmed global Gemini reset, verify each eligible saved backup once
+    // (unless the persistent resetCoordinator already owns this account's reconciliation).
+    const epochAcc = cache.resetCoordinator?.activeEpoch?.accounts?.[account.id] ?? null
+    const coordinatorOwnsAccount = Boolean(
+      epochAcc && (epochAcc.state === 'pending' || epochAcc.state === 'propagation_recheck' || epochAcc.state === 'reconciled')
+    )
     const lastReset = cache.lastGlobalReset
-    if (lastReset?.pubDate) {
+    if (!coordinatorOwnsAccount && lastReset?.pubDate) {
       const globalResetMs = Date.parse(lastReset.pubDate)
       const isFree = typeof account.plan === 'string' && /^\s*free\b/i.test(account.plan)
       const hasGemini = account.windows.some((win) => isGeminiWindow(win))
@@ -3846,6 +4174,9 @@ export function createAgyQuotaController(orca, options = {}) {
         return !sameReason || !Number.isFinite(lastAttemptAt) || nowMs - lastAttemptAt >= retryCooldownMs
       })
       .sort((a, b) => {
+        const prio = (r) => (r === 'expiry_grace_initial_probe' ? 0 : r === 'expiry_grace_recheck' ? 1 : 2)
+        const pDiff = prio(a.reason) - prio(b.reason)
+        if (pDiff !== 0) return pDiff
         const aTs = a.account.updatedAt ? Date.parse(a.account.updatedAt) : Number.NEGATIVE_INFINITY
         const bTs = b.account.updatedAt ? Date.parse(b.account.updatedAt) : Number.NEGATIVE_INFINITY
         return aTs - bTs
@@ -3951,6 +4282,10 @@ export function createAgyQuotaController(orca, options = {}) {
         await runBatchRefreshAll()
       } finally {
         inFlightBatch = null
+      }
+      if (!disposed && pendingReconcileDrain) {
+        pendingReconcileDrain = false
+        await drainResetReconcileQueue().catch(() => {})
       }
       if (!disposed && effectiveAutoSwitchEnabled()) {
         await maybeAutoSwitch('refresh-all').catch(() => {})
@@ -4159,6 +4494,10 @@ export function createAgyQuotaController(orca, options = {}) {
     postStateToPanels()
     inFlightBatch = runSyncAllFromOrca(opts).finally(() => {
       inFlightBatch = null
+      if (!disposed && pendingReconcileDrain) {
+        pendingReconcileDrain = false
+        void drainResetReconcileQueue().catch(() => {})
+      }
     })
     if (opts.awaitCompletion) {
       return inFlightBatch
@@ -4281,6 +4620,10 @@ export function createAgyQuotaController(orca, options = {}) {
     } finally {
       switchingAccountId = null
       postStateToPanels()
+      if (!disposed && !inFlightBatch && pendingReconcileDrain) {
+        pendingReconcileDrain = false
+        void drainResetReconcileQueue().catch(() => {})
+      }
     }
     const isManualSelection = opts.manual === true || (opts.reason !== 'auto-switch' && opts.autoAdvance !== true)
     const switchNowMs = now()
@@ -4808,11 +5151,660 @@ export function createAgyQuotaController(orca, options = {}) {
     })
   }
 
-  async function checkGlobalReset(opts = {}) {
+  function findGeminiWeeklySnapshot(windows, nowMs) {
+    let best = null
+    let bestUsed = -1
+    for (const w of Array.isArray(windows) ? windows : []) {
+      if (!isGeminiWindow(w) || w.window !== 'weekly') continue
+      const used = effectiveWindowUsedPct(w, nowMs, false)
+      if (used === null) continue
+      if (!best || used > bestUsed) {
+        best = w
+        bestUsed = used
+      }
+    }
+    return best ? { usedPct: bestUsed, resetsAt: best.resetsAt ?? null } : null
+  }
+
+  function isLikelyPropagationDelay(prevWindows, currWindows, nowMs) {
+    const currWeekly = findGeminiWeeklySnapshot(currWindows, nowMs)
+    if (!currWeekly || currWeekly.usedPct < SUDDEN_RESET_MIN_PREV_USED_PCT) {
+      return false
+    }
+    const prevWeekly = findGeminiWeeklySnapshot(prevWindows, nowMs)
+    if (!prevWeekly || !prevWeekly.resetsAt || !currWeekly.resetsAt) {
+      return true
+    }
+    const prevMs = Date.parse(prevWeekly.resetsAt)
+    const currMs = Date.parse(currWeekly.resetsAt)
+    if (!Number.isFinite(prevMs) || !Number.isFinite(currMs)) {
+      return true
+    }
+    return Math.abs(currMs - prevMs) <= SUDDEN_RESET_RESET_AT_DRIFT_MS
+  }
+
+  function recordRecentEpoch(epoch) {
+    const coord = ensureResetCoordinator()
+    const summary = { ...epoch, accounts: {} }
+    const existingIdx = coord.recentEpochs.findIndex((e) => e.epochId === epoch.epochId)
+    if (existingIdx >= 0) {
+      coord.recentEpochs[existingIdx] = summary
+    } else {
+      coord.recentEpochs.unshift(summary)
+      if (coord.recentEpochs.length > 8) {
+        coord.recentEpochs = coord.recentEpochs.slice(0, 8)
+      }
+    }
+  }
+
+  function findMatchingEpoch(event) {
+    const coord = ensureResetCoordinator()
+    const candidates = []
+    if (coord.activeEpoch) {
+      candidates.push(coord.activeEpoch)
+    }
+    for (const recent of coord.recentEpochs) {
+      if (!coord.activeEpoch || recent.epochId !== coord.activeEpoch.epochId) {
+        candidates.push(recent)
+      }
+    }
+    return matchExternalResetToEpoch(candidates, event, GLOBAL_RESET_BIDIRECTIONAL_MATCH_WINDOW_MS)
+  }
+
+  async function tryConfirmSuddenGlobalReset(activeAccount, { prevActiveUpdatedAt, nowMs }) {
+    const coord = ensureResetCoordinator()
+    // Avoid re-confirming if we already have an epoch within ±15m of nowMs.
+    const probeEvent = {
+      guid: `local-probe-${Math.round(nowMs / 1000)}`,
+      pubDate: new Date(nowMs).toISOString(),
+      resetAtMs: nowMs,
+      scope: 'all'
+    }
+    if (findMatchingEpoch(probeEvent)) {
+      return false
+    }
+    const accounts = rebuildAccounts()
+    const activeRow = accounts.find((acc) => acc.id === activeAccount.id) ?? activeAccount
+    const candidates = selectSuddenResetConfirmCandidates(accounts, {
+      activeAccount: activeRow,
+      nowMs,
+      cooldownById: coord.confirmState.negativeRetryByAccountId
+    })
+    if (candidates.length === 0) {
+      orca.log(`[agy-usage-status] sudden Gemini weekly reset on active (${activeRow.id.slice(0, 8)}) but no eligible backup B to confirm`)
+      return false
+    }
+    let probesDone = 0
+    for (const cand of candidates) {
+      if (disposed || probesDone >= 2) {
+        break
+      }
+      const credential = await loadCredential(cand.id)
+      if (!credential) {
+        continue
+      }
+      let parsedCred = null
+      try {
+        parsedCred = parseNativeCredential(credential)
+      } catch {
+        continue
+      }
+      if (credentialConflictsWithAccount(parsedCred, cand)) {
+        continue
+      }
+      // Positive identity guard: sandbox credential must not share identity with active account A.
+      const credEmail = normalizeEmail(parsedCred.email)?.toLowerCase() ?? null
+      const credSub = normalizeSubject(parsedCred.subject)?.toLowerCase() ?? null
+      const activeEmail = normalizeEmail(activeRow.email)?.toLowerCase() ?? null
+      const activeSub = normalizeSubject(activeRow.subject)?.toLowerCase() ?? null
+      if ((credEmail && activeEmail && credEmail === activeEmail) || (credSub && activeSub && credSub === activeSub)) {
+        continue
+      }
+      const prevCandWindows = Array.isArray(cache.accounts[cand.id]?.windows)
+        ? cache.accounts[cand.id].windows.map((w) => ({ ...w }))
+        : null
+      const prevCandUpdatedAt = cache.accounts[cand.id]?.updatedAt ?? null
+      probesDone += 1
+      let sandboxResult = null
+      try {
+        sandboxResult = await fetchQuotaWithCredential(credential)
+      } catch (err) {
+        const errKind = typeof err?.kind === 'string' ? err.kind : typeof err?.code === 'string' ? err.code : ''
+        const errMsg = err instanceof Error ? err.message : ''
+        const isHardFail =
+          isAuthUnusable(err) ||
+          isTosDisabled(err) ||
+          isAccountBlockingError(err) ||
+          errKind === 'signed_out' ||
+          errKind === 'no_quota'
+        if (!isHardFail) {
+          orca.log(`[agy-usage-status] sudden reset confirm transient error on ${cand.id.slice(0, 8)} (${errKind || errMsg}); trying next`)
+          continue
+        }
+        updateCachedAccountError(cand, errKind || 'signed_out', errMsg || 'confirm probe failed', new Date(now()).toISOString(), {
+          recordExpiryProbe: true
+        })
+        await persistCache()
+        continue
+      }
+      if (disposed) {
+        return false
+      }
+      if (sandboxResult?.refreshedCredential) {
+        await saveCredential(cand.id, sandboxResult.refreshedCredential).catch(() => {})
+      }
+      const candWindows = Array.isArray(sandboxResult?.windows) ? sandboxResult.windows : []
+      if (candWindows.length === 0) {
+        continue
+      }
+      const candDoneMs = now()
+      const candDoneIso = new Date(candDoneMs).toISOString()
+      updateCachedAccountQuota(cand, candWindows, candDoneIso, undefined, { recordExpiryProbe: true })
+      await persistCache()
+      const candDetection = detectSuddenGeminiWeeklyReset({
+        prevWindows: prevCandWindows,
+        prevUpdatedAt: prevCandUpdatedAt,
+        currWindows: candWindows,
+        nowMs: candDoneMs,
+        maxBaselineAgeMs: SUDDEN_RESET_BACKUP_BASELINE_MAX_AGE_MS
+      })
+      if (candDetection.detected) {
+        delete coord.confirmState.negativeRetryByAccountId[cand.id]
+        const obsStarts = [prevActiveUpdatedAt, prevCandUpdatedAt]
+          .map((iso) => (iso ? Date.parse(iso) : Number.NaN))
+          .filter((ms) => Number.isFinite(ms))
+        const obsWindowStartAt = obsStarts.length > 0 ? new Date(Math.min(...obsStarts)).toISOString() : candDoneIso
+        const event = {
+          guid: `local-confirm-${Math.round(candDoneMs / 1000)}`,
+          title: 'Gemini quota reset (local confirm)',
+          pubDate: candDoneIso,
+          resetAtMs: candDoneMs,
+          scope: 'all',
+          link: null
+        }
+        await confirmAndCoordinateGlobalReset({
+          source: 'local-confirm',
+          event,
+          confirmedByAccountIds: [activeRow.id, cand.id],
+          obsWindowStartAt,
+          obsWindowEndAt: candDoneIso
+        })
+        return true
+      }
+      // Explicit negative: allow exactly one +5m retry, then enforce 20m cooldown.
+      const prevNeg = coord.confirmState.negativeRetryByAccountId[cand.id] ?? null
+      if (prevNeg && !prevNeg.retried) {
+        coord.confirmState.negativeRetryByAccountId[cand.id] = {
+          firstFailedAt: prevNeg.firstFailedAt,
+          retried: true,
+          retryAfterAt: null,
+          cooldownUntil: new Date(candDoneMs + SUDDEN_RESET_CANDIDATE_COOLDOWN_MS).toISOString()
+        }
+      } else {
+        coord.confirmState.negativeRetryByAccountId[cand.id] = {
+          firstFailedAt: candDoneIso,
+          retried: false,
+          retryAfterAt: new Date(candDoneMs + SUDDEN_RESET_NEGATIVE_RETRY_MS).toISOString(),
+          cooldownUntil: new Date(candDoneMs + SUDDEN_RESET_CANDIDATE_COOLDOWN_MS).toISOString()
+        }
+      }
+      await persistCache()
+      orca.log(`[agy-usage-status] sudden reset confirm negative on ${cand.id.slice(0, 8)} (retried=${coord.confirmState.negativeRetryByAccountId[cand.id].retried})`)
+      // Do not spam additional accounts when a healthy backup explicitly proves no global reset occurred.
+      return false
+    }
+    return false
+  }
+
+  async function runDrainResetReconcileQueue({ onlyAccountIds = null, isRecheck = false } = {}) {
+    const coord = ensureResetCoordinator()
+    const epoch = coord.activeEpoch
+    if (!epoch || !epoch.accounts || disposed || remoteModeState.mode !== 'local') {
+      return
+    }
+    if (inFlightBatch || switchingAccountId) {
+      pendingReconcileDrain = true
+      return
+    }
+    const filterSet = Array.isArray(onlyAccountIds) ? new Set(onlyAccountIds) : null
+    const allAccounts = rebuildAccounts()
+    const accountById = new Map(allAccounts.map((a) => [a.id, a]))
+    const toProcess = Object.entries(epoch.accounts)
+      .filter(([id, entry]) => {
+        if (!entry) return false
+        if (filterSet && !filterSet.has(id)) return false
+        if (isRecheck) return entry.state === 'propagation_recheck'
+        return entry.state === 'pending'
+      })
+      .map(([id]) => accountById.get(id))
+      .filter(Boolean)
+      .sort((a, b) => Number(b.active === true) - Number(a.active === true))
+
+    const detectedMs = Date.parse(epoch.detectedAt)
+    const baseConfirmMs = Number.isFinite(detectedMs) ? detectedMs : now()
+    let recheckRecoveredAny = false
+    let processedCount = 0
+
+    for (const target of toProcess) {
+      if (disposed || remoteModeState.mode !== 'local') {
+        break
+      }
+      if (inFlightBatch || switchingAccountId) {
+        pendingReconcileDrain = true
+        return
+      }
+      const entry = epoch.accounts[target.id]
+      if (!entry) continue
+      if (target.paused === true) {
+        entry.state = 'skipped_paused'
+        entry.nextRetryAt = null
+        continue
+      }
+      if (processedCount > 0 && batchStaggerMs > 0) {
+        await sleep(batchStaggerMs)
+      }
+      processedCount += 1
+      const prevWindows = Array.isArray(cache.accounts[target.id]?.windows)
+        ? cache.accounts[target.id].windows.map((w) => ({ ...w }))
+        : null
+      const probeOutcome = { ok: false, skipped: false, transient: false, errorKind: null }
+      if (target.hasCredential === true) {
+        await refreshAccount(target.id, {
+          sandboxOnly: true,
+          skipAutoSwitch: true,
+          reconcileEpochId: epoch.epochId,
+          probeOutcome
+        }).catch((err) => {
+          probeOutcome.ok = false
+          const errKind = typeof err?.kind === 'string' ? err.kind : 'fetch_error'
+          const errMsg = err instanceof Error ? err.message : ''
+          probeOutcome.errorKind = errKind
+          probeOutcome.transient = isTransientQuotaFailure(errKind, errMsg)
+        })
+      } else if (target.active === true) {
+        let rosterOk = false
+        try {
+          await loadHostRoster()
+          rosterOk = true
+        } catch {
+          rosterOk = false
+        }
+        if (!rosterOk) {
+          probeOutcome.transient = true
+          probeOutcome.errorKind = 'roster_unavailable'
+        } else if (inspectRosterDrift(lastRoster).drifted) {
+          probeOutcome.errorKind = 'account_drift'
+        } else {
+          try {
+            const live = await fetchQuota()
+            const liveWindows = Array.isArray(live?.windows) ? live.windows : []
+            if (liveWindows.length > 0) {
+              const doneIso = new Date(now()).toISOString()
+              const sticky = storedPersistentBlockError(cache.accounts[target.id]?.lastError)
+              const liveIdentityVerified = Boolean(
+                Array.isArray(lastRoster.accounts) &&
+                  lastRoster.accounts.length > 0 &&
+                  target.id !== 'current' &&
+                  !inspectRosterDrift(lastRoster).drifted &&
+                  (normalizeEmail(target.email) || normalizeSubject(target.subject))
+              )
+              updateCachedAccountQuota(target, liveWindows, doneIso, sticky, { recordExpiryProbe: liveIdentityVerified })
+              state.status = 'ok'
+              state.windows = liveWindows.map((w) => ({ ...w }))
+              state.updatedAt = doneIso
+              state.lastError = sticky
+              probeOutcome.ok = true
+            } else {
+              probeOutcome.errorKind = 'no_quota'
+            }
+          } catch (liveError) {
+            const liveKind = typeof liveError?.kind === 'string' ? liveError.kind : 'fetch_error'
+            const liveMsg = liveError instanceof Error ? liveError.message : ''
+            probeOutcome.errorKind = liveKind
+            probeOutcome.transient = isTransientQuotaFailure(liveKind, liveMsg)
+          }
+        }
+      } else {
+        entry.state = 'unverified_no_cred'
+        entry.nextRetryAt = null
+        continue
+      }
+
+      const checkNowMs = now()
+      const checkNowIso = new Date(checkNowMs).toISOString()
+      if (!probeOutcome.ok) {
+        if (isRecheck) {
+          const isHardRecheckError =
+            probeOutcome.errorKind === 'no_credential' ||
+            probeOutcome.errorKind === 'invalid_credential' ||
+            probeOutcome.errorKind === 'identity_mismatch' ||
+            probeOutcome.errorKind === 'signed_out' ||
+            probeOutcome.errorKind === 'no_quota' ||
+            probeOutcome.errorKind === 'tos_disabled' ||
+            isAccountBlockingError({ kind: probeOutcome.errorKind, message: '' })
+          if (probeOutcome.skipped || probeOutcome.transient || !isHardRecheckError) {
+            entry.state = 'propagation_recheck'
+            entry.nextRetryAt = new Date(checkNowMs + GLOBAL_RESET_PROPAGATION_GRACE_MS).toISOString()
+            entry.lastCheckedAt = checkNowIso
+            entry.note = probeOutcome.skipped ? 'recheck_skipped' : 'recheck_transient_error'
+          } else {
+            entry.state = probeOutcome.errorKind === 'no_credential' ? 'unverified_no_cred' : 'failed'
+            entry.nextRetryAt = null
+            entry.lastCheckedAt = checkNowIso
+            entry.note = probeOutcome.errorKind || 'recheck_failed'
+          }
+        } else if (probeOutcome.skipped) {
+          entry.state = 'pending'
+          entry.note = 'reconcile_skipped'
+        } else if (probeOutcome.errorKind === 'no_credential') {
+          entry.state = 'unverified_no_cred'
+          entry.nextRetryAt = null
+          entry.lastCheckedAt = checkNowIso
+          entry.note = 'no_credential'
+        } else {
+          entry.state = 'failed'
+          entry.nextRetryAt = null
+          entry.lastCheckedAt = checkNowIso
+          entry.observedUsedPct = null
+          entry.note = probeOutcome.errorKind || 'reconcile_failed'
+        }
+        await persistCache()
+        continue
+      }
+
+      const updated = cache.accounts[target.id] ?? null
+      const currWindows = Array.isArray(updated?.windows) ? updated.windows : null
+      const currWeekly = currWindows ? findGeminiWeeklySnapshot(currWindows, checkNowMs) : null
+      entry.attempts = (entry.attempts || 0) + 1
+      entry.lastCheckedAt = checkNowIso
+      entry.observedUsedPct = currWeekly ? currWeekly.usedPct : null
+
+      if (!currWindows || currWindows.length === 0) {
+        entry.state = 'failed'
+        entry.nextRetryAt = null
+      } else if (isLikelyPropagationDelay(prevWindows, currWindows, checkNowMs)) {
+        const recheckIdx = entry.attempts - 1
+        if (recheckIdx < GLOBAL_RESET_PROPAGATION_RECHECK_DELAYS_MS.length) {
+          entry.state = 'propagation_recheck'
+          entry.nextRetryAt = new Date(baseConfirmMs + GLOBAL_RESET_PROPAGATION_RECHECK_DELAYS_MS[recheckIdx]).toISOString()
+          entry.note = 'suspected_propagation_delay'
+        } else {
+          entry.state = 'reconciled'
+          entry.nextRetryAt = null
+          entry.note = 'propagation_exhausted'
+        }
+      } else {
+        const wasRecheck = isRecheck
+        entry.state = 'reconciled'
+        entry.nextRetryAt = null
+        entry.note = null
+        if (wasRecheck && currWeekly && currWeekly.usedPct <= 5) {
+          recheckRecoveredAny = true
+        }
+      }
+      await persistCache()
+    }
+
+    const hasRemainingPending = Object.values(epoch.accounts).some((entry) => entry && entry.state === 'pending')
+    if (!isRecheck && !epoch.firstPassDoneAt && !hasRemainingPending) {
+      epoch.firstPassDoneAt = new Date(now()).toISOString()
+      recordRecentEpoch(epoch)
+      await persistCache()
+      rebuildAccounts()
+      await syncStatusBar()
+      postStateToPanels()
+      const strategy = effectiveAutoSwitchStrategy()
+      if (strategy !== 'opus' && effectiveAutoSwitchEnabled() && !disposed) {
+        await maybeAutoSwitch('global-reset').catch(() => {})
+      }
+      return
+    }
+
+    rebuildAccounts()
+    await syncStatusBar()
+    postStateToPanels()
+    if (recheckRecoveredAny && effectiveAutoSwitchStrategy() !== 'opus' && effectiveAutoSwitchEnabled() && !disposed) {
+      await maybeAutoSwitch('global-reset').catch(() => {})
+    }
+  }
+
+  function drainResetReconcileQueue(opts = {}) {
+    if (inFlightReconcileDrain) {
+      return inFlightReconcileDrain
+    }
+    inFlightReconcileDrain = runDrainResetReconcileQueue(opts).finally(() => {
+      inFlightReconcileDrain = null
+    })
+    return inFlightReconcileDrain
+  }
+
+  async function resumeActiveEpochIfNeeded() {
+    const coord = ensureResetCoordinator()
+    const epoch = coord.activeEpoch
+    if (!epoch || disposed || remoteModeState.mode === 'remote') {
+      return false
+    }
+    if (inFlightBatch || switchingAccountId || inFlightReconcileDrain) {
+      return false
+    }
+    const hasPendingAccount = Boolean(
+      epoch.accounts && Object.values(epoch.accounts).some((entry) => entry && entry.state === 'pending')
+    )
+    const needsNotify = !epoch.notificationClaimed
+    const needsFirstPass = !epoch.firstPassDoneAt && (hasPendingAccount || needsNotify)
+    if (!needsNotify && !needsFirstPass) {
+      return false
+    }
+    if (needsNotify) {
+      epoch.notificationClaimed = true
+      epoch.notifiedAt = new Date(now()).toISOString()
+      recordRecentEpoch(epoch)
+      await persistCache()
+      rebuildAccounts()
+      await syncStatusBar()
+      postStateToPanels()
+      const sourceLabel =
+        epoch.source === 'local-confirm'
+          ? `本机自检双号实锤（${(epoch.confirmedByAccountIds ?? []).length} 号确认）`
+          : `官方公告确认（${epoch.title}）`
+      orca.log(`[agy-usage-status] claiming deferred global Gemini reset notification (${epoch.epochId})`)
+      await orca.host
+        .call('notifications.show', {
+          title: 'Gemini 全局额度已重置',
+          body: `${sourceLabel}，正在串行对账各账号真实额度（保留原未来重置时间，Claude/GPT 不变）`
+        })
+        .catch(() => {})
+    }
+    if (needsFirstPass) {
+      await drainResetReconcileQueue()
+    }
+    return true
+  }
+
+  async function runPropagationRechecksIfDue() {
+    const coord = ensureResetCoordinator()
+    const epoch = coord.activeEpoch
+    if (!epoch || !epoch.accounts || disposed || remoteModeState.mode !== 'local') {
+      return 0
+    }
+    if (inFlightBatch || switchingAccountId || inFlightReconcileDrain) {
+      return 0
+    }
+    const nowMs = now()
+    const dueIds = Object.entries(epoch.accounts)
+      .filter(([, entry]) => {
+        if (!entry || entry.state !== 'propagation_recheck') return false
+        const retryMs = entry.nextRetryAt ? Date.parse(entry.nextRetryAt) : Number.NaN
+        return Number.isFinite(retryMs) && nowMs >= retryMs
+      })
+      .map(([id]) => id)
+    if (dueIds.length === 0) {
+      return 0
+    }
+    await drainResetReconcileQueue({ onlyAccountIds: dueIds, isRecheck: true })
+    return dueIds.length
+  }
+
+  async function confirmAndCoordinateGlobalReset({
+    source = 'external',
+    event,
+    confirmedByAccountIds = [],
+    obsWindowStartAt = null,
+    obsWindowEndAt = null,
+    force = false
+  }) {
+    const coord = ensureResetCoordinator()
+    const checkNowMs = now()
+    const matched = findMatchingEpoch(event)
+    if (matched) {
+      const merged = mergeExternalMetadataIntoEpoch(matched, event)
+      if (coord.activeEpoch && coord.activeEpoch.epochId === matched.epochId) {
+        coord.activeEpoch = merged
+      }
+      const recentIdx = coord.recentEpochs.findIndex((e) => e.epochId === matched.epochId)
+      if (recentIdx >= 0) {
+        coord.recentEpochs[recentIdx] = { ...merged, accounts: {} }
+      }
+      if (cache.lastGlobalReset) {
+        cache.lastGlobalReset = {
+          ...cache.lastGlobalReset,
+          title: merged.title || cache.lastGlobalReset.title,
+          link: merged.link || cache.lastGlobalReset.link
+        }
+      }
+      await persistCache()
+      if (coord.activeEpoch && coord.activeEpoch.epochId === matched.epochId && (!coord.activeEpoch.notificationClaimed || !coord.activeEpoch.firstPassDoneAt)) {
+        await resumeActiveEpochIfNeeded().catch(() => {})
+      }
+      return { matched: true, created: false, stale: false, epoch: coord.activeEpoch ?? merged }
+    }
+
+    if (source === 'external' && !force && isExternalResetEventTooOld(event, checkNowMs)) {
+      const anchorEpoch = createGlobalResetEpoch({
+        source: 'external',
+        event,
+        accounts: [],
+        nowMs: checkNowMs,
+        obsWindowStartAt,
+        obsWindowEndAt
+      })
+      anchorEpoch.notificationClaimed = true
+      anchorEpoch.notifiedAt = new Date(checkNowMs).toISOString()
+      anchorEpoch.firstPassDoneAt = new Date(checkNowMs).toISOString()
+      recordRecentEpoch(anchorEpoch)
+      const eventIso = new Date(event.resetAtMs ?? Date.parse(event.pubDate)).toISOString()
+      cache.lastGlobalReset = {
+        guid: String(event.guid),
+        pubDate: eventIso,
+        title: typeof event.title === 'string' && event.title.trim() ? event.title.trim().slice(0, 160) : 'Gemini quota reset',
+        link: typeof event.link === 'string' && isSafeResetFeedUrl(event.link) ? event.link : null,
+        scope: event.scope === 'paid' ? 'paid' : 'all',
+        appliedAt: new Date(checkNowMs).toISOString(),
+        affectedCount: 0
+      }
+      await persistCache()
+      return { matched: false, created: false, stale: true, epoch: anchorEpoch }
+    }
+
+    if (source === 'external' && cache.lastGlobalReset && isSameGlobalResetEvent(cache.lastGlobalReset, event)) {
+      return { matched: true, created: false, stale: false, epoch: null }
+    }
+
+    const currentAccounts = rebuildAccounts()
+    const epoch = createGlobalResetEpoch({
+      source,
+      event,
+      accounts: currentAccounts,
+      nowMs: checkNowMs,
+      obsWindowStartAt,
+      obsWindowEndAt,
+      confirmedByAccountIds,
+      pausedAccountIds: lastPausedIds
+    })
+    const applied = applyGlobalGeminiResetToCache(cache, event, currentAccounts, { nowMs: checkNowMs, force: true })
+    const eventIso = epoch.eventAt
+    const eventMs = Date.parse(eventIso)
+    const activeAccount = currentAccounts.find((account) => account.active) ?? null
+    const activeUpdatedTs = state.updatedAt ? Date.parse(state.updatedAt) : Number.NaN
+    const activeIsFree = typeof activeAccount?.plan === 'string' && /^\s*free\b/i.test(activeAccount.plan)
+    if (
+      source === 'external' &&
+      state.windows &&
+      (!Number.isFinite(activeUpdatedTs) || activeUpdatedTs < eventMs) &&
+      !(epoch.scope === 'paid' && activeIsFree)
+    ) {
+      state.windows = clearGeminiWindowsForGlobalReset(state.windows, eventIso)
+    }
+    const strategy = effectiveAutoSwitchStrategy()
+    recentAutoSwitchFromIds.clear()
+    if (strategy !== 'opus') {
+      clearManualHoldFields()
+    }
+    // Claim notification and persist BEFORE calling notifications.show (at-most-once guarantee).
+    epoch.notificationClaimed = true
+    epoch.notifiedAt = new Date(checkNowMs).toISOString()
+    coord.activeEpoch = epoch
+    recordRecentEpoch(epoch)
+    await persistCache()
+    rebuildAccounts()
+    await syncStatusBar()
+    postStateToPanels()
+    const sourceLabel =
+      source === 'local-confirm'
+        ? `本机自检双号实锤（${confirmedByAccountIds.length} 号确认）`
+        : `官方公告确认（${epoch.title}）`
+    orca.log(
+      `[agy-usage-status] global Gemini reset confirmed (${epoch.epochId}, source=${source}, affected=${applied.affectedAccountIds.length})`
+    )
+    await orca.host
+      .call('notifications.show', {
+        title: 'Gemini 全局额度已重置',
+        body: `${sourceLabel}，正在串行对账各账号真实额度（保留原未来重置时间，Claude/GPT 不变）`
+      })
+      .catch(() => {})
+    await drainResetReconcileQueue()
+    return { matched: false, created: true, stale: false, epoch: coord.activeEpoch }
+  }
+
+  async function fetchFeedConditionalCompat(url, stateEntry, nowMs, injectedFn) {
+    const meta = {
+      etag: stateEntry?.etag ?? null,
+      lastModified: stateEntry?.lastModified ?? null
+    }
+    if (injectedFn) {
+      const raw = await injectedFn(url, meta)
+      if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+        return {
+          status: typeof raw.status === 'number' ? raw.status : raw.notModified ? 304 : 200,
+          notModified: raw.notModified === true || raw.status === 304,
+          etag: raw.etag ?? meta.etag,
+          lastModified: raw.lastModified ?? meta.lastModified,
+          retryAfterMs: typeof raw.retryAfterMs === 'number' ? raw.retryAfterMs : null,
+          body: typeof raw.body === 'string' ? raw.body : ''
+        }
+      }
+      return {
+        status: 200,
+        notModified: false,
+        etag: meta.etag,
+        lastModified: meta.lastModified,
+        retryAfterMs: null,
+        body: typeof raw === 'string' ? raw : ''
+      }
+    }
+    return fetchResetFeedConditional(url, {
+      ...meta,
+      nowMs,
+      env: envForAgy(options.env ?? process.env, options).env
+    })
+  }
+
+  async function runCheckGlobalReset(opts = {}) {
     await loadConfig()
     await loadCache()
     const force = opts.force === true
     const silent = opts.silent === true
+    const trigger = opts.trigger ?? 'manual'
     const source = await resolveDataSource()
     if (source.mode === 'remote') {
       return proxyRemoteAction('reset.check', { force })
@@ -4824,50 +5816,159 @@ export function createAgyQuotaController(orca, options = {}) {
     const effectiveResetPollMs = hasCustomResetFeedPollMs
       ? resetFeedPollMs
       : Math.max(60_000, cache.resetForecast?.recommendedPollMs ?? resetFeedPollMs)
-    if (!force && lastResetFeedCheckAtMs > 0 && nowMs - lastResetFeedCheckAtMs < effectiveResetPollMs) {
+    if (
+      !force &&
+      trigger !== 'primary-timer' &&
+      lastResetFeedCheckAtMs > 0 &&
+      nowMs - lastResetFeedCheckAtMs < effectiveResetPollMs
+    ) {
       return getPublicState()
     }
     if (resetChecking) {
       return getPublicState()
     }
+    const coord = ensureResetCoordinator()
     const feedUrl = config.globalResetFeedUrl || DEFAULT_GLOBAL_RESET_FEED_URL
+    const ensureFeedState = (url) => {
+      if (!coord.feedStates[url] || typeof coord.feedStates[url] !== 'object') {
+        coord.feedStates[url] = {
+          etag: null,
+          lastModified: null,
+          lastCheckedAt: null,
+          nextDueAt: null,
+          consecutiveFailures: 0,
+          lastParsed: null
+        }
+      }
+      return coord.feedStates[url]
+    }
+    const isDue = (url) => {
+      if (force) return true
+      const entry = coord.feedStates[url]
+      if (!entry || !entry.nextDueAt) return true
+      const dueMs = Date.parse(entry.nextDueAt)
+      return !Number.isFinite(dueMs) || nowMs >= dueMs
+    }
+
+    const wantRss = isDue(feedUrl)
+    const wantStatus = isDue(DEFAULT_GEMINI_RESET_STATUS_URL)
+    const wantForecast = isDue(DEFAULT_GEMINI_RESET_FORECAST_URL)
+    const wantPrimary = isDue(DEFAULT_ANTIGRAVITY_RESETS_URL)
+    if (!wantRss && !wantStatus && !wantForecast && !wantPrimary) {
+      return getPublicState()
+    }
+
     resetChecking = true
-    lastResetFeedCheckAtMs = nowMs
+    if (trigger !== 'primary-timer') {
+      lastResetFeedCheckAtMs = nowMs
+    }
     if (!silent) {
       postStateToPanels()
     }
+    let cacheDirty = false
     try {
+      const injectedRss = options.fetchGlobalResetFeed ? (u, m) => fetchGlobalResetFeed(u, m) : options.fetchQuota ? async () => '' : null
+      const injectedForecast = options.fetchResetForecastText ? (u, m) => fetchResetForecastText(u, m) : options.fetchQuota ? async () => '' : null
+
       const [rssRes, statusRes, forecastRes, agyStatusRes] = await Promise.allSettled([
-        fetchGlobalResetFeed(feedUrl),
-        fetchResetForecastText(DEFAULT_GEMINI_RESET_STATUS_URL),
-        fetchResetForecastText(DEFAULT_GEMINI_RESET_FORECAST_URL),
-        fetchResetForecastText(DEFAULT_ANTIGRAVITY_RESETS_URL)
+        wantRss ? fetchFeedConditionalCompat(feedUrl, coord.feedStates[feedUrl], nowMs, injectedRss) : Promise.resolve(null),
+        wantStatus ? fetchFeedConditionalCompat(DEFAULT_GEMINI_RESET_STATUS_URL, coord.feedStates[DEFAULT_GEMINI_RESET_STATUS_URL], nowMs, injectedForecast) : Promise.resolve(null),
+        wantForecast ? fetchFeedConditionalCompat(DEFAULT_GEMINI_RESET_FORECAST_URL, coord.feedStates[DEFAULT_GEMINI_RESET_FORECAST_URL], nowMs, injectedForecast) : Promise.resolve(null),
+        wantPrimary ? fetchFeedConditionalCompat(DEFAULT_ANTIGRAVITY_RESETS_URL, coord.feedStates[DEFAULT_ANTIGRAVITY_RESETS_URL], nowMs, injectedForecast) : Promise.resolve(null)
       ])
       if (disposed) {
         return getPublicState()
       }
-      if (
-        rssRes.status === 'rejected' &&
-        statusRes.status === 'rejected' &&
-        forecastRes.status === 'rejected' &&
-        agyStatusRes.status === 'rejected'
-      ) {
-        throw rssRes.reason
+      const checkedAtIso = new Date(now()).toISOString()
+      const checkNowMs = now()
+
+      const primaryEntry = ensureFeedState(DEFAULT_ANTIGRAVITY_RESETS_URL)
+      if (wantPrimary) {
+        cacheDirty = true
+        primaryEntry.lastCheckedAt = checkedAtIso
+        if (agyStatusRes.status === 'fulfilled' && agyStatusRes.value) {
+          const val = agyStatusRes.value
+          primaryEntry.consecutiveFailures = 0
+          primaryEntry.etag = val.etag ?? primaryEntry.etag
+          primaryEntry.lastModified = val.lastModified ?? primaryEntry.lastModified
+          if (!val.notModified && typeof val.body === 'string' && val.body.trim()) {
+            primaryEntry.lastParsed = { body: val.body }
+          }
+          primaryEntry.nextDueAt = new Date(checkNowMs + DEFAULT_PRIMARY_RESET_POLL_MS).toISOString()
+        } else if (agyStatusRes.status === 'rejected') {
+          primaryEntry.consecutiveFailures = (primaryEntry.consecutiveFailures || 0) + 1
+          const retryAfterMs = typeof agyStatusRes.reason?.retryAfterMs === 'number' ? agyStatusRes.reason.retryAfterMs : null
+          const delay = computePrimaryResetNextDelayMs({ consecutiveFailures: primaryEntry.consecutiveFailures, retryAfterMs })
+          primaryEntry.nextDueAt = new Date(checkNowMs + delay).toISOString()
+        }
       }
-      const rssEvent = rssRes.status === 'fulfilled' ? latestResetEventFromRss(rssRes.value) : null
-      const statusText = statusRes.status === 'fulfilled' ? statusRes.value : ''
-      const forecastText = forecastRes.status === 'fulfilled' ? forecastRes.value : ''
-      const agyStatusText = agyStatusRes.status === 'fulfilled' ? agyStatusRes.value : ''
+
+      const slowPollMs = computeSlowMirrorPollMs(primaryEntry.consecutiveFailures)
+      const updateSlowState = (url, wanted, settled) => {
+        const entry = ensureFeedState(url)
+        if (wanted) {
+          cacheDirty = true
+          entry.lastCheckedAt = checkedAtIso
+          if (settled.status === 'fulfilled' && settled.value) {
+            const val = settled.value
+            entry.consecutiveFailures = 0
+            entry.etag = val.etag ?? entry.etag
+            entry.lastModified = val.lastModified ?? entry.lastModified
+            if (!val.notModified && typeof val.body === 'string' && val.body.trim()) {
+              entry.lastParsed = { body: val.body }
+            }
+            entry.nextDueAt = new Date(checkNowMs + slowPollMs).toISOString()
+          } else if (settled.status === 'rejected') {
+            entry.consecutiveFailures = (entry.consecutiveFailures || 0) + 1
+            entry.nextDueAt = new Date(checkNowMs + slowPollMs).toISOString()
+          }
+        } else if (primaryEntry.consecutiveFailures >= 2) {
+          const capMs = checkNowMs + slowPollMs
+          const currDueMs = entry.nextDueAt ? Date.parse(entry.nextDueAt) : Number.NaN
+          if (!Number.isFinite(currDueMs) || currDueMs > capMs) {
+            entry.nextDueAt = new Date(capMs).toISOString()
+            cacheDirty = true
+          }
+        }
+      }
+      updateSlowState(feedUrl, wantRss, rssRes)
+      updateSlowState(DEFAULT_GEMINI_RESET_STATUS_URL, wantStatus, statusRes)
+
+      const forecastEntry = ensureFeedState(DEFAULT_GEMINI_RESET_FORECAST_URL)
+      if (wantForecast) {
+        cacheDirty = true
+        forecastEntry.lastCheckedAt = checkedAtIso
+        if (forecastRes.status === 'fulfilled' && forecastRes.value) {
+          const val = forecastRes.value
+          forecastEntry.consecutiveFailures = 0
+          forecastEntry.etag = val.etag ?? forecastEntry.etag
+          forecastEntry.lastModified = val.lastModified ?? forecastEntry.lastModified
+          if (!val.notModified && typeof val.body === 'string' && val.body.trim()) {
+            forecastEntry.lastParsed = { body: val.body }
+          }
+          forecastEntry.nextDueAt = new Date(checkNowMs + DEFAULT_FORECAST_POLL_MS).toISOString()
+        } else if (forecastRes.status === 'rejected') {
+          forecastEntry.consecutiveFailures = (forecastEntry.consecutiveFailures || 0) + 1
+          forecastEntry.nextDueAt = new Date(checkNowMs + DEFAULT_FORECAST_POLL_MS).toISOString()
+        }
+      }
+
+      const bodyFrom = (wanted, settled, entry) => {
+        if (wanted && settled.status === 'fulfilled' && settled.value && !settled.value.notModified && typeof settled.value.body === 'string') {
+          return settled.value.body
+        }
+        return typeof entry?.lastParsed?.body === 'string' ? entry.lastParsed.body : ''
+      }
+      const rssText = bodyFrom(wantRss, rssRes, coord.feedStates[feedUrl])
+      const statusText = bodyFrom(wantStatus, statusRes, coord.feedStates[DEFAULT_GEMINI_RESET_STATUS_URL])
+      const forecastText = bodyFrom(wantForecast, forecastRes, forecastEntry)
+      const agyStatusText = bodyFrom(wantPrimary, agyStatusRes, primaryEntry)
+
+      const rssEvent = rssText ? latestResetEventFromRss(rssText) : null
       const statusParsed = parseGeminiResetStatusJson(statusText)
       const agyParsed = parseAntigravityResetsStatusJson(agyStatusText)
       const latest = pickNewestGlobalResetEvent([rssEvent, statusParsed.lastReset, agyParsed.lastReset])
-      const checkNowMs = now()
-      const hasForecastPayload = Boolean(
-        (typeof statusText === 'string' && statusText.trim()) ||
-          (typeof forecastText === 'string' && forecastText.trim()) ||
-          (typeof agyStatusText === 'string' && agyStatusText.trim())
-      )
-      let cacheDirty = false
+      const hasForecastPayload = Boolean(statusText.trim() || forecastText.trim() || agyStatusText.trim())
       if (hasForecastPayload) {
         const forecastSummary = buildResetForecastSummary({
           statusData: statusText,
@@ -4875,7 +5976,7 @@ export function createAgyQuotaController(orca, options = {}) {
           agyStatusData: agyStatusText,
           lastGlobalReset: latest ?? cache.lastGlobalReset,
           nowMs: checkNowMs,
-          checkedAt: new Date(checkNowMs).toISOString()
+          checkedAt: checkedAtIso
         })
         if (forecastSummary.sources.length > 0) {
           const prevSig = JSON.stringify(cache.resetForecast ?? null)
@@ -4904,47 +6005,18 @@ export function createAgyQuotaController(orca, options = {}) {
         }
         return getPublicState()
       }
-      const currentAccounts = rebuildAccounts()
-      const applied = applyGlobalGeminiResetToCache(cache, latest, currentAccounts, { nowMs: checkNowMs })
-      if (applied.applied) {
-        // Also clear active in-memory Gemini windows if their reading predates this global reset.
-        const activeAccount = currentAccounts.find((account) => account.active) ?? null
-        const activeUpdatedTs = state.updatedAt ? Date.parse(state.updatedAt) : Number.NaN
-        const activeIsFree = typeof activeAccount?.plan === 'string' && /^\s*free\b/i.test(activeAccount.plan)
-        if (
-          state.windows &&
-          (!Number.isFinite(activeUpdatedTs) || activeUpdatedTs < latest.resetAtMs) &&
-          !(latest.scope === 'paid' && activeIsFree)
-        ) {
-          state.windows = clearGeminiWindowsForGlobalReset(state.windows, latest.pubDate)
-        }
-        const strategy = effectiveAutoSwitchStrategy()
-        recentAutoSwitchFromIds.clear()
-        if (strategy !== 'opus') {
-          clearManualHoldFields()
-        }
-        await persistCache()
-        rebuildAccounts()
-        await syncStatusBar()
-        postStateToPanels()
-        orca.log(
-          `[agy-usage-status] global Gemini reset applied (${latest.guid}, affected=${applied.affectedAccountIds.length})`
-        )
-        if (applied.affectedAccountIds.length > 0) {
-          await orca.host
-            .call('notifications.show', {
-              title: 'Gemini 全局额度已重置',
-              body: `已将本地 ${applied.affectedAccountIds.length} 个账号的 Gemini 已用量清零（保留原未来重置时间，Claude/GPT 不变），后续轮询将逐个复核备用号`
-            })
-            .catch(() => {})
-        }
-        if (strategy !== 'opus' && effectiveAutoSwitchEnabled() && !disposed) {
-          await maybeAutoSwitch('global-reset').catch(() => {})
-        }
-      } else if (cacheDirty) {
+      if (cacheDirty) {
         await persistCache()
       }
+      await confirmAndCoordinateGlobalReset({
+        source: 'external',
+        event: latest,
+        force
+      })
     } catch (error) {
+      if (cacheDirty) {
+        await persistCache()
+      }
       if (!silent) {
         throw error
       }
@@ -4954,6 +6026,16 @@ export function createAgyQuotaController(orca, options = {}) {
       postStateToPanels()
     }
     return getPublicState()
+  }
+
+  function checkGlobalReset(opts = {}) {
+    if (inFlightResetCheck) {
+      return opts.force === true ? inFlightResetCheck : Promise.resolve(getPublicState())
+    }
+    inFlightResetCheck = runCheckGlobalReset(opts).finally(() => {
+      inFlightResetCheck = null
+    })
+    return inFlightResetCheck
   }
 
   function formatLeadHoursText(leadHours) {
@@ -4992,6 +6074,7 @@ export function createAgyQuotaController(orca, options = {}) {
     const loginDead = isCachedLoginDead(active) || failureKind === 'signed_out'
     const blockingOfficial = isAccountBlockingError(state.lastError)
     const noQuota = failureKind === 'no_quota'
+    const hardExpired = Boolean(active && isAccountExpired(active, nowMs))
     const hasCachedWindows = Array.isArray(active?.windows) && active.windows.length > 0
     // Keychain drift with a saved reading stays put: an old agy process can overwrite the
     // keychain while the selected account is still healthy. Drift with no reading cannot.
@@ -5002,9 +6085,11 @@ export function createAgyQuotaController(orca, options = {}) {
         ? failureKind || 'official-error'
         : noQuota
           ? 'no-quota'
-          : unreadable
-            ? 'unreadable'
-            : null
+          : hardExpired
+            ? 'expired'
+            : unreadable
+              ? 'unreadable'
+              : null
     const strategy = effectiveAutoSwitchStrategy()
     for (const [id, switchedAt] of recentAutoSwitchFromIds.entries()) {
       if (!Number.isFinite(switchedAt) || nowMs - switchedAt >= autoSwitchPingPongMs) {
@@ -5019,6 +6104,7 @@ export function createAgyQuotaController(orca, options = {}) {
     let triggerWindow = null
     let triggerThresholdPct = null
     let isProactive = false
+    let proactiveReason = null
     let proactiveLeadHours = null
     let best = null
 
@@ -5078,6 +6164,7 @@ export function createAgyQuotaController(orca, options = {}) {
           return null
         }
         isProactive = true
+        proactiveReason = proactive.reason
         proactiveLeadHours = proactive.leadHours
         best = proactive.best
       }
@@ -5139,7 +6226,13 @@ export function createAgyQuotaController(orca, options = {}) {
       triggerThresholdPct,
       proactive: isProactive,
       leadHours: proactiveLeadHours,
-      reason: forcedReason ?? (isProactive ? `proactive:${String(reason ?? 'poll')}` : String(reason ?? 'poll'))
+      reason:
+        forcedReason ??
+        (isProactive
+          ? proactiveReason === 'expiry_grace_alive'
+            ? 'expiry_grace_alive'
+            : `proactive:${String(reason ?? 'poll')}`
+          : String(reason ?? 'poll'))
     }
     const triggerLabel =
       forcedReason === 'signed-out'
@@ -5187,13 +6280,17 @@ export function createAgyQuotaController(orca, options = {}) {
           ? `当前账号登录失效，已切换至 ${landed.label}（对新开 agy 会话生效）`
           : blockingOfficial
             ? `当前账号受限（${(triggerErrorMessage || forcedReason).slice(0, 120)}），已切换至 ${landed.label}（对新开 agy 会话生效）`
-            : forcedReason
-              ? `当前账号读不到额度，已切换至 ${landed.label}（对新开 agy 会话生效）`
-              : isProactive
-                ? reason === 'global-reset'
-                  ? `全局重置后已切换至更早截止账号 ${landed.label}（早约 ${formatLeadHoursText(proactiveLeadHours)}，对新开 agy 会话生效）`
-                  : `发现更早截止账号，已主动切换至 ${landed.label}（早约 ${formatLeadHoursText(proactiveLeadHours)}，对新开 agy 会话生效）`
-                : `当前账号 ${bucketLabel} ${windowLabel}已用 ${triggerUsedPct}%${thresholdNote}，已切换至 ${landed.label}（对新开 agy 会话生效）`
+            : hardExpired
+              ? `当前账号已超过 48 小时过期宽限期，已切换至 ${landed.label}（对新开 agy 会话生效）`
+              : forcedReason
+                ? `当前账号读不到额度，已切换至 ${landed.label}（对新开 agy 会话生效）`
+                : isProactive
+                  ? proactiveReason === 'expiry_grace_alive'
+                    ? `已切往 48h 过期探活可用号（优先烧完）：${landed.label}（对新开 agy 会话生效）`
+                    : reason === 'global-reset'
+                      ? `全局重置后已切换至更早截止账号 ${landed.label}（早约 ${formatLeadHoursText(proactiveLeadHours)}，对新开 agy 会话生效）`
+                      : `发现更早截止账号，已主动切换至 ${landed.label}（早约 ${formatLeadHoursText(proactiveLeadHours)}，对新开 agy 会话生效）`
+                  : `当前账号 ${bucketLabel} ${windowLabel}已用 ${triggerUsedPct}%${thresholdNote}，已切换至 ${landed.label}（对新开 agy 会话生效）`
         await notifyAccountSwitch('Antigravity 已自动切号', switchBody)
       }
     }
@@ -5699,6 +6796,11 @@ export function createAgyQuotaController(orca, options = {}) {
     if (remoteModeState.mode === 'local') {
       rebuildAccounts()
       startPolling()
+      if (config.globalResetFeedEnabled) {
+        startResetMonitor()
+      } else {
+        stopResetMonitor()
+      }
       if (effectiveAutoWakeupEnabled()) {
         void runWeeklyWakeupTick().catch(() => {})
       } else {
@@ -5706,6 +6808,7 @@ export function createAgyQuotaController(orca, options = {}) {
       }
     } else {
       stopWeeklyWakeupWatch()
+      stopResetMonitor()
     }
     await syncStatusBar()
     postStateToPanels()
@@ -5717,6 +6820,7 @@ export function createAgyQuotaController(orca, options = {}) {
     stopRemoteTimers()
     stopRosterWatch()
     stopWeeklyWakeupWatch()
+    stopResetMonitor()
     stopClock()
     authManager.dispose()
   }

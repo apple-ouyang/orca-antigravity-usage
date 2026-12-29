@@ -15,10 +15,13 @@ import {
   applyGlobalGeminiResetToCache,
   computeGeminiUsageSummary,
   computeStrategyUsageSummary,
+  createGlobalResetEpoch,
   evaluateWindowThresholds,
   fetchResetFeedText,
+  isExternalResetEventTooOld,
   isSafeResetFeedUrl,
   latestResetEventFromRss,
+  matchExternalResetToEpoch,
   normalizeAutoSwitchMode,
   normalizeAutoSwitchStrategy,
   selectBestSwitchCandidate
@@ -355,7 +358,8 @@ function updateCacheWithLiveReading(cache, roster, liveResult, nowMs) {
     subject: activeMeta.subject ?? prev.subject ?? null,
     windows: liveResult.windows,
     updatedAt: nowIso,
-    lastError: null
+    lastError: null,
+    expiryProbe: prev.expiryProbe ?? null
   }
   if (prev.lastError) {
     cache.blockClearedAtByAccountId = {
@@ -621,6 +625,73 @@ async function switchUntilLoginWorks({
   }
 }
 
+function maybeStageExternalResetInCli(bundle, latest, { nowMs, force = false } = {}) {
+  if (!latest) {
+    return {
+      applied: false,
+      stale: false,
+      deferredToActiveEpoch: false,
+      alreadyMatchedEpoch: false,
+      affectedAccountIds: [],
+      event: null
+    }
+  }
+  if (!force && isExternalResetEventTooOld(latest, nowMs)) {
+    return {
+      applied: false,
+      stale: true,
+      deferredToActiveEpoch: false,
+      alreadyMatchedEpoch: false,
+      affectedAccountIds: [],
+      event: latest
+    }
+  }
+  const existingCoordinator = bundle.cache.resetCoordinator ?? null
+  const hasActiveEpoch = Boolean(existingCoordinator?.activeEpoch)
+  const epochCandidates = [
+    ...(existingCoordinator?.activeEpoch ? [existingCoordinator.activeEpoch] : []),
+    ...(Array.isArray(existingCoordinator?.recentEpochs) ? existingCoordinator.recentEpochs : [])
+  ]
+  const matchedEpoch = epochCandidates.length > 0 ? matchExternalResetToEpoch(epochCandidates, latest) : null
+  if (hasActiveEpoch || matchedEpoch) {
+    return {
+      applied: false,
+      stale: false,
+      deferredToActiveEpoch: hasActiveEpoch,
+      alreadyMatchedEpoch: Boolean(matchedEpoch),
+      affectedAccountIds: [],
+      event: latest
+    }
+  }
+  const preRows = buildAccountsView(bundle, null, { nowMs }).rows
+  const applied = applyGlobalGeminiResetToCache(bundle.cache, latest, preRows, { nowMs, force })
+  if (applied.applied) {
+    const baseCoordinator = existingCoordinator ?? {
+      activeEpoch: null,
+      recentEpochs: [],
+      confirmState: { negativeRetryByAccountId: {} },
+      feedStates: {}
+    }
+    const epoch = createGlobalResetEpoch({
+      source: 'external',
+      event: latest,
+      accounts: preRows,
+      nowMs,
+      pausedAccountIds: bundle.pausedAccountIds
+    })
+    bundle.cache.resetCoordinator = {
+      ...baseCoordinator,
+      activeEpoch: epoch
+    }
+  }
+  return {
+    ...applied,
+    stale: false,
+    deferredToActiveEpoch: false,
+    alreadyMatchedEpoch: false
+  }
+}
+
 export async function runAgyQuotaCli(argv, deps = {}) {
   const { command, args, flags } = parseCliArgs(argv)
   const nowMs = (deps.now ?? Date.now)()
@@ -818,15 +889,11 @@ export async function runAgyQuotaCli(argv, deps = {}) {
   if (command === 'reset-check') {
     const feedXml = await (customDeps.fetchFeed ?? fetchResetFeedText)(bundle.feedUrl)
     const latest = latestResetEventFromRss(feedXml)
-    let applied = { applied: false, affectedAccountIds: [], event: latest }
+    const applied = maybeStageExternalResetInCli(bundle, latest, { nowMs, force: flags.force === true })
     let restarted = false
-    if (latest) {
-      const preRows = buildAccountsView(bundle, null, { nowMs }).rows
-      applied = applyGlobalGeminiResetToCache(bundle.cache, latest, preRows, { nowMs })
-      if (applied.applied && flags['dry-run'] !== true) {
-        await writeJsonAtomic(bundle.storagePath, { ...bundle.rawStorage, [STORAGE_CACHE_KEY]: bundle.cache })
-        restarted = await (customDeps.restartPlugin ?? defaultRestartPlugin)(customDeps)
-      }
+    if (applied.applied && flags['dry-run'] !== true) {
+      await writeJsonAtomic(bundle.storagePath, { ...bundle.rawStorage, [STORAGE_CACHE_KEY]: bundle.cache })
+      restarted = await (customDeps.restartPlugin ?? defaultRestartPlugin)(customDeps)
     }
     const view = buildAccountsView(bundle, null, { nowMs, maxUsedPct, allowUnread: flags['allow-unread'] === true })
     const payload = {
@@ -834,8 +901,11 @@ export async function runAgyQuotaCli(argv, deps = {}) {
       command: 'reset-check',
       dryRun: flags['dry-run'] === true,
       applied: applied.applied,
+      stale: applied.stale,
       affectedAccountIds: applied.affectedAccountIds,
       event: latest,
+      deferredToActiveEpoch: applied.deferredToActiveEpoch,
+      alreadyMatchedEpoch: applied.alreadyMatchedEpoch,
       restartedPlugin: restarted,
       activeAccount: sanitizeAccountForOutput(view.activeRow, nowMs),
       recommendedSwitch: view.best.candidate
@@ -862,14 +932,11 @@ export async function runAgyQuotaCli(argv, deps = {}) {
       try {
         const feedXml = await (customDeps.fetchFeed ?? fetchResetFeedText)(bundle.feedUrl)
         const latest = latestResetEventFromRss(feedXml)
-        if (latest) {
-          const preRows = buildAccountsView(bundle, null, { nowMs }).rows
-          const res = applyGlobalGeminiResetToCache(bundle.cache, latest, preRows, { nowMs })
-          if (res.applied) {
-            resetApplied = true
-            resetAffected = res.affectedAccountIds
-            await writeJsonAtomic(bundle.storagePath, { ...bundle.rawStorage, [STORAGE_CACHE_KEY]: bundle.cache })
-          }
+        const res = maybeStageExternalResetInCli(bundle, latest, { nowMs, force: false })
+        if (res.applied) {
+          resetApplied = true
+          resetAffected = res.affectedAccountIds
+          await writeJsonAtomic(bundle.storagePath, { ...bundle.rawStorage, [STORAGE_CACHE_KEY]: bundle.cache })
         }
       } catch {
         // Global RSS check is best-effort during switch-next.
