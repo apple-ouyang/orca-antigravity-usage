@@ -1124,7 +1124,7 @@ test('public release manifest and subscription defaults contain no private paths
   const manifest = JSON.parse(readFileSync(join(PLUGIN_DIR, 'orca-plugin.json'), 'utf8'))
   assert.equal(manifest.manifestVersion, 2)
   assert.equal(manifest.id, 'antigravity-usage')
-  assert.equal(manifest.version, '1.8.7')
+  assert.equal(manifest.version, '1.8.8')
   const autoSwitchSetting = manifest.contributes.settings.find((item) => item.key === 'autoSwitchEnabled')
   assert.equal(autoSwitchSetting?.default, false)
   const autoWakeupSetting = manifest.contributes.settings.find((item) => item.key === 'autoWakeupEnabled')
@@ -6228,6 +6228,96 @@ test('createAgyQuotaController auto-captures missing token by briefly switching 
   assert.ok(storage.get('quotaCacheV1').credentialAccountIds.includes('acc-missing'))
 
   controller.dispose()
+})
+
+test('credentials.mjs reads macOS unified Keychain slot when unified-session marker exists and writes unified sandbox layout', async () => {
+  const { existsSync, readFileSync: readFsSync } = await import('node:fs')
+  const {
+    KEYCHAIN_ACCOUNT,
+    KEYCHAIN_UNIFIED_ACCOUNT,
+    parseNativeCredential,
+    readNativeHostCredential,
+    runAgyInSandbox,
+    sandboxTokenPath,
+    sandboxUnifiedSessionPath
+  } = await import('./credentials.mjs')
+
+  const legacyJson = JSON.stringify({
+    auth_method: 'consumer',
+    id_token_email: 'legacy@example.com',
+    token: { access_token: 'tok-legacy' }
+  })
+  const unifiedJson = JSON.stringify({
+    auth_method: 'consumer',
+    id_token_email: 'unified@example.com',
+    unified: true,
+    token: { access_token: 'tok-unified' }
+  })
+  assert.equal(parseNativeCredential(legacyJson).unified, false)
+  assert.equal(parseNativeCredential(unifiedJson).unified, true)
+
+  const readCalls = []
+  const mockKeychain = async (_service, account) => {
+    readCalls.push(account)
+    if (account === KEYCHAIN_UNIFIED_ACCOUNT) return `go-keyring-base64:${Buffer.from(unifiedJson, 'utf8').toString('base64')}`
+    if (account === KEYCHAIN_ACCOUNT) return `go-keyring-base64:${Buffer.from(legacyJson, 'utf8').toString('base64')}`
+    return null
+  }
+
+  // With unified-session marker present -> reads antigravity-unified slot.
+  const unifiedRead = await readNativeHostCredential({
+    platform: 'darwin',
+    env: {},
+    home: '/tmp/fake-home',
+    fileExists: async (p) => p.endsWith('antigravity-unified-session'),
+    readKeychain: mockKeychain
+  })
+  assert.equal(unifiedRead?.email, 'unified@example.com')
+  assert.equal(unifiedRead?.unified, true)
+  assert.deepEqual(readCalls, [KEYCHAIN_UNIFIED_ACCOUNT])
+
+  // Without unified-session marker -> reads legacy antigravity slot.
+  readCalls.length = 0
+  const legacyRead = await readNativeHostCredential({
+    platform: 'darwin',
+    env: {},
+    home: '/tmp/fake-home',
+    fileExists: async () => false,
+    readKeychain: mockKeychain
+  })
+  assert.equal(legacyRead?.email, 'legacy@example.com')
+  assert.equal(legacyRead?.unified, false)
+  assert.deepEqual(readCalls, [KEYCHAIN_ACCOUNT])
+
+  // Sandbox writes antigravity-oauth-token-unified + unified-session marker for unified tokens and picks up refreshed unified token.
+  const refreshedUnified = JSON.stringify({
+    auth_method: 'consumer',
+    id_token_email: 'unified@example.com',
+    unified: true,
+    token: { access_token: 'tok-unified-refreshed' }
+  })
+  let sawUnifiedFile = false
+  let sawUnifiedMarker = false
+  let sawLegacyFile = false
+  const sandboxResult = await runAgyInSandbox({
+    bin: '/bin/echo',
+    credentialContents: unifiedJson,
+    env: { AGY_UNIFIED_LOGIN: '0' },
+    args: ['-p', '/usage'],
+    exec: (_bin, _args, opts, cb) => {
+      assert.equal(opts.env.AGY_UNIFIED_LOGIN, undefined)
+      sawUnifiedFile = existsSync(sandboxTokenPath(opts.cwd, { unified: true }))
+      sawUnifiedMarker = existsSync(sandboxUnifiedSessionPath(opts.cwd))
+      sawLegacyFile = existsSync(sandboxTokenPath(opts.cwd, { unified: false }))
+      assert.equal(readFsSync(sandboxTokenPath(opts.cwd, { unified: true }), 'utf8'), unifiedJson)
+      writeFileSync(sandboxTokenPath(opts.cwd, { unified: true }), refreshedUnified, 'utf8')
+      cb(null, '{"status":"SUCCESS","response":""}', '')
+    }
+  })
+  assert.equal(sawUnifiedFile, true)
+  assert.equal(sawUnifiedMarker, true)
+  assert.equal(sawLegacyFile, false)
+  assert.equal(sandboxResult.refreshedCredential, refreshedUnified)
 })
 
 test('panel auto wake-up switch and scope persist via cache overrides and reset on settings change', async () => {

@@ -7225,6 +7225,14 @@ export function createAgyQuotaController(orca, options = {}) {
           }
           await saveCredential(rosterTarget.id, cred.contents)
           wakeupCaptureCooldownUntil.delete(rosterTarget.id)
+          if (cache.weeklyWakeupState?.historyByKey) {
+            for (const bucket of ['gemini', 'claude']) {
+              const histKey = weeklyWakeupKey(rosterTarget.id, bucket)
+              if (cache.weeklyWakeupState.historyByKey[histKey]?.lastStatus === 'skipped_no_credential') {
+                delete cache.weeklyWakeupState.historyByKey[histKey]
+              }
+            }
+          }
           captured.push({ account: rosterTarget, credential: cred.contents })
           changed = true
           orca.log(`[agy-usage-status] weekly wakeup proactive credential capture ok (${rosterTarget.id.slice(0, 8)})`)

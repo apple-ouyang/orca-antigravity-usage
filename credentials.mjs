@@ -1,6 +1,6 @@
 import { execFile, spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { access, chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { agyCliLogDir, findOfficialErrorSince } from './tos-disabled.mjs'
@@ -8,6 +8,7 @@ import { agyCliLogDir, findOfficialErrorSince } from './tos-disabled.mjs'
 export const MAX_CREDENTIAL_BYTES = 64 * 1024
 export const KEYCHAIN_SERVICE = 'gemini'
 export const KEYCHAIN_ACCOUNT = 'antigravity'
+export const KEYCHAIN_UNIFIED_ACCOUNT = 'antigravity-unified'
 export const SANDBOX_SSH_CONNECTION = '127.0.0.1 1 127.0.0.1 22'
 const OAUTH_URL_PATTERN = /https:\/\/accounts\.google\.com\/o\/oauth2\/[^\s"'<>]+/
 const AUTH_START_TIMEOUT_MS = 18_000
@@ -116,7 +117,22 @@ export function parseNativeCredential(contents) {
     contents,
     authMethod: parsed.auth_method.trim(),
     email: topEmail ?? jwt.email,
-    subject: jwt.subject
+    subject: jwt.subject,
+    unified: parsed.unified === true
+  }
+}
+
+export function isUnifiedLoginEnabled(env = process.env) {
+  const raw = typeof env?.AGY_UNIFIED_LOGIN === 'string' ? env.AGY_UNIFIED_LOGIN.trim().toLowerCase() : ''
+  return raw === '' || raw === '1' || raw === 'true' || raw === 'on'
+}
+
+async function defaultFileExists(path) {
+  try {
+    await access(path)
+    return true
+  } catch {
+    return false
   }
 }
 
@@ -155,13 +171,19 @@ export async function readNativeHostCredential(options = {}) {
   const platform = options.platform ?? process.platform
   const env = options.env ?? process.env
   const home = options.home ?? (typeof env.HOME === 'string' && env.HOME.length > 0 ? env.HOME : homedir())
-  const filePath = join(home, '.gemini', 'antigravity-cli', 'antigravity-oauth-token')
+  const cliDir = join(home, '.gemini', 'antigravity-cli')
+  const legacyFilePath = join(cliDir, 'antigravity-oauth-token')
+  const unifiedFilePath = join(cliDir, 'antigravity-oauth-token-unified')
+  const nativeUnifiedMarkerPath = join(home, '.gemini', 'antigravity-unified-session')
+  const fileUnifiedMarkerPath = join(cliDir, 'antigravity-oauth-token-unified-session')
   const readTextFile = options.readTextFile ?? ((path) => readFile(path, 'utf8'))
+  const fileExists = options.fileExists ?? defaultFileExists
   const readKeychain = options.readKeychain ?? runSecurityFind
+  const unifiedEnabled = isUnifiedLoginEnabled(env)
 
-  const readFileCandidate = async () => {
+  const readFileCandidate = async (path) => {
     try {
-      const raw = await readTextFile(filePath)
+      const raw = await readTextFile(path)
       return parseNativeCredential(raw)
     } catch (error) {
       if (error && error.code === 'ENOENT') {
@@ -172,13 +194,32 @@ export async function readNativeHostCredential(options = {}) {
   }
 
   if (platform === 'darwin' && !isFileStorageHost(env)) {
+    const unifiedActive = unifiedEnabled && (await fileExists(nativeUnifiedMarkerPath))
+    if (unifiedActive) {
+      const rawUnifiedKeychain = await readKeychain(KEYCHAIN_SERVICE, KEYCHAIN_UNIFIED_ACCOUNT)
+      if (typeof rawUnifiedKeychain === 'string' && rawUnifiedKeychain.trim().length > 0) {
+        return parseNativeCredential(decodeKeychainCredentialValue(rawUnifiedKeychain))
+      }
+      const unifiedFileCred = await readFileCandidate(unifiedFilePath)
+      if (unifiedFileCred) {
+        return unifiedFileCred
+      }
+    }
     const rawKeychain = await readKeychain(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT)
     if (typeof rawKeychain === 'string' && rawKeychain.trim().length > 0) {
       return parseNativeCredential(decodeKeychainCredentialValue(rawKeychain))
     }
-    return readFileCandidate()
+    return readFileCandidate(legacyFilePath)
   }
-  return readFileCandidate()
+
+  const fileUnifiedActive = unifiedEnabled && (await fileExists(fileUnifiedMarkerPath))
+  if (fileUnifiedActive) {
+    const unifiedFileCred = await readFileCandidate(unifiedFilePath)
+    if (unifiedFileCred) {
+      return unifiedFileCred
+    }
+  }
+  return readFileCandidate(legacyFilePath)
 }
 
 export function extractAuthorizationCode(rawInput) {
@@ -254,33 +295,57 @@ export function buildSandboxEnv(baseEnv, tmpHome) {
   env.SSH_CONNECTION = SANDBOX_SSH_CONNECTION
   delete env.XDG_CONFIG_HOME
   delete env.XDG_CACHE_HOME
+  delete env.AGY_UNIFIED_LOGIN
   return env
 }
 
-export function sandboxTokenPath(tmpHome) {
-  return join(tmpHome, '.gemini', 'antigravity-cli', 'antigravity-oauth-token')
+export function sandboxTokenPath(tmpHome, options = {}) {
+  const fileName = options.unified === true ? 'antigravity-oauth-token-unified' : 'antigravity-oauth-token'
+  return join(tmpHome, '.gemini', 'antigravity-cli', fileName)
+}
+
+export function sandboxUnifiedSessionPath(tmpHome) {
+  return join(tmpHome, '.gemini', 'antigravity-cli', 'antigravity-oauth-token-unified-session')
 }
 
 async function prepareSandboxHome(prefix, credentialContents = null) {
   const tmpHome = await mkdtemp(join(tmpdir(), prefix))
   await chmod(tmpHome, 0o700).catch(() => {})
+  let unified = false
   if (credentialContents !== null) {
+    const parsed = parseNativeCredential(credentialContents)
+    unified = parsed.unified === true
     const configDir = join(tmpHome, '.gemini', 'antigravity-cli')
     await mkdir(configDir, { recursive: true, mode: 0o700 })
-    const tokenFile = sandboxTokenPath(tmpHome)
+    const tokenFile = sandboxTokenPath(tmpHome, { unified })
     await writeFile(tokenFile, credentialContents, { encoding: 'utf8', mode: 0o600 })
     await chmod(tokenFile, 0o600).catch(() => {})
+    if (unified) {
+      const markerFile = sandboxUnifiedSessionPath(tmpHome)
+      await writeFile(markerFile, '', { encoding: 'utf8', mode: 0o600 })
+      await chmod(markerFile, 0o600).catch(() => {})
+    }
   }
-  return tmpHome
+  return { tmpHome, unified }
 }
 
-async function readSandboxTokenIfValid(tmpHome) {
-  try {
-    const text = await readFile(sandboxTokenPath(tmpHome), 'utf8')
-    return parseNativeCredential(text)
-  } catch {
-    return null
+async function readSandboxTokenIfValid(tmpHome, options = {}) {
+  const preferUnified =
+    typeof options.unified === 'boolean'
+      ? options.unified
+      : await defaultFileExists(sandboxUnifiedSessionPath(tmpHome))
+  const candidates = preferUnified
+    ? [sandboxTokenPath(tmpHome, { unified: true }), sandboxTokenPath(tmpHome, { unified: false })]
+    : [sandboxTokenPath(tmpHome, { unified: false }), sandboxTokenPath(tmpHome, { unified: true })]
+  for (const path of candidates) {
+    try {
+      const text = await readFile(path, 'utf8')
+      return parseNativeCredential(text)
+    } catch {
+      // Try next slot.
+    }
   }
+  return null
 }
 
 const USAGE_SANDBOX_ARGS = ['-p', '/usage', '--output-format', 'json', '--print-timeout', '20s']
@@ -296,7 +361,7 @@ export async function runAgyInSandbox({
   timeoutMs = SANDBOX_FETCH_TIMEOUT_MS
 }) {
   parseNativeCredential(credentialContents)
-  const tmpHome = await prepareSandboxHome('agy-quota-', credentialContents)
+  const { tmpHome, unified } = await prepareSandboxHome('agy-quota-', credentialContents)
   const sandboxEnv = buildSandboxEnv(env, tmpHome)
   try {
     const output = await new Promise((resolve, reject) => {
@@ -325,7 +390,7 @@ export async function runAgyInSandbox({
         }
       )
     })
-    const after = await readSandboxTokenIfValid(tmpHome)
+    const after = await readSandboxTokenIfValid(tmpHome, { unified })
     const refreshedCredential = after && after.contents !== credentialContents ? after.contents : null
     const logDiagnostic = await findOfficialErrorSince(agyCliLogDir(tmpHome), null, { filePrefix: null }).catch(() => null)
     return { ...output, refreshedCredential, logDiagnostic }
@@ -376,7 +441,7 @@ export function createInteractiveAuthManager(options = {}) {
     if (current) {
       await cleanupSession(current)
     }
-    const tmpHome = await prepareSandboxHome('agy-auth-', null)
+    const { tmpHome } = await prepareSandboxHome('agy-auth-', null)
     const sandboxEnv = buildSandboxEnv(env, tmpHome)
     const child = spawnProcess(bin, ['-p', '/usage', '--output-format', 'json', '--print-timeout', '90s'], {
       cwd: tmpHome,
