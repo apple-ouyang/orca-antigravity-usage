@@ -1,9 +1,10 @@
 import { isGeminiWindow, isThirdPartyWindow, isCachedLoginDead, isCachedSwitchBlocked } from './global-reset.mjs'
 
 export const DEFAULT_WEEKLY_WAKEUP_DELAY_MIN_MINUTES = 1
-export const DEFAULT_WEEKLY_WAKEUP_DELAY_MAX_MINUTES = 60
+export const DEFAULT_WEEKLY_WAKEUP_DELAY_MAX_MINUTES = 3
 export const WEEKLY_WAKEUP_PROMPT = 'ping'
 export const WEEKLY_WAKEUP_SAFETY_MARGIN_MS = 60_000
+export const WEEKLY_WAKEUP_OVERDUE_IMMEDIATE_MS = 5 * 60_000
 export const WEEKLY_WAKEUP_COOLDOWN_MS = 10 * 60_000
 export const WEEKLY_WAKEUP_POLL_MS = 60_000
 export const WEEKLY_WAKEUP_SCOPES = Object.freeze(['gemini', 'both'])
@@ -153,17 +154,18 @@ export function findWeeklyWakeupWindows(windows, scope = DEFAULT_WEEKLY_WAKEUP_S
  */
 export function evaluateWeeklyWindowForWakeup(win, nowMs) {
   if (!win || typeof win !== 'object' || win.window !== 'weekly') {
-    return { eligible: false, reason: 'not_weekly', cycleKey: null }
+    return { eligible: false, reason: 'not_weekly', cycleKey: null, immediate: false }
   }
   const resetMs = parseResetMs(win.resetsAt)
   if (resetMs !== null && nowMs < resetMs + WEEKLY_WAKEUP_SAFETY_MARGIN_MS) {
-    return { eligible: false, reason: 'active_countdown', cycleKey: null }
+    return { eligible: false, reason: 'active_countdown', cycleKey: null, immediate: false }
   }
   if (resetMs !== null && nowMs >= resetMs + WEEKLY_WAKEUP_SAFETY_MARGIN_MS) {
     return {
       eligible: true,
       reason: 'reset_passed',
-      cycleKey: `reset:${new Date(resetMs).toISOString()}`
+      cycleKey: `reset:${new Date(resetMs).toISOString()}`,
+      immediate: nowMs - resetMs >= WEEKLY_WAKEUP_OVERDUE_IMMEDIATE_MS
     }
   }
   // resetMs === null: no upcoming reset timestamp. Even after a global/bonus reset mark, treat as
@@ -175,16 +177,18 @@ export function evaluateWeeklyWindowForWakeup(win, nowMs) {
       return {
         eligible: true,
         reason: 'global_reset',
-        cycleKey: `global:${new Date(globalResetMs).toISOString()}`
+        cycleKey: `global:${new Date(globalResetMs).toISOString()}`,
+        immediate: nowMs - globalResetMs >= WEEKLY_WAKEUP_OVERDUE_IMMEDIATE_MS
       }
     }
     return {
       eligible: true,
       reason: 'unstarted',
-      cycleKey: `unstarted:${isoDateUtc(nowMs)}`
+      cycleKey: `unstarted:${isoDateUtc(nowMs)}`,
+      immediate: true
     }
   }
-  return { eligible: false, reason: 'in_use_unknown_reset', cycleKey: null }
+  return { eligible: false, reason: 'in_use_unknown_reset', cycleKey: null, immediate: false }
 }
 
 /** Eligible pooled account for wake-up: in switch pool, not paused, not dead, and not blocked.
@@ -256,13 +260,25 @@ export function reconcileWeeklyWakeups({
         delete pendingByKey[key]
         changed = true
       } else {
+        const nextPlannedRunAt =
+          evalResult.immediate && Date.parse(entry.plannedRunAt) > nowMs
+            ? new Date(nowMs).toISOString()
+            : entry.plannedRunAt
         pendingByKey[key] = {
           ...entry,
           cycleKey: evalResult.cycleKey,
-          reason: evalResult.reason
+          reason: evalResult.reason,
+          plannedRunAt: nextPlannedRunAt
         }
         changed = true
       }
+    } else if (evalResult.immediate && Date.parse(entry.plannedRunAt) > nowMs) {
+      // Pull overdue/unstarted pending entries forward immediately so we stop wasting 7-day cycle time.
+      pendingByKey[key] = {
+        ...entry,
+        plannedRunAt: new Date(nowMs).toISOString()
+      }
+      changed = true
     }
   }
 
@@ -291,7 +307,9 @@ export function reconcileWeeklyWakeups({
           continue
         }
       }
-      const delayMs = pickRandomWakeupDelayMs(randomFn, minDelayMinutes, maxDelayMinutes)
+      const delayMs = evalResult.immediate
+        ? 0
+        : pickRandomWakeupDelayMs(randomFn, minDelayMinutes, maxDelayMinutes)
       pendingByKey[key] = {
         accountId: account.id,
         bucket,

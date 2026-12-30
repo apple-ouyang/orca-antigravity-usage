@@ -7151,6 +7151,138 @@ export function createAgyQuotaController(orca, options = {}) {
     return refreshOmp({ reason: 'omp-clear-pin' })
   }
 
+  const wakeupCaptureCooldownUntil = new Map()
+
+  async function captureMissingCredentialsForWakeup(accounts) {
+    if (inFlightBatch || disposed || promptLatched) {
+      return false
+    }
+    const nowMs = now()
+    const missing = accounts.filter(
+      (account) =>
+        isAccountEligibleForWakeup(account) &&
+        account.hasCredential === false &&
+        (wakeupCaptureCooldownUntil.get(account.id) ?? 0) <= nowMs
+    )
+    if (missing.length === 0) {
+      return false
+    }
+    await loadHostRoster()
+    const rosterAccounts = lastRoster.accounts ?? []
+    const rosterById = new Map(rosterAccounts.map((account) => [account.id, account]))
+    const targets = []
+    for (const account of missing) {
+      const rosterTarget = rosterById.get(account.id)
+      if (!rosterTarget) {
+        wakeupCaptureCooldownUntil.set(account.id, nowMs + weeklyWakeupCooldownMs)
+        continue
+      }
+      targets.push(rosterTarget)
+    }
+    if (targets.length === 0) {
+      return false
+    }
+
+    const originalAccountId =
+      lastRoster.activeAccountId ?? lastRoster.selectedAccountId ?? rosterAccounts[0]?.id ?? null
+    let switchedAway = false
+    const captured = []
+    let changed = false
+
+    try {
+      for (const rosterTarget of targets) {
+        if (disposed || promptLatched) {
+          break
+        }
+        try {
+          let cred = null
+          if (!switchedAway && rosterTarget.id === originalAccountId) {
+            const activeDrifted = inspectRosterDrift(lastRoster).drifted
+            cred = activeDrifted ? null : await readHostCredential()
+            if (cred && credentialConflictsWithAccount(cred, rosterTarget)) {
+              cred = null
+            }
+          }
+          if (!cred) {
+            await selectOrcaAccount(rosterTarget.id)
+            switchedAway = true
+            cred = await readHostCredential()
+          }
+          if (!cred) {
+            updateCachedAccountError(rosterTarget, 'keychain_empty', '切换后未读到该账号凭证')
+            wakeupCaptureCooldownUntil.set(rosterTarget.id, now() + weeklyWakeupCooldownMs)
+            changed = true
+            continue
+          }
+          if (
+            credentialConflictsWithAccount(cred, rosterTarget) ||
+            (!matchCredentialToAccount(cred, [rosterTarget]) && (rosterTarget.subject || rosterTarget.email))
+          ) {
+            updateCachedAccountError(rosterTarget, 'identity_mismatch', '读取到的凭证身份与目标账号不一致，已跳过')
+            wakeupCaptureCooldownUntil.set(rosterTarget.id, now() + weeklyWakeupCooldownMs)
+            changed = true
+            continue
+          }
+          await saveCredential(rosterTarget.id, cred.contents)
+          wakeupCaptureCooldownUntil.delete(rosterTarget.id)
+          captured.push({ account: rosterTarget, credential: cred.contents })
+          changed = true
+          orca.log(`[agy-usage-status] weekly wakeup proactive credential capture ok (${rosterTarget.id.slice(0, 8)})`)
+        } catch (error) {
+          const message = error instanceof Error ? error.message.slice(0, 180) : '自动补录令牌失败'
+          updateCachedAccountError(rosterTarget, 'capture_failed', message)
+          wakeupCaptureCooldownUntil.set(rosterTarget.id, now() + weeklyWakeupCooldownMs)
+          changed = true
+          orca.log(`[agy-usage-status] weekly wakeup proactive capture failed (${rosterTarget.id.slice(0, 8)}): ${message}`)
+        }
+      }
+    } finally {
+      if (switchedAway && originalAccountId) {
+        try {
+          await selectOrcaAccount(originalAccountId)
+          await loadHostRoster()
+        } catch {
+          orca.log('[agy-usage-status] failed to restore original account after weekly wakeup capture')
+        }
+      }
+    }
+
+    // Immediately sandbox-refresh newly captured accounts so their real resetsAt is known before reconciling pings.
+    for (const item of captured) {
+      if (disposed || promptLatched) {
+        break
+      }
+      try {
+        const fresh = await fetchQuotaWithCredential(item.credential)
+        if (fresh?.refreshedCredential) {
+          await saveCredential(item.account.id, fresh.refreshedCredential).catch(() => {})
+        }
+        const freshWindows = Array.isArray(fresh?.windows) ? fresh.windows : []
+        if (freshWindows.length > 0) {
+          const sticky = storedPersistentBlockError(cache.accounts[item.account.id]?.lastError)
+          const doneIso = new Date(now()).toISOString()
+          updateCachedAccountQuota(item.account, freshWindows, doneIso, sticky)
+          if (item.account.id === (lastRoster.activeAccountId ?? lastRoster.selectedAccountId)) {
+            state.status = 'ok'
+            state.activeAccountId = item.account.id
+            state.windows = freshWindows.map((w) => ({ ...w }))
+            state.updatedAt = doneIso
+            state.lastError = sticky
+          }
+          changed = true
+        }
+      } catch (error) {
+        const kind = typeof error?.kind === 'string' ? error.kind : 'fetch_error'
+        const msg = error instanceof Error ? error.message.slice(0, 180) : kind
+        if (isAccountBlockingError({ kind, message: msg })) {
+          updateCachedAccountError(item.account, kind, msg, new Date(now()).toISOString())
+          changed = true
+        }
+      }
+    }
+    return changed
+  }
+
   async function captureCredentialForWakeup(target) {
     await loadHostRoster()
     const rosterAccounts = lastRoster.accounts ?? []
@@ -7230,6 +7362,11 @@ export function createAgyQuotaController(orca, options = {}) {
       return { executed: 0, scheduled: 0 }
     }
     const scope = effectiveAutoWakeupScope()
+    let dirty = false
+    const preAccounts = rebuildAccounts()
+    if (await captureMissingCredentialsForWakeup(preAccounts)) {
+      dirty = true
+    }
     const accounts = rebuildAccounts()
     const currentNowMs = now()
     const reconciled = reconcileWeeklyWakeups({
@@ -7243,7 +7380,7 @@ export function createAgyQuotaController(orca, options = {}) {
       maxDelayMinutes: DEFAULT_WEEKLY_WAKEUP_DELAY_MAX_MINUTES
     })
     cache.weeklyWakeupState = reconciled.state
-    let dirty = reconciled.changed
+    dirty = dirty || reconciled.changed
     let executed = 0
 
     for (const task of reconciled.due) {
@@ -7260,6 +7397,20 @@ export function createAgyQuotaController(orca, options = {}) {
       }
       let credential = await loadCredential(task.accountId)
       if (!credential) {
+        // If proactive capture already failed for this account within cooldown, do not switch Keychain a second time.
+        if ((wakeupCaptureCooldownUntil.get(task.accountId) ?? 0) > now()) {
+          const prevErr = cache.accounts[target.id]?.lastError?.message ?? '未保存令牌'
+          cache.weeklyWakeupState.historyByKey[key] = {
+            cycleKey: task.cycleKey,
+            lastTriggeredAt: new Date(now()).toISOString(),
+            lastStatus: 'skipped_no_credential',
+            lastModel: weeklyWakeupModelForBucket(task.bucket),
+            lastError: prevErr
+          }
+          delete cache.weeklyWakeupState.pendingByKey[key]
+          dirty = true
+          continue
+        }
         // Avoid switching the global Keychain while another batch sync/refresh is already running.
         if (inFlightBatch) {
           continue
@@ -7267,6 +7418,7 @@ export function createAgyQuotaController(orca, options = {}) {
         const captured = await captureCredentialForWakeup(target)
         dirty = true
         if (!captured.ok || !captured.credential) {
+          wakeupCaptureCooldownUntil.set(task.accountId, now() + weeklyWakeupCooldownMs)
           cache.weeklyWakeupState.historyByKey[key] = {
             cycleKey: task.cycleKey,
             lastTriggeredAt: new Date(now()).toISOString(),
