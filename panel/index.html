@@ -2092,16 +2092,16 @@
                 elAutoWakeupHelpList,
                 zh
                   ? [
-                      ['怎么发', '随机等 1–60 分钟后，用官方 agy 在后台发一句 ping（不切号、不改当前登录）。'],
+                      ['怎么发', '随机等 1–60 分钟后，用官方 agy 在后台发一句 ping；缺令牌的账号会短暂切过去补录令牌并立刻切回原号。'],
                       ['不会乱发', '发之前会再查一次额度；已经用过或已经在倒计时的会跳过，同一周期不会连发。'],
-                      ['只管好号', '只对切号池里正常、且已录令牌的账号生效；暂停、失效、封禁的号自动跳过。'],
-                      ['风险提示', '默认关闭；后台自动发消息有小概率触发风控。']
+                      ['只管好号', '只对切号池里正常的账号生效；暂停、失效、封禁的号自动跳过。'],
+                      ['风险提示', '默认关闭；后台自动发消息有小概率触发风控，自动补录令牌会短暂修改系统钥匙串。']
                     ]
                   : [
-                      ['How it runs', 'Waits 1–60 minutes (random), then sends one "ping" via official agy in the background without touching your active login.'],
+                      ['How it runs', 'Waits 1–60 minutes (random), then sends one "ping" via official agy in the background; tokenless accounts briefly switch to capture their token and immediately restore the active login.'],
                       ['No spam', 'Re-checks live quota first; skips if already used or already counting down, with a 10-minute cooldown.'],
-                      ['Which accounts', 'Only healthy, tokenized accounts in the switch pool; skips paused, blocked, and signed-out accounts.'],
-                      ['Heads-up', 'Off by default. Unattended automated prompts carry a small Terms of Service risk.']
+                      ['Which accounts', 'Only healthy accounts in the switch pool; skips paused, blocked, and signed-out accounts.'],
+                      ['Heads-up', 'Off by default. Unattended automated prompts carry a small Terms of Service risk, and auto-capture briefly updates the system keychain.']
                     ]
               )
             }

@@ -1124,7 +1124,7 @@ test('public release manifest and subscription defaults contain no private paths
   const manifest = JSON.parse(readFileSync(join(PLUGIN_DIR, 'orca-plugin.json'), 'utf8'))
   assert.equal(manifest.manifestVersion, 2)
   assert.equal(manifest.id, 'antigravity-usage')
-  assert.equal(manifest.version, '1.8.5')
+  assert.equal(manifest.version, '1.8.6')
   const autoSwitchSetting = manifest.contributes.settings.find((item) => item.key === 'autoSwitchEnabled')
   assert.equal(autoSwitchSetting?.default, false)
   const autoWakeupSetting = manifest.contributes.settings.find((item) => item.key === 'autoWakeupEnabled')
@@ -5854,20 +5854,22 @@ test('weekly wakeup helpers enforce 1-60m jitter, safety margin, scope filtering
   assert.deepEqual(findWeeklyWakeupWindows(windows, 'both').map((item) => item.bucket), ['gemini', 'claude'])
 
   const accounts = [
-    { id: 'acc-ok', origin: 'orca', inSwitchPool: true, orcaPaused: false, status: 'ok', windows },
+    { id: 'acc-ok', origin: 'orca', inSwitchPool: true, orcaPaused: false, status: 'ok', hasCredential: true, windows },
+    { id: 'acc-no-cred', origin: 'orca', inSwitchPool: true, orcaPaused: false, status: 'ok', hasCredential: false, windows },
     { id: 'acc-paused', origin: 'orca', inSwitchPool: false, orcaPaused: true, status: 'ok', windows },
     { id: 'acc-dead', origin: 'orca', inSwitchPool: true, orcaPaused: false, status: 'error', lastError: { kind: 'signed_out', message: 'out' }, windows },
     { id: 'acc-tos', origin: 'orca', inSwitchPool: true, orcaPaused: false, status: 'error', lastError: { kind: 'tos_disabled', message: 'tos' }, windows }
   ]
 
   const first = reconcileWeeklyWakeups({ accounts, wakeupState: null, scope: 'gemini', nowMs, randomFn: () => 0.5 })
-  assert.equal(Object.keys(first.state.pendingByKey).length, 1)
+  assert.equal(Object.keys(first.state.pendingByKey).length, 2)
   assert.equal(first.state.pendingByKey['acc-ok::gemini'].plannedRunAt, '2026-12-24T10:30:30.000Z')
+  assert.equal(first.state.pendingByKey['acc-no-cred::gemini'].plannedRunAt, '2026-12-24T10:30:30.000Z')
   assert.equal(first.due.length, 0)
 
   // Regression: a reset:* success followed immediately by unstarted:* still respects the 10-minute cooldown.
   const cooled = reconcileWeeklyWakeups({
-    accounts,
+    accounts: accounts.filter((a) => a.id !== 'acc-no-cred'),
     wakeupState: {
       pendingByKey: {},
       historyByKey: {
@@ -6024,6 +6026,178 @@ test('createAgyQuotaController keeps auto wake-up off by default and verifies li
   const idle = await controller.runWeeklyWakeupTick()
   assert.equal(idle.scheduled, 0)
   assert.equal(pingCalls.length, 1)
+
+  controller.dispose()
+})
+
+test('createAgyQuotaController auto-captures missing token by briefly switching and restores active account before pinging', async () => {
+  let currentNowMs = Date.parse('2026-12-24T10:00:00.000Z')
+  const storage = new Map()
+  const secrets = new Map()
+  let activeAccountId = 'acc-active'
+  const selectCalls = []
+  const pingCalls = []
+  let sandboxReads = 0
+  let keychainMode = 'match'
+
+  const makeCred = (email, subject) => {
+    const payload = Buffer.from(JSON.stringify({ iss: 'https://accounts.google.com', email, email_verified: true, sub: subject })).toString('base64url')
+    return {
+      contents: JSON.stringify({
+        auth_method: 'consumer',
+        id_token_email: email,
+        token: { access_token: `tok-${subject}`, id_token: `h.${payload}.s` }
+      }),
+      authMethod: 'consumer',
+      email,
+      subject
+    }
+  }
+
+  const missingCred = makeCred('missing@example.com', 'sub-missing')
+  const wrongCred = makeCred('other@example.com', 'sub-other')
+  const activeCred = makeCred('active@example.com', 'sub-active')
+
+  storage.set('quotaCacheV1', {
+    version: 1,
+    credentialAccountIds: [],
+    accounts: {
+      'acc-active': {
+        id: 'acc-active',
+        label: 'active@example.com',
+        email: 'active@example.com',
+        subject: 'sub-active',
+        updatedAt: '2026-12-24T09:50:00.000Z',
+        windows: [{ id: 'gemini-weekly', group: 'Gemini', groupShort: 'Gm', window: 'weekly', usedPct: 10, resetsAt: '2026-12-30T10:00:00.000Z' }]
+      },
+      'acc-missing': {
+        id: 'acc-missing',
+        label: 'missing@example.com',
+        email: 'missing@example.com',
+        subject: 'sub-missing',
+        updatedAt: '2026-12-24T09:50:00.000Z',
+        windows: [{ id: 'gemini-weekly', group: 'Gemini', groupShort: 'Gm', window: 'weekly', usedPct: 100, resetsAt: '2026-12-24T09:50:00.000Z' }]
+      }
+    }
+  })
+
+  const settings = { autoWakeupEnabled: true, autoWakeupScope: 'gemini', globalResetFeedEnabled: false }
+  const orca = {
+    log() {},
+    host: {
+      async call(method, params) {
+        if (method === 'settings.get') return { settings }
+        if (method === 'storage.get') return { value: storage.get(params.key) }
+        if (method === 'storage.set') {
+          storage.set(params.key, params.value)
+          return { ok: true }
+        }
+        if (method === 'secrets.get') return { value: secrets.get(params.key) ?? null }
+        if (method === 'secrets.set') {
+          secrets.set(params.key, params.value)
+          return { ok: true }
+        }
+        if (method === 'statusBar.update') return { ok: true }
+        return null
+      }
+    },
+    panels: { post() {} }
+  }
+
+  const controller = createAgyQuotaController(orca, {
+    now: () => currentNowMs,
+    weeklyWakeupRandom: () => 0,
+    weeklyWakeupPollMs: 0,
+    fetchRoster: async () => ({
+      activeAccountId,
+      selectedAccountId: activeAccountId,
+      currentAccount: {
+        email: activeAccountId === 'acc-missing' ? 'missing@example.com' : 'active@example.com',
+        subject: activeAccountId === 'acc-missing' ? 'sub-missing' : 'sub-active',
+        identityKnown: true,
+        unread: false
+      },
+      accounts: [
+        { id: 'acc-active', label: 'active@example.com', email: 'active@example.com', subject: 'sub-active', active: activeAccountId === 'acc-active', origin: 'orca' },
+        { id: 'acc-missing', label: 'missing@example.com', email: 'missing@example.com', subject: 'sub-missing', active: activeAccountId === 'acc-missing', origin: 'orca' }
+      ]
+    }),
+    fetchPausedAccountIds: async () => [],
+    selectOrcaAccount: async (accountId) => {
+      selectCalls.push(accountId)
+      activeAccountId = accountId
+    },
+    readNativeCredential: async () => {
+      if (activeAccountId === 'acc-missing') {
+        if (keychainMode === 'empty') return null
+        if (keychainMode === 'mismatch') return wrongCred
+        return missingCred
+      }
+      return activeCred
+    },
+    fetchQuotaWithCredential: async (cred) => {
+      sandboxReads += 1
+      assert.equal(cred, missingCred.contents)
+      // By the time sandbox quota runs, the active account must already be restored.
+      assert.equal(activeAccountId, 'acc-active')
+      if (sandboxReads === 1) {
+        return { windows: [{ id: 'gemini-weekly', group: 'Gemini', groupShort: 'Gm', window: 'weekly', usedPct: 0, resetsAt: null }] }
+      }
+      return { windows: [{ id: 'gemini-weekly', group: 'Gemini', groupShort: 'Gm', window: 'weekly', usedPct: 0, resetsAt: '2026-12-31T10:15:00.000Z' }] }
+    },
+    runWeeklyWakeupPing: async (args) => {
+      assert.equal(activeAccountId, 'acc-active')
+      assert.equal(args.credentialContents, missingCred.contents)
+      pingCalls.push(args)
+      return { ok: true }
+    },
+    listPairedServers: () => []
+  })
+
+  await controller.loadConfig()
+  await controller.hydrateFromCache()
+
+  // First tick schedules tokenless account instead of ignoring it.
+  const scheduled = await controller.runWeeklyWakeupTick()
+  assert.equal(scheduled.scheduled, 1)
+  assert.equal(selectCalls.length, 0)
+
+  // Empty keychain: switches to capture, restores active login, records skipped_no_credential.
+  keychainMode = 'empty'
+  currentNowMs += 2 * 60_000
+  const emptyRun = await controller.runWeeklyWakeupTick()
+  assert.equal(emptyRun.executed, 0)
+  assert.deepEqual(selectCalls, ['acc-missing', 'acc-active'])
+  assert.equal(activeAccountId, 'acc-active')
+  assert.equal(controller.getPublicState().weeklyWakeup.recent[0].lastStatus, 'skipped_no_credential')
+  assert.equal(secrets.size, 0)
+
+  // Identity mismatch: switches to capture, refuses wrong token, restores active login.
+  selectCalls.length = 0
+  keychainMode = 'mismatch'
+  currentNowMs += 11 * 60_000
+  await controller.runWeeklyWakeupTick()
+  currentNowMs += 2 * 60_000
+  await controller.runWeeklyWakeupTick()
+  assert.deepEqual(selectCalls, ['acc-missing', 'acc-active'])
+  assert.equal(activeAccountId, 'acc-active')
+  assert.equal(controller.getPublicState().weeklyWakeup.recent[0].lastStatus, 'skipped_no_credential')
+  assert.equal(secrets.size, 0)
+
+  // Matching credential: switches to capture, saves secret, restores active login, verifies quota, and pings.
+  selectCalls.length = 0
+  keychainMode = 'match'
+  currentNowMs += 11 * 60_000
+  await controller.runWeeklyWakeupTick()
+  currentNowMs += 2 * 60_000
+  const fired = await controller.runWeeklyWakeupTick()
+  assert.equal(fired.executed, 1)
+  assert.deepEqual(selectCalls, ['acc-missing', 'acc-active'])
+  assert.equal(activeAccountId, 'acc-active')
+  assert.equal(pingCalls.length, 1)
+  assert.equal(pingCalls[0].accountId, 'acc-missing')
+  assert.equal(controller.getPublicState().weeklyWakeup.recent[0].lastStatus, 'ok')
+  assert.ok(storage.get('quotaCacheV1').credentialAccountIds.includes('acc-missing'))
 
   controller.dispose()
 })
@@ -6222,7 +6396,7 @@ test('panel inline script renders account cards without throwing when auto wake-
   assert.ok(elements.get('rows').children.length > 0, 'account cards must render below automation panel')
 })
 
-test('bonus global reset keeps original future reset time in switch ranking, skips ping when resetsAt exists, checks/pings when resetsAt is null, skips no-credential wakeup, and shows both in panel', async () => {
+test('bonus global reset keeps original future reset time in switch ranking, skips ping when resetsAt exists, checks/pings when resetsAt is null, schedules no-credential wakeup, and shows both in panel', async () => {
   const vm = await import('node:vm')
   const { applyGlobalGeminiResetToCache, selectBestSwitchCandidate } = await import('./global-reset.mjs')
   const { evaluateWeeklyWindowForWakeup, reconcileWeeklyWakeups } = await import('./weekly-wakeup.mjs')
@@ -6276,7 +6450,7 @@ test('bonus global reset keeps original future reset time in switch ranking, ski
     { eligible: true, reason: 'global_reset', cycleKey: `global:${resetIso}` }
   )
 
-  // No-credential accounts are excluded from wake-up scheduling and stale pending entries are dropped.
+  // Tokenless pooled accounts stay eligible for wake-up so the worker can briefly switch to capture their token before pinging.
   const rec = reconcileWeeklyWakeups({
     accounts: [
       {
@@ -6313,7 +6487,7 @@ test('bonus global reset keeps original future reset time in switch ranking, ski
     nowMs,
     randomFn: () => 0
   })
-  assert.equal(rec.state.pendingByKey['no-cred::gemini'], undefined)
+  assert.ok(rec.state.pendingByKey['no-cred::gemini'])
   assert.ok(rec.state.pendingByKey['with-cred::gemini'])
 
   // Panel shows BOTH "已清零" AND the preserved original future reset countdown/clock.

@@ -187,15 +187,13 @@ export function evaluateWeeklyWindowForWakeup(win, nowMs) {
   return { eligible: false, reason: 'in_use_unknown_reset', cycleKey: null }
 }
 
-/** Eligible pooled account for wake-up: in switch pool, not paused, not dead, not blocked, and has saved token when known. */
+/** Eligible pooled account for wake-up: in switch pool, not paused, not dead, and not blocked.
+ * Tokenless Orca accounts remain eligible so the worker can briefly switch to capture their token before pinging. */
 export function isAccountEligibleForWakeup(account) {
   if (!account || typeof account !== 'object' || typeof account.id !== 'string' || !account.id) {
     return false
   }
   if (account.origin === 'local') {
-    return false
-  }
-  if (account.hasCredential === false) {
     return false
   }
   if (account.orcaPaused === true || account.inSwitchPool === false) {

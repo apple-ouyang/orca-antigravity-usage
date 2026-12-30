@@ -4,7 +4,7 @@
   "execution": "trusted-worker",
   "id": "antigravity-usage",
   "name": "Antigravity Usage",
-  "version": "1.8.5",
+  "version": "1.8.6",
   "description": "Monitor Antigravity (agy CLI) and OMP (Google AI Ultra) quota and account health in Orca with manual/auto switching and OMP account pinning.",
   "author": {
     "name": "apple-ouyang",
@@ -208,7 +208,7 @@
       {
         "key": "autoWakeupEnabled",
         "title": "Auto wake-up after weekly reset (experimental)",
-        "description": "Off by default. Sends one lightweight 'ping' via the official agy CLI in an isolated sandbox 1–60 minutes (randomized) after a pooled account's weekly quota resets (or is unstarted at 0% used) to start the next 7-day cycle immediately. Unattended prompts carry a small Terms of Service risk; requires saved tokens.",
+        "description": "Off by default. Sends one lightweight 'ping' via the official agy CLI in an isolated sandbox 1–60 minutes (randomized) after a pooled account's weekly quota resets (or is unstarted at 0% used) to start the next 7-day cycle immediately. Missing tokens are auto-captured by briefly switching to the Orca account and restoring the previous active login. Unattended prompts carry a small Terms of Service risk.",
         "type": "boolean",
         "default": false
       },

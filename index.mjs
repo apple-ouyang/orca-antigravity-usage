@@ -7151,6 +7151,79 @@ export function createAgyQuotaController(orca, options = {}) {
     return refreshOmp({ reason: 'omp-clear-pin' })
   }
 
+  async function captureCredentialForWakeup(target) {
+    await loadHostRoster()
+    const rosterAccounts = lastRoster.accounts ?? []
+    const rosterTarget = rosterAccounts.find((account) => account.id === target.id)
+    if (!rosterTarget) {
+      return {
+        ok: false,
+        status: 'skipped_no_credential',
+        error: 'Orca 账号列表中未找到该账号'
+      }
+    }
+    const originalAccountId =
+      lastRoster.activeAccountId ?? lastRoster.selectedAccountId ?? rosterAccounts[0]?.id ?? null
+    let switchedAway = false
+    try {
+      let cred = null
+      if (rosterTarget.id === originalAccountId) {
+        const activeDrifted = inspectRosterDrift(lastRoster).drifted
+        cred = activeDrifted ? null : await readHostCredential()
+        if (cred && credentialConflictsWithAccount(cred, rosterTarget)) {
+          cred = null
+        }
+      }
+      if (!cred) {
+        await selectOrcaAccount(rosterTarget.id)
+        switchedAway = true
+        cred = await readHostCredential()
+      }
+      if (!cred) {
+        updateCachedAccountError(rosterTarget, 'keychain_empty', '切换后未读到该账号凭证')
+        return {
+          ok: false,
+          status: 'skipped_no_credential',
+          error: '切换后未读到该账号凭证'
+        }
+      }
+      if (
+        credentialConflictsWithAccount(cred, rosterTarget) ||
+        (!matchCredentialToAccount(cred, [rosterTarget]) && (rosterTarget.subject || rosterTarget.email))
+      ) {
+        updateCachedAccountError(rosterTarget, 'identity_mismatch', '读取到的凭证身份与目标账号不一致，已跳过')
+        return {
+          ok: false,
+          status: 'skipped_no_credential',
+          error: '读取到的凭证身份与目标账号不一致，已跳过'
+        }
+      }
+      await saveCredential(rosterTarget.id, cred.contents)
+      orca.log(`[agy-usage-status] weekly wakeup auto-captured credential (${rosterTarget.id.slice(0, 8)})`)
+      return { ok: true, credential: cred.contents }
+    } catch (error) {
+      const message = error instanceof Error ? error.message.slice(0, 180) : '自动补录令牌失败'
+      updateCachedAccountError(rosterTarget, 'capture_failed', message)
+      orca.log(`[agy-usage-status] weekly wakeup auto-capture failed (${rosterTarget.id.slice(0, 8)}): ${message}`)
+      return {
+        ok: false,
+        status: 'skipped_no_credential',
+        error: message
+      }
+    } finally {
+      if (switchedAway && originalAccountId && originalAccountId !== rosterTarget.id) {
+        try {
+          await selectOrcaAccount(originalAccountId)
+          await loadHostRoster()
+        } catch {
+          orca.log('[agy-usage-status] failed to restore original account after weekly wakeup capture')
+        }
+      } else if (switchedAway) {
+        await loadHostRoster().catch(() => {})
+      }
+    }
+  }
+
   async function executeWeeklyWakeupTick() {
     await loadCache()
     if (disposed || promptLatched || remoteModeState.mode !== 'local' || effectiveAutoWakeupEnabled() !== true) {
@@ -7185,18 +7258,26 @@ export function createAgyQuotaController(orca, options = {}) {
         dirty = true
         continue
       }
-      const credential = await loadCredential(task.accountId)
+      let credential = await loadCredential(task.accountId)
       if (!credential) {
-        cache.weeklyWakeupState.historyByKey[key] = {
-          cycleKey: task.cycleKey,
-          lastTriggeredAt: new Date(now()).toISOString(),
-          lastStatus: 'skipped_no_credential',
-          lastModel: weeklyWakeupModelForBucket(task.bucket),
-          lastError: '未保存令牌'
+        // Avoid switching the global Keychain while another batch sync/refresh is already running.
+        if (inFlightBatch) {
+          continue
         }
-        delete cache.weeklyWakeupState.pendingByKey[key]
+        const captured = await captureCredentialForWakeup(target)
         dirty = true
-        continue
+        if (!captured.ok || !captured.credential) {
+          cache.weeklyWakeupState.historyByKey[key] = {
+            cycleKey: task.cycleKey,
+            lastTriggeredAt: new Date(now()).toISOString(),
+            lastStatus: captured.status ?? 'skipped_no_credential',
+            lastModel: weeklyWakeupModelForBucket(task.bucket),
+            lastError: captured.error ?? '未保存令牌'
+          }
+          delete cache.weeklyWakeupState.pendingByKey[key]
+          continue
+        }
+        credential = captured.credential
       }
 
       // Always verify live quota in sandbox before sending a ping so we never fire on exhausted or already-ticking windows.
